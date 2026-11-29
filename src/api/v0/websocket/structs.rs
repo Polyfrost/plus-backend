@@ -454,9 +454,10 @@ pub enum ClientBoundPacket {
 		pet_interactions_off: Vec<Uuid>,
 		#[serde(default)]
 		pet_interactions_friends: HashMap<Uuid, Vec<Uuid>>,
-		/// The subset of subscribed players that currently have a live PolyPlus
-		/// session connected. Used to render a "uses PolyPlus" indicator.
 		users: Vec<Uuid>,
+		/// The subset of subscribed players to render a "uses PolyPlus" indicator for:
+		/// those running PolyPlus in game, plus those appearing offline whether connected or not.
+		badges: Vec<Uuid>,
 		rejected: Vec<Uuid>,
 		request_id: Option<u64>,
 		server_received_time: i64,
@@ -468,6 +469,7 @@ pub enum ClientBoundPacket {
 		/// Kept for older clients
 		online: bool,
 		status: PlayerStatus,
+		badge: bool,
 	},
 	PlayerCosmeticEquipped {
 		player: Uuid,
@@ -776,6 +778,7 @@ mod tests {
 			pet_interactions_off: Vec::new(),
 			pet_interactions_friends: HashMap::new(),
 			users: Vec::new(),
+			badges: Vec::new(),
 			rejected: Vec::new(),
 			request_id: None,
 			server_received_time: 1_700_000_000_100,
@@ -841,6 +844,7 @@ mod tests {
 			particle_colors,
 			colors,
 			users,
+			badges,
 			request_id,
 			..
 		} = &mut packet
@@ -855,7 +859,8 @@ mod tests {
 			player,
 			HashMap::from([(1, BTreeMap::from([("fur".to_owned(), 0x12_3456)]))]),
 		)]);
-		*users = vec![player];
+		*users = Vec::new();
+		*badges = vec![player];
 		*request_id = Some(3);
 
 		let serialized = serde_json::to_value(packet).expect("packet should serialize");
@@ -871,7 +876,8 @@ mod tests {
 			serialized["colors"][player.to_string()]["1"]["fur"],
 			0x12_3456
 		);
-		assert_eq!(serialized["users"][0], player.to_string());
+		assert_eq!(serialized["users"].as_array().map(Vec::len), Some(0));
+		assert_eq!(serialized["badges"][0], player.to_string());
 		assert_eq!(serialized["rejected"].as_array().map(Vec::len), Some(0));
 		assert_eq!(serialized["request_id"], 3);
 		assert_eq!(serialized["server_received_time"], 1_700_000_000_100_i64);
@@ -944,6 +950,7 @@ mod tests {
 			player,
 			online: true,
 			status: PlayerStatus::Online,
+			badge: true,
 		};
 
 		let serialized = serde_json::to_value(packet).expect("packet should serialize");
@@ -951,6 +958,7 @@ mod tests {
 		assert_eq!(serialized["player"], player.to_string());
 		assert_eq!(serialized["online"], true);
 		assert_eq!(serialized["status"], "online");
+		assert_eq!(serialized["badge"], true);
 	}
 
 	#[test]
