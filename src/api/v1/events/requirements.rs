@@ -32,6 +32,8 @@ enum Measure {
 	Friends,
 	/// Players who used the player's referral code.
 	Referrals,
+	/// The same, however long ago they used it.
+	TotalReferrals,
 	/// Seconds spent hosting a world.
 	HostWorld,
 	/// 1 once an account on `provider` is linked, so its target is 1.
@@ -130,6 +132,12 @@ impl Requirement {
 					.filter(friend_referral::Column::ReferrerId.eq(player_id))
 					.filter(friend_referral::Column::CreatedAt.gte(from))
 					.filter(friend_referral::Column::CreatedAt.lt(to))
+					.count(db)
+					.await?,
+			)),
+			Measure::TotalReferrals => Ok(count(
+				FriendReferral::find()
+					.filter(friend_referral::Column::ReferrerId.eq(player_id))
 					.count(db)
 					.await?,
 			)),
