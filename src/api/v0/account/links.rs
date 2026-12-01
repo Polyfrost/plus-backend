@@ -65,6 +65,7 @@ pub(crate) fn new_link_state_cache<V: Clone + Send + Sync + 'static>() -> Cache<
 pub(crate) enum LinkFailure {
 	Cancelled,
 	AlreadyLinked,
+	Failed,
 }
 
 impl From<LinkFailure> for LinkError {
@@ -72,6 +73,17 @@ impl From<LinkFailure> for LinkError {
 		match failure {
 			LinkFailure::Cancelled => Self::Cancelled,
 			LinkFailure::AlreadyLinked => Self::AlreadyLinked,
+			LinkFailure::Failed => Self::CallbackFailed,
+		}
+	}
+}
+
+impl From<&LinkError> for LinkFailure {
+	fn from(error: &LinkError) -> Self {
+		match error {
+			LinkError::Cancelled => Self::Cancelled,
+			LinkError::AlreadyLinked => Self::AlreadyLinked,
+			_ => Self::Failed,
 		}
 	}
 }
@@ -86,6 +98,8 @@ pub enum LinkError {
 	Cancelled,
 	#[error("That account is already linked to another player")]
 	AlreadyLinked,
+	#[error("Linking failed, start linking again")]
+	CallbackFailed,
 	#[error("Unable to reach the provider: {0}")]
 	Provider(#[from] reqwest::Error),
 	#[error("Unable to query database: {0}")]
@@ -99,7 +113,7 @@ impl IntoResponse for LinkError {
 				Self::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
 				Self::InvalidState | Self::Cancelled => StatusCode::BAD_REQUEST,
 				Self::AlreadyLinked => StatusCode::CONFLICT,
-				Self::Provider(_) => StatusCode::BAD_GATEWAY,
+				Self::Provider(_) | Self::CallbackFailed => StatusCode::BAD_GATEWAY,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
@@ -265,15 +279,10 @@ async fn discord_callback(
 		.ok_or(LinkError::InvalidState)?;
 
 	let result = complete_discord(&state, discord, user_id, query.code).await;
-	let failure = match &result {
-		Err(LinkError::Cancelled) => Some(LinkFailure::Cancelled),
-		Err(LinkError::AlreadyLinked) => Some(LinkFailure::AlreadyLinked),
-		_ => None,
-	};
-	if let Some(failure) = failure {
+	if let Err(error) = &result {
 		state
 			.link_failures
-			.insert(query.state, (user_id, failure))
+			.insert(query.state, (user_id, error.into()))
 			.await;
 	}
 	result?;
@@ -376,5 +385,29 @@ async fn link(
 			Err(LinkError::AlreadyLinked)
 		}
 		Err(error) => Err(error.into()),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use sea_orm::DbErr;
+
+	use super::*;
+
+	#[test]
+	fn callback_errors_map_to_failures() {
+		assert!(matches!(
+			LinkFailure::from(&LinkError::Cancelled),
+			LinkFailure::Cancelled
+		));
+		assert!(matches!(
+			LinkFailure::from(&LinkError::AlreadyLinked),
+			LinkFailure::AlreadyLinked
+		));
+		let db = LinkError::Database(DbErr::Custom("down".into()));
+		assert!(matches!(
+			LinkError::from(LinkFailure::from(&db)),
+			LinkError::CallbackFailed
+		));
 	}
 }
