@@ -57,8 +57,23 @@ impl DiscordOAuth {
 }
 
 /// Pending OAuth `state` values, each mapped to the user who started the link.
-pub(crate) fn new_link_state_cache() -> Cache<String, i32> {
+pub(crate) fn new_link_state_cache<V: Clone + Send + Sync + 'static>() -> Cache<String, V> {
 	Cache::builder().time_to_live(LINK_STATE_TTL).build()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LinkFailure {
+	Cancelled,
+	AlreadyLinked,
+}
+
+impl From<LinkFailure> for LinkError {
+	fn from(failure: LinkFailure) -> Self {
+		match failure {
+			LinkFailure::Cancelled => Self::Cancelled,
+			LinkFailure::AlreadyLinked => Self::AlreadyLinked,
+		}
+	}
 }
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -104,6 +119,12 @@ struct LinkedAccountInfo {
 struct StartLinkResponse {
 	/// Open in the player's browser to authorize the link.
 	url: String,
+	state: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListQuery {
+	attempt: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -172,7 +193,15 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 async fn list(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
+	Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<LinkedAccountInfo>>, LinkError> {
+	if let Some(attempt) = query.attempt
+		&& let Some((user_id, failure)) = state.link_failures.get(&attempt).await
+		&& user_id == player.id
+	{
+		return Err(failure.into());
+	}
+
 	let links = LinkedAccount::find()
 		.filter(linked_account::Column::UserId.eq(player.id))
 		.all(&state.database)
@@ -217,7 +246,10 @@ async fn start_discord(
 	)
 	.expect("static Discord authorize url is valid");
 
-	Ok(Json(StartLinkResponse { url: url.into() }))
+	Ok(Json(StartLinkResponse {
+		url: url.into(),
+		state: link_state,
+	}))
 }
 
 #[tracing::instrument(level = "debug", skip(state, query))]
@@ -231,7 +263,31 @@ async fn discord_callback(
 		.remove(&query.state)
 		.await
 		.ok_or(LinkError::InvalidState)?;
-	let code = query.code.ok_or(LinkError::Cancelled)?;
+
+	let result = complete_discord(&state, discord, user_id, query.code).await;
+	let failure = match &result {
+		Err(LinkError::Cancelled) => Some(LinkFailure::Cancelled),
+		Err(LinkError::AlreadyLinked) => Some(LinkFailure::AlreadyLinked),
+		_ => None,
+	};
+	if let Some(failure) = failure {
+		state
+			.link_failures
+			.insert(query.state, (user_id, failure))
+			.await;
+	}
+	result?;
+
+	Ok("Your Discord account is now linked. You can close this tab.")
+}
+
+async fn complete_discord(
+	state: &ApiState,
+	discord: &DiscordOAuth,
+	user_id: i32,
+	code: Option<String>,
+) -> Result<(), LinkError> {
+	let code = code.ok_or(LinkError::Cancelled)?;
 
 	let token: DiscordToken = state
 		.client
@@ -261,15 +317,13 @@ async fn discord_callback(
 		.await?;
 
 	link(
-		&state,
+		state,
 		user_id,
 		LinkProvider::Discord,
 		discord_user.id,
 		Some(discord_user.username),
 	)
-	.await?;
-
-	Ok("Your Discord account is now linked. You can close this tab.")
+	.await
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
