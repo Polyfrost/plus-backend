@@ -22,7 +22,6 @@ use hmac::{Hmac, Mac};
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Select,
-	sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -160,21 +159,13 @@ async fn info(State(state): State<ApiState>, _bridge: Bridge) -> Result<Json<Inf
 }
 
 /// Messages players sent in support groups: not deleted, and neither sent by
-/// nor on behalf of the Support account.
-///
-/// Ids are allocated before commit, so a lower id can become visible after a
-/// higher one. Holding back the newest few seconds keeps the `after` cursor
-/// from skipping past it.
-// ponytail: fixed lag assumes inserts commit within 5s; use a delivery queue if that stops holding.
+/// nor on behalf of the Support account. `deliver` commits support messages in
+/// id order, so the `after` cursor never skips one.
 fn player_messages(support_id: i32, after: i64) -> Select<GroupMessages> {
 	GroupMessages::find()
 		.inner_join(Groups)
 		.filter(groups::Column::Kind.eq(GroupKind::Support))
 		.filter(group_messages::Column::Id.gt(after))
-		.filter(
-			Expr::col((group_messages::Entity, group_messages::Column::SentAt))
-				.lt(Expr::cust("now() - interval '5 seconds'")),
-		)
 		.filter(group_messages::Column::DeletedAt.is_null())
 		.filter(group_messages::Column::SenderId.ne(support_id))
 		.filter(
@@ -267,7 +258,7 @@ async fn send(
 
 	let message = deliver(
 		&state,
-		group.id,
+		&group,
 		&sender,
 		Some(support.id),
 		content,
@@ -297,7 +288,6 @@ mod tests {
 		let sql = player_messages(7, 42).build(DbBackend::Postgres).to_string();
 		assert!(sql.contains(r#""groups"."kind" = (CAST('support' AS "group_kind"))"#) || sql.contains("'support'"), "{sql}");
 		assert!(sql.contains(r#""group_messages"."id" > 42"#), "{sql}");
-		assert!(sql.contains(r#""group_messages"."sent_at" < (now() - interval '5 seconds')"#), "{sql}");
 		assert!(sql.contains(r#""group_messages"."deleted_at" IS NULL"#), "{sql}");
 		assert!(sql.contains(r#""group_messages"."sender_id" <> 7"#), "{sql}");
 		assert!(

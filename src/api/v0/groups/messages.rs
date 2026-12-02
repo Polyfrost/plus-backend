@@ -14,8 +14,8 @@ use chrono::{DateTime, FixedOffset, Utc};
 use entities::sea_orm_active_enums::{GroupKind, SessionInviteStatus};
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-	Set,
+	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+	QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -266,7 +266,7 @@ async fn list(
 /// `sent_by_id` (or `sender` when sent directly).
 pub(crate) async fn deliver(
 	state: &ApiState,
-	group_id: i32,
+	group: &entities::groups::Model,
 	sender: &entities::user::Model,
 	sent_by_id: Option<i32>,
 	content: &str,
@@ -274,6 +274,18 @@ pub(crate) async fn deliver(
 ) -> Result<entities::group_messages::Model, sea_orm::DbErr> {
 	use entities::{group_messages, prelude::*};
 
+	let group_id = group.id;
+	let txn = state.database.begin().await?;
+	// The support bridge polls with an id cursor, so support message ids must
+	// become visible in id order or the cursor skips the late one.
+	// ponytail: one global lock for all support sends; shard it if support volume grows.
+	if group.kind == GroupKind::Support {
+		txn.execute(Statement::from_string(
+			txn.get_database_backend(),
+			"SELECT pg_advisory_xact_lock(hashtext('support_messages'))",
+		))
+		.await?;
+	}
 	let message = GroupMessages::insert(group_messages::ActiveModel {
 		group_id: Set(group_id),
 		sender_id: Set(sender.id),
@@ -285,8 +297,9 @@ pub(crate) async fn deliver(
 		idempotency_key: Set(idempotency_key),
 		..Default::default()
 	})
-	.exec_with_returning(&state.database)
+	.exec_with_returning(&txn)
 	.await?;
+	txn.commit().await?;
 
 	notify_other_members(state, group_id, sent_by_id.unwrap_or(sender.id), || {
 		ClientBoundPacket::GroupMessageReceived {
@@ -350,7 +363,7 @@ async fn send(
 
 	let message = deliver(
 		&state,
-		id,
+		&group,
 		&player,
 		(actual_id != player.id).then_some(actual_id),
 		content,

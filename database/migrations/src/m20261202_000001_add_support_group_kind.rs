@@ -1,5 +1,7 @@
 use sea_orm_migration::prelude::*;
 
+use crate::enum_guard::refuse_if_used;
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -14,7 +16,7 @@ impl MigrationTrait for Migration {
 		Ok(())
 	}
 
-	async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
-		Ok(())
+	async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+		refuse_if_used(manager, "group_kind", &["support"]).await
 	}
 }
