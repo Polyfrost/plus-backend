@@ -144,6 +144,7 @@ pub(super) struct ApiState {
 	pub(super) oidc_codes: Cache<String, AuthorizationCode>,
 	pub(super) special_chat_targets: Vec<Uuid>,
 	pub(super) special_chat_auto_reply: Option<String>,
+	pub(super) support: Option<SupportConfig>,
 	pub(super) discord: Option<DiscordOAuth>,
 	pub(super) link_states: Cache<String, i32>,
 	pub(super) oneclient_sync: Option<SyncStorage>,
@@ -170,6 +171,20 @@ pub(super) struct ApiState {
 	pub(super) bonus_catalog: BonusCatalog,
 	pub(super) bonus_preview_limit: RateLimiter<i32>,
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
+}
+
+#[derive(Clone)]
+pub(super) struct SupportConfig {
+	pub(super) account_uuid: Uuid,
+	pub(super) bridge_token: String,
+}
+
+impl std::fmt::Debug for SupportConfig {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("SupportConfig")
+			.field("account_uuid", &self.account_uuid)
+			.finish_non_exhaustive()
+	}
 }
 
 #[derive(Clone)]
@@ -277,6 +292,10 @@ impl ApiState {
 			oidc_codes: oidc::new_authorization_code_cache(),
 			special_chat_targets: args.special_chat_targets.clone(),
 			special_chat_auto_reply: args.special_chat_auto_reply.clone(),
+			support: args
+				.support_account_uuid
+				.zip(args.support_bridge_token.clone().filter(|token| !token.is_empty()))
+				.map(|(account_uuid, bridge_token)| SupportConfig { account_uuid, bridge_token }),
 			discord: DiscordOAuth::from_args(args),
 			link_states: links::new_link_state_cache(),
 			oneclient_sync,

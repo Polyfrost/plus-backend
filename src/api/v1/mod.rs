@@ -14,6 +14,7 @@ mod roles;
 mod settings;
 mod special_chat;
 mod store;
+mod support;
 mod tokens;
 
 pub(super) use oneclient::{MAX_UNCOMPRESSED_BYTES, SyncStorage, spawn_sync_sweeper};
@@ -44,6 +45,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(dashboard::router())
 		.merge(special_chat::router())
 		.merge(store::router())
+		.merge(support::router())
 		.merge(player_cosmetics::router())
 		.merge(hello::router())
 		.merge(tokens::router())
