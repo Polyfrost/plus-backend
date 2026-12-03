@@ -12,6 +12,8 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::v0::social::invite_count;
+
 /// Something a player has to do before claiming: reach `target` of what
 /// `type` measures. Activity counts from when the reward opens.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -145,12 +147,7 @@ impl Requirement {
 					.count(db)
 					.await?,
 			),
-			(Measure::TotalReferrals, _) => count(
-				FriendReferral::find()
-					.filter(friend_referral::Column::ReferrerId.eq(player_id))
-					.count(db)
-					.await?,
-			),
+			(Measure::TotalReferrals, _) => count(invite_count(db, player_id).await?),
 			(Measure::LinkedAccount { provider }, _) => count(
 				LinkedAccount::find()
 					.filter(linked_account::Column::UserId.eq(player_id))
