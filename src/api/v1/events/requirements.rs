@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::TimeDelta;
 use entities::{
 	friend_referral, game_sessions, group_messages, linked_account, play_session, prelude::*, relationships,
@@ -20,9 +22,9 @@ pub(super) struct Requirement {
 }
 
 /// What a requirement counts. New kinds of requirement are new variants.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Measure {
+pub(super) enum Measure {
 	/// Seconds in game; the launcher does not count.
 	Playtime,
 	/// Messages sent in DMs, groups or parties.
@@ -38,6 +40,15 @@ enum Measure {
 	HostWorld,
 	/// 1 once an account on `provider` is linked, so its target is 1.
 	LinkedAccount { provider: LinkProvider },
+}
+
+impl Measure {
+	fn lifetime(&self) -> bool {
+		match self {
+			Self::Friends | Self::TotalReferrals | Self::LinkedAccount { .. } => true,
+			Self::Playtime | Self::ChatMessages | Self::Referrals | Self::HostWorld => false,
+		}
+	}
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -161,10 +172,22 @@ pub(super) async fn progress(
 	player_id: i32,
 	requirements: &[Requirement],
 	window: Option<(DateTimeWithTimeZone, DateTimeWithTimeZone)>,
+	lifetime: &mut HashMap<Measure, u32>,
 ) -> Result<Vec<Progress>, DbErr> {
 	let mut progress = Vec::with_capacity(requirements.len());
 	for requirement in requirements {
-		let current = requirement.current(db, player_id, window).await?;
+		let current = match lifetime.get(&requirement.measure) {
+			Some(&current) => Some(current),
+			None => {
+				let current = requirement.current(db, player_id, window).await?;
+				if let Some(current) = current
+					&& requirement.measure.lifetime()
+				{
+					lifetime.insert(requirement.measure.clone(), current);
+				}
+				current
+			}
+		};
 		progress.push(Progress {
 			requirement: requirement.clone(),
 			current,
