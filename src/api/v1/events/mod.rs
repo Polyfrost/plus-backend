@@ -11,6 +11,7 @@ mod rewards;
 pub(in crate::api) use gift_code_export::SKIPPED_HEADER as GIFT_CODES_SKIPPED_HEADER;
 pub(in crate::api) use gift_code_groups::resume_gift_code_generation;
 pub(in crate::api) use gift_code_revoke::spawn_revoke_sweeper as spawn_gift_code_revoke_sweeper;
+pub(in crate::api) use rewards::spawn_coupon_mirror_sweeper;
 
 use std::{
 	collections::{HashMap, HashSet},
