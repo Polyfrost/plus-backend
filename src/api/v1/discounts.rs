@@ -581,7 +581,8 @@ async fn remove(
 }
 
 /// Saved first, then pushed: a PayNow failure leaves the row for
-/// `provision-paynow --sync-discounts` to finish.
+/// `provision-paynow --sync-discounts` to finish, or for the coupon mirror
+/// sweep when it has a code.
 pub(super) async fn mirror(
 	state: &ApiState,
 	previous: Option<&discount::Model>,

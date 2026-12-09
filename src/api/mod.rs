@@ -141,6 +141,7 @@ pub(crate) async fn start(args: ServeArgs) {
 	v1::spawn_expiry_sweeper(state.clone());
 	v1::resume_gift_code_generation(state.database.clone());
 	v1::spawn_gift_code_revoke_sweeper(state.clone());
+	v1::spawn_coupon_mirror_sweeper(state.clone());
 	v1::spawn_sync_sweeper(state.clone());
 	v1::party::spawn_invite_sweeper(state.clone());
 	v1::party::spawn_offline_sweep(state.clone());
