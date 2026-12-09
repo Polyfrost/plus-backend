@@ -9,6 +9,7 @@ use sea_orm::{
 	ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
 	EntityTrait, Order, QueryFilter, QueryOrder, QuerySelect, Set,
 	prelude::{DateTimeWithTimeZone, Expr},
+	sea_query::Func,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -293,6 +294,11 @@ async fn mirror_unmirrored(state: &ApiState) -> Result<(), DbErr> {
 			Condition::any()
 				.add(discount::Column::EndsAt.is_null())
 				.add(discount::Column::EndsAt.gt(now)),
+		)
+		.filter(
+			Condition::any()
+				.add(discount::Column::AmountOffMinor.is_null())
+				.add(Expr::expr(Func::lower(Expr::col(discount::Column::Currency))).eq("usd")),
 		)
 		// Random, so rows PayNow keeps refusing cannot starve the rest.
 		.order_by(Expr::cust("random()"), Order::Asc)
