@@ -285,6 +285,27 @@ pub(super) async fn broadcast_or_log(state: &ApiState, party: Uuid) {
 	}
 }
 
+pub(super) async fn party_view_in_sync(
+	state: &ApiState,
+	party: &parties::Model,
+) -> Result<Party, DbErr> {
+	let view = party_view(state, party).await?;
+	if !state
+		.party
+		.transport_changed(party.id, view.voice.transport)
+		.await
+	{
+		return Ok(view);
+	}
+	match broadcast(state, party.id).await {
+		Ok(sent) => Ok(sent.unwrap_or(view)),
+		Err(error) => {
+			warn!("Unable to push party {} to its members: {error}", party.id);
+			Ok(view)
+		}
+	}
+}
+
 fn new_membership(party: Uuid, user_id: i32) -> party_members::ActiveModel {
 	party_members::ActiveModel {
 		party_id: Set(party),
