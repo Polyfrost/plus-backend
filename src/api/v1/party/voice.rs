@@ -22,7 +22,7 @@ use tracing::warn;
 use super::{
 	PartyError,
 	models::{VoicePass, VoiceToken, VoiceTransport},
-	roster::{party_view, require_party, room_name},
+	roster::{broadcast_or_log, party_view, require_party, room_name},
 };
 use crate::api::{
 	ApiState,
@@ -217,7 +217,11 @@ async fn token(
 	}
 
 	let (party, membership) = require_party(&state, player.id).await?;
-	if party_view(&state, &party).await?.voice.transport != VoiceTransport::Rtc {
+	let transport = party_view(&state, &party).await?.voice.transport;
+	if transport != VoiceTransport::Rtc {
+		if state.party.transport_changed(party.id, transport).await {
+			broadcast_or_log(&state, party.id).await;
+		}
 		return Err(PartyError::TransportP2p);
 	}
 

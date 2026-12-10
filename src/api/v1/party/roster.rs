@@ -209,7 +209,7 @@ pub(super) async fn party_view(
 			.unwrap_or_default(),
 	};
 
-	state.party.sync_roster(party.id, players, transport).await;
+	state.party.sync_roster(party.id, players).await;
 
 	Ok(Party {
 		id: party.id,
@@ -265,6 +265,10 @@ pub(super) async fn broadcast(
 	};
 
 	let view = party_view(state, &party).await?;
+	state
+		.party
+		.record_sent_transport(party.id, view.voice.transport)
+		.await;
 	for member in &view.members {
 		send_to_owner(state, member.player, || ClientBoundPacket::PartyUpdated {
 			party: view.clone(),
