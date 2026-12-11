@@ -1,4 +1,4 @@
-use crate::api::support::settings::AgentMode;
+use crate::api::support::{settings::AgentMode, wait};
 
 struct Text {
 	heading: &'static str,
@@ -198,7 +198,11 @@ pub(in crate::api) fn welcome(
 	welcome.push_str("\n\n");
 	welcome.push_str(text.bug);
 	match mode {
-		AgentMode::Off => {}
+		AgentMode::Off =>
+			if let Some(wait) = wait::sentence(language) {
+				welcome.push_str("\n\n");
+				welcome.push_str(&wait);
+			},
 		AgentMode::Shadow | AgentMode::Draft => {
 			welcome.push_str("\n\n");
 			welcome.push_str(text.draft);

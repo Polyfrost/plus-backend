@@ -33,7 +33,8 @@ use crate::{
 			ownership::{self, Owner},
 			persona,
 			player::{announce_messages, announce_ticket},
-			tickets
+			tickets,
+			wait
 		}
 	},
 	utils::encryption::MessageCipher
@@ -135,11 +136,11 @@ pub(in crate::api) async fn hand_off(
 		> 0;
 	let language = ticket.language.as_deref();
 	let (text, line) = if spoke {
-		let content = localized::handoff_agent(language);
+		let content = wait::with_wait(localized::handoff_agent(language), language);
 		let line = messages::insert(db, cipher, NewMessage {
 			ticket_id: ticket.id,
 			author_kind: Some(SupportAuthorKind::Agent),
-			content,
+			content: &content,
 			agent_run_id: handoff.run_id,
 			..Default::default()
 		})
@@ -149,9 +150,9 @@ pub(in crate::api) async fn hand_off(
 			line
 		)
 	} else {
-		let content = localized::handoff_system(language);
-		let line = messages::system_line(db, cipher, ticket.id, content).await?;
-		(content.to_owned(), line)
+		let content = wait::with_wait(localized::handoff_system(language), language);
+		let line = messages::system_line(db, cipher, ticket.id, &content).await?;
+		(content, line)
 	};
 	let queued = discord::line(db, cipher, &contact, &ticket, &text, json!([])).await?;
 	let mut data = json!({

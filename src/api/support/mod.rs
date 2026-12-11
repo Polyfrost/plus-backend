@@ -61,6 +61,7 @@ mod sweepers;
 mod test_builds;
 mod tickets;
 mod versions;
+mod wait;
 mod webhooks;
 
 use std::{fmt, sync::Arc, time::Duration};
@@ -95,7 +96,8 @@ pub(in crate::api) use self::{
 	releases::spawn_release_checks,
 	stream::{Ack as SupportBridgeAck, ServiceEvent as SupportBridgeEvent},
 	sweepers::spawn_support_sweepers,
-	test_builds::spawn_test_build_sender
+	test_builds::spawn_test_build_sender,
+	wait::spawn_wait_estimator
 };
 use crate::{
 	api::ApiState,
@@ -280,6 +282,7 @@ pub(in crate::api) fn router() -> ApiRouter<ApiState> {
 		.merge(test_builds::router())
 		.merge(outcomes::router())
 		.merge(known::router())
+		.merge(wait::router())
 }
 
 pub(in crate::api) fn public_router() -> ApiRouter<ApiState> {

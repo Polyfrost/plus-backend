@@ -161,6 +161,7 @@ pub(crate) async fn start(args: ServeArgs) {
 	support::spawn_incident_worker(state.clone());
 	support::spawn_test_build_sender(state.clone());
 	support::spawn_outcome_asker(state.clone());
+	support::spawn_wait_estimator(state.clone());
 	support::spawn_issue_sync(state.clone());
 	oauth::spawn_sweeper(state.clone());
 

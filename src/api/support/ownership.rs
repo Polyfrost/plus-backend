@@ -86,6 +86,15 @@ pub(super) async fn set_owner(
 ) -> Result<support_tickets::Model, DbErr> {
 	let now = Utc::now().fixed_offset();
 	let ticket_id = ticket.id;
+	let mut data = data;
+	if let (
+		Some(since),
+		Owner::Claimed(_) | Owner::Assigned { .. },
+		Value::Object(fields)
+	) = (ticket.up_for_grabs_since, owner, &mut data)
+	{
+		fields.insert("up_since".to_owned(), json!(since));
+	}
 	held::drop_held(db, ticket_id, kind).await?;
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	match owner {

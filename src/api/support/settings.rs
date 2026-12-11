@@ -56,7 +56,8 @@ pub(crate) struct SupportSettings {
 	pub(crate) releases: SupportReleaseSettings,
 	pub(crate) issues: SupportIssueSettings,
 	pub(crate) panel: SupportPanelSettings,
-	pub(crate) pointer: SupportPointerSettings
+	pub(crate) pointer: SupportPointerSettings,
+	pub(crate) cover_hours_utc: [u8; 2]
 }
 
 impl Default for SupportSettings {
@@ -82,7 +83,8 @@ impl Default for SupportSettings {
 			releases: SupportReleaseSettings::default(),
 			issues: SupportIssueSettings::default(),
 			panel: SupportPanelSettings::default(),
-			pointer: SupportPointerSettings::default()
+			pointer: SupportPointerSettings::default(),
+			cover_hours_utc: [14, 3]
 		}
 	}
 }
@@ -988,6 +990,10 @@ impl SupportSettings {
 			(
 				self.help_url.is_empty() || self.help_url.starts_with("https://"),
 				"support.help_url must be an https link"
+			),
+			(
+				self.cover_hours_utc.iter().all(|hour| *hour < 24),
+				"support.cover_hours_utc must be two hours from 0 to 23"
 			),
 			(
 				self.alt.discord_only_unsolved >= 1
