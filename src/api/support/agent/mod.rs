@@ -4,6 +4,7 @@ pub(in crate::api) mod audit;
 mod code;
 mod drafts;
 mod escalate;
+pub(in crate::api) mod evals;
 pub(in crate::api) mod events;
 pub(in crate::api) mod fanout;
 mod files;
@@ -26,7 +27,7 @@ pub(in crate::api) mod watchdog;
 
 pub(in crate::api) use turns::live;
 
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
 
 use aide::{
 	axum::{
@@ -45,7 +46,12 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
-	api_tokens::{OPENAPI_SECURITY_NAME, SCOPE_SUPPORT_AGENT, TOKEN_HEADER},
+	api_tokens::{
+		OPENAPI_SECURITY_NAME,
+		ResolvedToken,
+		SCOPE_SUPPORT_AGENT,
+		TOKEN_HEADER
+	},
 	permissions::perm,
 	rate_limit::{ClientAddress, address_key},
 	settings::Settings,
@@ -80,6 +86,18 @@ impl FromRequestParts<ApiState> for AgentCaller {
 		parts: &mut Parts,
 		state: &ApiState
 	) -> Result<Self, SupportError> {
+		Self::from_parts(parts, state, true)
+			.await
+			.map(|(caller, _)| caller)
+	}
+}
+
+impl AgentCaller {
+	pub(super) async fn from_parts(
+		parts: &mut Parts,
+		state: &ApiState,
+		require_on: bool
+	) -> Result<(Self, Arc<ResolvedToken>), SupportError> {
 		let token = parts
 			.headers
 			.get(TOKEN_HEADER)
@@ -95,7 +113,10 @@ impl FromRequestParts<ApiState> for AgentCaller {
 			token,
 			ip
 		};
-		caller.check(state).await?;
+		let resolved = caller.token(state).await?;
+		if require_on {
+			Self::require_agent_on(state)?;
+		}
 		let run_id = parts
 			.headers
 			.get(RUN_HEADER)
@@ -103,12 +124,22 @@ impl FromRequestParts<ApiState> for AgentCaller {
 			.and_then(|value| Uuid::parse_str(value.trim()).ok())
 			.filter(|id| !id.is_nil())
 			.ok_or_else(|| SupportError::invalid("Send the run's UUID as X-Agent-Run"))?;
-		Ok(Self { run_id, ..caller })
+		Ok((Self { run_id, ..caller }, resolved))
 	}
-}
 
-impl AgentCaller {
 	pub(in crate::api) async fn check(&self, state: &ApiState) -> SupportResult<()> {
+		self.token(state).await?;
+		Self::require_agent_on(state)
+	}
+
+	fn require_agent_on(state: &ApiState) -> SupportResult<()> {
+		if !state.settings.get().support_agent.any_on() {
+			return Err(SupportError::Forbidden("The support agent is off"));
+		}
+		Ok(())
+	}
+
+	async fn token(&self, state: &ApiState) -> SupportResult<Arc<ResolvedToken>> {
 		let resolved = state
 			.api_tokens
 			.resolve(&self.token, self.ip)
@@ -121,10 +152,7 @@ impl AgentCaller {
 				"This token can't use the support agent API"
 			));
 		}
-		if !state.settings.get().support_agent.any_on() {
-			return Err(SupportError::Forbidden("The support agent is off"));
-		}
-		Ok(())
+		Ok(resolved)
 	}
 }
 
@@ -191,6 +219,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/agent/support/usage",
 			post_with(usage::usage, usage::usage_doc)
+		)
+		.api_route(
+			"/agent/support/eval-runs",
+			post_with(evals::record, evals::record_doc)
 		)
 		.api_route(
 			"/agent/support/tickets/{id}/turn/{turn_id}/key",

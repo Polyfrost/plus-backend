@@ -35,6 +35,7 @@ use crate::api::{
 		SupportError,
 		SupportResult,
 		agent::{
+			evals::{self, PreLaunchEval, RegressionRuns},
 			fanout,
 			pacing::{self, PoolUsage},
 			quality::{QUALITY_HOURS, by_category}
@@ -391,9 +392,9 @@ pub(super) struct PersonaResults {
 pub(super) struct Rollout {
 	launched_at: Option<DateTime<FixedOffset>>,
 	window_ends_at: Option<DateTime<FixedOffset>>,
-	pre_launch_eval: Option<Value>,
+	pre_launch_eval: Option<PreLaunchEval>,
 	persona_test: PersonaResults,
-	regression: Option<Value>
+	regression: Option<RegressionRuns>
 }
 
 fn label(arm: Arm) -> &'static str {
@@ -470,8 +471,12 @@ pub(super) fn rollout_doc(op: TransformOperation) -> TransformOperation {
 			 tickets created in that window, per arm, with rates as shares (`null` \
 			 where there's nothing to divide by). Thumbs-downs are a share of rated \
 			 tickets and reopens a share of resolved ones. `picked` is the arm chosen \
-			 after the test. The replay eval and the regression suite aren't recorded \
-			 yet, so both are `null`. Requires `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
+			 after the test. `pre_launch_eval` is the latest replay eval run recorded \
+			 as `pre_launch`. `regression` sums up the runs recorded as `regression`: \
+			 the live version is the latest one that passed (else the pre-launch \
+			 run's), and `blocked` is set while the latest run scored lower than its \
+			 baseline. Both are `null` until a run is recorded. Requires `VIEW_SUPPORT` \
+			 or `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -483,13 +488,14 @@ pub(super) async fn rollout(
 	let settings = state.settings.get();
 	let db = &state.database;
 	let launched = launched_at(db).await?;
+	let (pre_launch_eval, regression) = evals::rollout_runs(db).await?;
 	Ok(Json(Rollout {
 		launched_at: launched,
 		window_ends_at: launched.map(|start| start + TimeDelta::days(TEST_DAYS)),
-		pre_launch_eval: None,
+		pre_launch_eval,
 		persona_test: persona_test(db, &settings.support_agent, launched, Utc::now())
 			.await?,
-		regression: None
+		regression
 	}))
 }
 
