@@ -98,6 +98,8 @@ pub use super::session_invites::Entity as SessionInvites;
 pub use super::special_chat_cooldowns::Entity as SpecialChatCooldowns;
 pub use super::subscription::Entity as Subscription;
 pub use super::support_agent_keys::Entity as SupportAgentKeys;
+pub use super::support_agent_org_pulls::Entity as SupportAgentOrgPulls;
+pub use super::support_agent_org_usage::Entity as SupportAgentOrgUsage;
 pub use super::support_agent_turns::Entity as SupportAgentTurns;
 pub use super::support_agent_usage::Entity as SupportAgentUsage;
 pub use super::support_alerts::Entity as SupportAlerts;

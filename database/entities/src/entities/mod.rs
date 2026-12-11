@@ -101,6 +101,8 @@ pub mod session_invites;
 pub mod special_chat_cooldowns;
 pub mod subscription;
 pub mod support_agent_keys;
+pub mod support_agent_org_pulls;
+pub mod support_agent_org_usage;
 pub mod support_agent_turns;
 pub mod support_agent_usage;
 pub mod support_alerts;
