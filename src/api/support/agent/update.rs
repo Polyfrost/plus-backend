@@ -312,7 +312,10 @@ async fn macro_allows(
 ) -> SupportResult<bool> {
 	let last = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket_id))
-		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
+		.filter(
+			support_messages::Column::AuthorKind
+				.is_in([SupportAuthorKind::Agent, SupportAuthorKind::Auto])
+		)
 		.filter(support_messages::Column::ToAgent.eq(false))
 		.filter(
 			support_messages::Column::Internal

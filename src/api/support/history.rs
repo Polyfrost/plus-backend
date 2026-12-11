@@ -52,6 +52,7 @@ const SAFETY_KEYS: &[&str] = &[
 	"support_agent.shared_hosts",
 	"support_agent.human_keywords",
 	"support_agent.human_only_keywords",
+	"support_agent.human_only_categories",
 	"support_agent.self_harm_keywords",
 	"support_agent.data_loss_keywords",
 	"support_agent.money_patterns",

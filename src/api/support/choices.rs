@@ -41,6 +41,7 @@ use crate::api::{
 		deliveries::{self, PRIMARY, SECONDARY},
 		discord::{self, Say},
 		events,
+		guardrails,
 		intake::{ContactMessage, Context},
 		language,
 		limits::{self, NewTicketCheck, Refusal},
@@ -508,6 +509,7 @@ async fn start_gathering(
 	if !person_owned
 		|| ticket.info_gathering_since.is_some()
 		|| mode != AgentMode::Send
+		|| guardrails::human_only_category(ticket.category.as_deref(), context.agent)
 		|| context
 			.contact
 			.agent_cutoff_until

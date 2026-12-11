@@ -395,6 +395,7 @@ pub(crate) struct SupportAgentSettings {
 	pub(crate) link_approval_timeout_secs: u64,
 	pub(crate) human_keywords: Vec<String>,
 	pub(crate) human_only_keywords: Vec<String>,
+	pub(crate) human_only_categories: Vec<String>,
 	pub(crate) self_harm_keywords: Vec<String>,
 	pub(crate) data_loss_keywords: Vec<String>,
 	pub(crate) money_patterns: Vec<String>,
@@ -574,11 +575,11 @@ impl Default for SupportAgentSettings {
 				"appeal",
 				"delete my data",
 				"privacy request",
-				"partnership",
 				"lawyer",
 				"legal action",
 				"harassment"
 			]),
+			human_only_categories: strings(&["cosmetics_store", "account", "appeal"]),
 			self_harm_keywords: strings(&[
 				"kill myself",
 				"suicide",
@@ -731,6 +732,14 @@ impl SupportAgentSettings {
 					.keys()
 					.all(|category| valid_key(category)),
 				"support_agent.category_modes keys must be category names"
+			),
+			(
+				self.human_only_categories.len() <= MAX_LIST
+					&& self
+						.human_only_categories
+						.iter()
+						.all(|category| valid_key(category)),
+				"support_agent.human_only_categories must be category names"
 			),
 			(
 				caps.replies_per_ticket > 0

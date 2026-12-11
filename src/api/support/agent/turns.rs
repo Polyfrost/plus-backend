@@ -74,7 +74,7 @@ use crate::{
 			discord,
 			escalation,
 			events,
-			guardrails::{self, SELF_HARM},
+			guardrails::{self, HUMAN_ONLY, SELF_HARM},
 			held,
 			incidents,
 			messages,
@@ -525,7 +525,13 @@ async fn stop_for(
 	if let Some(reason) = asks_for_person(db, cipher, agent, ticket.id).await? {
 		return Ok(Some(Stop::HandOff(reason)));
 	}
+	if guardrails::human_only_category(ticket.category.as_deref(), agent) {
+		return Ok(Some(Stop::HandOff(HUMAN_ONLY)));
+	}
 	if ticket.assignment == Some(SupportAssignment::Agent) {
+		if replied_after_not_support(db, ticket).await? {
+			return Ok(Some(Stop::HandOff(HUMAN_ONLY)));
+		}
 		if let Some(reason) = repeat_contact(db, ticket).await? {
 			return Ok(Some(Stop::HandOff(reason)));
 		}
@@ -548,6 +554,12 @@ const REOPENS_SQL: &str =
 	 r.ticket_id = e.ticket_id AND r.kind = 'status' AND r.data->>'to' = 'resolved' AND \
 	 r.id < e.id ORDER BY r.id DESC LIMIT 1) = 'agent'";
 
+const NOT_SUPPORT_REPLIES_SQL: &str =
+	"SELECT count(*) AS count FROM support_events WHERE ticket_id = $1 AND kind = \
+	 'status' AND data->>'from' = 'resolved' AND data->>'to' = 'open' AND \
+	 data->>'resolution' = 'not_support' AND data->>'reason' IN ('contact_reply', \
+	 'same_problem', 'link') AND created_at > $2";
+
 const REPEATS_SQL: &str = "SELECT count(*) AS count FROM support_tickets WHERE \
                            contact_id = $1 AND category = $2 AND created_at <= $3 AND \
                            created_at > $4 AND COALESCE(project_ids[1]::text, '') = $5";
@@ -565,6 +577,18 @@ async fn count(
 	.one(db)
 	.await?
 	.map_or(0, |row| row.count))
+}
+
+async fn replied_after_not_support(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<bool, DbErr> {
+	let stint = agent_stint(db, ticket).await?;
+	Ok(count(db, NOT_SUPPORT_REPLIES_SQL, vec![
+		ticket.id.into(),
+		stint.since.into(),
+	])
+	.await? > 0)
 }
 
 async fn repeat_contact(

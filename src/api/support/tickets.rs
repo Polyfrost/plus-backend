@@ -372,6 +372,7 @@ pub(super) async fn reopen(
 	decide_choices_as: Option<(SupportChoiceOutcome, Release<'_>)>
 ) -> Result<Reopened, DbErr> {
 	let previous = ticket.status;
+	let resolution = ticket.resolution;
 	let now = Utc::now().fixed_offset();
 	let mut released_choices = Vec::new();
 	if let Some((outcome, release)) = decide_choices_as {
@@ -396,7 +397,12 @@ pub(super) async fn reopen(
 		reopened.id,
 		actor,
 		"status",
-		json!({ "from": previous, "to": SupportTicketStatus::Open, "reason": reason })
+		json!({
+			"from": previous,
+			"to": SupportTicketStatus::Open,
+			"reason": reason,
+			"resolution": resolution,
+		})
 	)
 	.await?;
 	Ok(Reopened {
@@ -906,7 +912,9 @@ pub(super) async fn hold_if_greeting(
 	content: &str,
 	attachments: usize
 ) -> Result<(support_tickets::Model, Option<support_messages::Model>), DbErr> {
-	if !is_greeting_only(content, attachments, agent) {
+	if guardrails::human_only_category(ticket.category.as_deref(), agent)
+		|| !is_greeting_only(content, attachments, agent)
+	{
 		return Ok((ticket, None));
 	}
 	let greeting = messages::insert(db, cipher, NewMessage {

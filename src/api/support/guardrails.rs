@@ -8,6 +8,7 @@ use crate::api::support::{copy, settings::SupportAgentSettings};
 
 const PHRASE_CHARS: usize = 80;
 pub(super) const SELF_HARM: &str = "self_harm";
+pub(super) const HUMAN_ONLY: &str = "human_only";
 
 static LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
 	Regex::new(
@@ -207,6 +208,18 @@ pub(super) fn has_phrase(text: &str, phrases: &[String]) -> bool {
 	})
 }
 
+pub(super) fn human_only_category(
+	category: Option<&str>,
+	agent: &SupportAgentSettings
+) -> bool {
+	category.is_some_and(|category| {
+		agent
+			.human_only_categories
+			.iter()
+			.any(|listed| listed == category)
+	})
+}
+
 pub(super) fn person_reason(
 	text: &str,
 	agent: &SupportAgentSettings
@@ -214,7 +227,7 @@ pub(super) fn person_reason(
 	if has_phrase(text, &agent.self_harm_keywords) {
 		Some(SELF_HARM)
 	} else if has_phrase(text, &agent.human_only_keywords) {
-		Some("human_only")
+		Some(HUMAN_ONLY)
 	} else if has_phrase(text, &agent.human_keywords) {
 		Some("human")
 	} else {

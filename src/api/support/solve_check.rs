@@ -30,6 +30,7 @@ use crate::{
 			copy,
 			discord,
 			events,
+			guardrails,
 			held,
 			messages,
 			persona,
@@ -206,7 +207,11 @@ pub(super) async fn press(
 	let mode = settings
 		.support_agent
 		.effective_mode(ticket.category.as_deref(), &ticket.project_ids);
-	if mode != AgentMode::Send {
+	if mode != AgentMode::Send
+		|| guardrails::human_only_category(
+			ticket.category.as_deref(),
+			&settings.support_agent
+		) {
 		return resolve_with(
 			db,
 			cipher,
