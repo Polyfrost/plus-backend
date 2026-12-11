@@ -2,6 +2,7 @@ pub(in crate::api) mod access;
 mod agent_settings;
 pub(in crate::api) mod attachments;
 mod contacts;
+mod crashes;
 mod escalation;
 pub(in crate::api) mod events;
 pub(in crate::api::support) mod exports;
@@ -159,6 +160,19 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/support/exports/{id}",
 			get_with(exports::get, exports::get_doc)
+		)
+		.api_route(
+			"/admin/support/crashes",
+			get_with(crashes::list, crashes::list_doc)
+		)
+		.api_route(
+			"/admin/support/crashes/{fingerprint}/link",
+			post_with(crashes::link, crashes::link_doc)
+		)
+		.api_route(
+			"/admin/support/crashes/{fingerprint}/ignore",
+			put_with(crashes::ignore, crashes::ignore_doc)
+				.delete_with(crashes::unignore, crashes::unignore_doc)
 		)
 		.api_route(
 			"/admin/support/tickets/{id}/github-issue",

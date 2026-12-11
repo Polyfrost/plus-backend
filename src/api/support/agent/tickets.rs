@@ -67,6 +67,7 @@ use crate::{
 			},
 			contacts,
 			copy,
+			crashes,
 			messages::{self, NewMessage},
 			persona,
 			screening::{Item, Known, Seen, filter, summary_attachment},
@@ -303,7 +304,8 @@ pub(super) struct AgentMatchingIssue {
 	number: Option<i32>,
 	title: String,
 	state: SupportIssueState,
-	signatures: Vec<String>
+	signatures: Vec<String>,
+	fingerprint: Option<String>
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -354,9 +356,10 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 marked as untrusted; GitHub text inside a whisper is. `matching_issue` is \
 			 an open issue linked to another ticket whose log summary has exactly the \
 			 same matched `signatures` (and the same suspected mod when both name one), \
-			 set when the ticket has signatures and no open linked issue yet. `409 \
-			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
-			 mode is `off`."
+			 set when the ticket has signatures and no open linked issue yet. A crash \
+			 fingerprint linked to an open filed issue matches too, with `fingerprint` \
+			 set. `409 not_agent_owned` when the agent can't act on the ticket, `403` \
+			 when its mode is `off`."
 		)
 		.tag("support-agent")
 }
@@ -369,6 +372,20 @@ async fn matching_issue(
 	let Some(summary) = summary else {
 		return Ok(None);
 	};
+	if let Some(fingerprint) = crashes::of_summary(Some(summary))
+		&& let Some(issue) = crashes::open_issue(db, fingerprint).await?
+		&& issue.number.is_some()
+	{
+		return Ok(Some(AgentMatchingIssue {
+			issue_id: issue.id,
+			repo: issue.repo,
+			number: issue.number,
+			title: issue.title,
+			state: issue.state,
+			signatures: Vec::new(),
+			fingerprint: Some(fingerprint.to_owned())
+		}));
+	}
 	let signatures: Vec<String> = summary
 		.get("signatures")
 		.and_then(Value::as_array)
@@ -405,7 +422,8 @@ async fn matching_issue(
 			number: issue.number,
 			title: issue.title,
 			state: issue.state,
-			signatures
+			signatures,
+			fingerprint: None
 		}))
 }
 

@@ -583,6 +583,9 @@ async fn resummarize(state: ApiState, ticket_id: Uuid) {
 	for id in ids {
 		match logs::on_message(&state, ticket_id, id).await {
 			Ok(Some(intake)) if intake.summarized => {
+				if let Some(crash) = &intake.crash {
+					logs::record_crash(&state, ticket_id, crash).await;
+				}
 				incidents::recheck(&state, ticket_id, Some(intake.logs.texts())).await;
 				return;
 			}

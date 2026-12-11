@@ -131,6 +131,7 @@ pub use super::support_reviews::Entity as SupportReviews;
 pub use super::support_rules::Entity as SupportRules;
 pub use super::support_audit_runs::Entity as SupportAuditRuns;
 pub use super::support_eval_runs::Entity as SupportEvalRuns;
+pub use super::support_crash_fingerprints::Entity as SupportCrashFingerprints;
 pub use super::support_data_exports::Entity as SupportDataExports;
 pub use super::support_screenings::Entity as SupportScreenings;
 pub use super::support_settings_history::Entity as SupportSettingsHistory;

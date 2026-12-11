@@ -34,6 +34,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		crashes,
 		discord,
 		projects::{crash_lines, find_word},
 		redaction,
@@ -316,6 +317,133 @@ fn exception_of(text: &str) -> Option<LogException> {
 		}
 	}
 	None
+}
+
+fn unprefixed(line: &str) -> &str {
+	let mut rest = line.trim();
+	let mut prefixed = false;
+	while let Some(inner) = rest.strip_prefix('[')
+		&& let Some((_, after)) = inner.split_once(']')
+	{
+		rest = after.trim_start();
+		prefixed = true;
+	}
+	if prefixed {
+		if let Some(inner) = rest.strip_prefix('(')
+			&& let Some((_, after)) = inner.split_once(')')
+		{
+			rest = after.trim_start();
+		}
+		rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
+	}
+	rest
+}
+
+fn trace_head(line: &str) -> &str {
+	let rest = unprefixed(line);
+	rest.strip_prefix("Caused by:").map_or(rest, str::trim_start)
+}
+
+fn crash_marker(line: &str) -> bool {
+	line.contains("---- Minecraft Crash Report ----")
+		|| line.contains("/FATAL]")
+		|| unprefixed(line).starts_with("Exception in thread ")
+}
+
+struct Trace<'a> {
+	line: usize,
+	exception: String,
+	frames: Vec<&'a str>
+}
+
+fn omitted(line: &str) -> Option<usize> {
+	line.trim()
+		.strip_prefix("... ")?
+		.strip_suffix(" more")?
+		.parse()
+		.ok()
+}
+
+fn in_chain(line: &str) -> bool {
+	let head = unprefixed(line);
+	frame_of(line).is_some()
+		|| omitted(line).is_some()
+		|| head.starts_with("Caused by:")
+		|| head.starts_with("Suppressed:")
+}
+
+fn traces<'a>(lines: &[&'a str]) -> Vec<Trace<'a>> {
+	let Some(regex) = EXCEPTION.as_ref() else {
+		return Vec::new();
+	};
+	let kind = |line: &str| {
+		regex
+			.captures(trace_head(line))
+			.and_then(|captures| captures.get(1))
+			.map(|matched| matched.as_str().to_owned())
+	};
+	let mut found = Vec::new();
+	let mut index = 0;
+	while index < lines.len() {
+		let starts = lines
+			.get(index + 1)
+			.is_some_and(|next| frame_of(next).is_some());
+		let head = unprefixed(lines[index]);
+		let nested = head.starts_with("Caused by:") || head.starts_with("Suppressed:");
+		let exception = (starts && !nested).then(|| kind(lines[index])).flatten();
+		let Some(mut exception) = exception else {
+			index += 1;
+			continue;
+		};
+		let mut frames: Vec<&str> = lines[index + 1..]
+			.iter()
+			.map_while(|line| frame_of(*line))
+			.collect();
+		let mut next = index + 1 + frames.len();
+		let indent = indent_of(lines[index]);
+		while let Some(line) = lines.get(next).copied().filter(|line| in_chain(line)) {
+			next += 1;
+			if indent_of(line) != indent || !unprefixed(line).starts_with("Caused by:") {
+				continue;
+			}
+			let Some(cause) = kind(line) else {
+				continue;
+			};
+			let mut own: Vec<&str> = lines[next..]
+				.iter()
+				.map_while(|line| frame_of(*line))
+				.collect();
+			next += own.len();
+			let shared = lines.get(next).and_then(|line| omitted(line)).unwrap_or(0);
+			if own.is_empty() && shared == 0 {
+				continue;
+			}
+			own.extend_from_slice(&frames[frames.len().saturating_sub(shared)..]);
+			frames = own;
+			exception = cause;
+		}
+		found.push(Trace {
+			line: index,
+			exception,
+			frames
+		});
+		index = next;
+	}
+	found
+}
+
+pub(super) fn trace_of(text: &str) -> Option<(String, Vec<&str>)> {
+	let lines: Vec<&str> = text.lines().collect();
+	let mut found = traces(&lines);
+	let crash = lines
+		.iter()
+		.position(|line| crash_marker(line))
+		.and_then(|marker| found.iter().position(|trace| trace.line >= marker));
+	let picked = match crash {
+		Some(at) => found.swap_remove(at),
+		None => found.pop()?
+	};
+	Some((picked.exception, picked.frames))
 }
 
 fn indent_of(line: &str) -> usize {
@@ -784,8 +912,16 @@ async fn mod_sets(state: &ApiState) -> SupportResult<ModSets> {
 	Ok(sets)
 }
 
-fn summary_of(file: &LogFile, message_id: i64, sets: &ModSets) -> Value {
+fn summary_of(
+	file: &LogFile,
+	message_id: i64,
+	sets: &ModSets,
+	packages: &[String]
+) -> (Value, Option<crashes::CrashFingerprint>) {
 	let parsed = &file.parsed;
+	let crash = matches!(parsed.kind, Some(LogKind::CrashReport | LogKind::GameLog))
+		.then(|| crashes::crash_fingerprint(&file.text, packages))
+		.flatten();
 	let (polyfrost, bundled) = (&sets.polyfrost, &sets.bundled);
 	let suspected = if matches!(parsed.kind, Some(LogKind::CrashReport | LogKind::HsErr))
 	{
@@ -815,7 +951,7 @@ fn summary_of(file: &LogFile, message_id: i64, sets: &ModSets) -> Value {
 			.find(|entry| entry.id.eq_ignore_ascii_case(id))
 			.and_then(|entry| entry.version.as_deref())
 	});
-	json!({
+	let summary = json!({
 		"kind": parsed.kind,
 		"message_id": message_id,
 		"attachment_id": file.attachment.id,
@@ -833,8 +969,31 @@ fn summary_of(file: &LogFile, message_id: i64, sets: &ModSets) -> Value {
 		"suspected_mod": suspected,
 		"signatures": parsed.signatures,
 		"exception": parsed.exception,
+		"fingerprint": crash.as_ref().map(|crash| crash.fingerprint.as_str()),
 		"parsed_at": Utc::now().fixed_offset(),
-	})
+	});
+	(summary, crash)
+}
+
+pub(in crate::api) struct Crash {
+	parsed: Parsed,
+	fingerprint: crashes::CrashFingerprint
+}
+
+pub(in crate::api) async fn record_crash(
+	state: &ApiState,
+	ticket_id: Uuid,
+	crash: &Crash
+) {
+	let recorded = match tickets::by_id(&state.database, ticket_id).await {
+		Ok(Some(ticket)) =>
+			crashes::record(state, &ticket, &crash.parsed, &crash.fingerprint).await,
+		Ok(None) => Ok(()),
+		Err(error) => Err(error)
+	};
+	if let Err(error) = recorded {
+		tracing::warn!(%error, "couldn't record a crash fingerprint");
+	}
 }
 
 pub(in crate::api) async fn summarize(
@@ -842,7 +1001,7 @@ pub(in crate::api) async fn summarize(
 	ticket_id: Uuid,
 	message_id: i64,
 	logs: &MessageLogs
-) -> SupportResult<bool> {
+) -> SupportResult<(bool, Option<Crash>)> {
 	let Some(best) = logs
 		.files
 		.iter()
@@ -855,10 +1014,11 @@ pub(in crate::api) async fn summarize(
 		.min_by_key(|(rank, _)| *rank)
 		.map(|(_, file)| file)
 	else {
-		return Ok(false);
+		return Ok((false, None));
 	};
 	let sets = mod_sets(state).await?;
-	let summary = summary_of(best, message_id, &sets);
+	let packages = state.settings.get().support.crash_packages.clone();
+	let (summary, crash) = summary_of(best, message_id, &sets, &packages);
 	let updated = SupportTickets::update_many()
 		.col_expr(support_tickets::Column::LogSummary, Expr::value(summary))
 		.filter(support_tickets::Column::Id.eq(ticket_id))
@@ -870,17 +1030,24 @@ pub(in crate::api) async fn summarize(
 		.exec(&state.database)
 		.await?;
 	if updated.rows_affected == 0 {
-		return Ok(false);
+		return Ok((false, None));
 	}
 	if let Some(ticket) = tickets::by_id(&state.database, ticket_id).await? {
 		state.support_runtime.staff_events().ticket_updated(&ticket);
 	}
-	Ok(true)
+	Ok((
+		true,
+		crash.map(|fingerprint| Crash {
+			parsed: best.parsed.clone(),
+			fingerprint
+		})
+	))
 }
 
 pub(in crate::api) struct Intake {
 	pub(in crate::api) logs: MessageLogs,
-	pub(in crate::api) summarized: bool
+	pub(in crate::api) summarized: bool,
+	pub(in crate::api) crash: Option<Crash>
 }
 
 pub(in crate::api) async fn on_message(
@@ -902,9 +1069,16 @@ pub(in crate::api) async fn on_message(
 		return Ok(None);
 	}
 	let logs = read(state, message_id).await?;
-	let summarized = !message.awaiting_choice
-		&& summarize(state, ticket_id, message_id, &logs).await?;
-	Ok(Some(Intake { logs, summarized }))
+	let (summarized, crash) = if message.awaiting_choice {
+		(false, None)
+	} else {
+		summarize(state, ticket_id, message_id, &logs).await?
+	};
+	Ok(Some(Intake {
+		logs,
+		summarized,
+		crash
+	}))
 }
 
 #[cfg(test)]

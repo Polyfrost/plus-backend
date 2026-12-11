@@ -10,6 +10,7 @@ mod bridge;
 mod choices;
 mod contacts;
 mod count_comment;
+pub(in crate::api) mod crashes;
 mod deliveries;
 mod discord;
 mod encrypted;

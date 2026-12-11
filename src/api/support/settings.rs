@@ -29,6 +29,15 @@ pub(crate) const DEFAULT_CATEGORIES: &[&str] = &[
 	"other"
 ];
 
+const DEFAULT_CRASH_PACKAGES: &[&str] = &[
+	"org.polyfrost.",
+	"cc.polyfrost.",
+	"net.caffeinemc.",
+	"net.irisshaders.",
+	"net.coderbot.iris."
+];
+const MAX_CRASH_PACKAGES: usize = 200;
+
 const DEFAULT_KB_CATEGORIES: &[(&str, &[&str])] = &[
 	("crash", &["general-known-issues", "issue-diagnosis"]),
 	("bug", &["general-known-issues", "issue-diagnosis"]),
@@ -57,7 +66,8 @@ pub(crate) struct SupportSettings {
 	pub(crate) issues: SupportIssueSettings,
 	pub(crate) panel: SupportPanelSettings,
 	pub(crate) pointer: SupportPointerSettings,
-	pub(crate) cover_hours_utc: [u8; 2]
+	pub(crate) cover_hours_utc: [u8; 2],
+	pub(crate) crash_packages: Vec<String>
 }
 
 impl Default for SupportSettings {
@@ -84,7 +94,11 @@ impl Default for SupportSettings {
 			issues: SupportIssueSettings::default(),
 			panel: SupportPanelSettings::default(),
 			pointer: SupportPointerSettings::default(),
-			cover_hours_utc: [14, 3]
+			cover_hours_utc: [14, 3],
+			crash_packages: DEFAULT_CRASH_PACKAGES
+				.iter()
+				.map(|&package| package.to_owned())
+				.collect()
 		}
 	}
 }
@@ -1027,6 +1041,18 @@ impl SupportSettings {
 			(
 				(1..=720).contains(&self.pointer.cooldown_hours),
 				"support.pointer.cooldown_hours must be between 1 and 720"
+			),
+			(
+				self.crash_packages.len() <= MAX_CRASH_PACKAGES
+					&& self.crash_packages.iter().all(|package| {
+						!package.is_empty()
+							&& package.len() <= 200
+							&& package.chars().all(|character| {
+								character.is_ascii_alphanumeric()
+									|| matches!(character, '.' | '_' | '$')
+							})
+					}),
+				"support.crash_packages must hold at most 200 Java package prefixes"
 			),
 			(
 				self.pointer.channels.len() <= MAX_LIST

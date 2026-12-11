@@ -709,6 +709,9 @@ async fn run_each(state: &ApiState, ticket_id: Uuid, message_ids: Vec<i64>) {
 			texts.as_ref().map(|(texts, _)| texts.as_slice())
 		)
 		.await;
+		if let Some(crash) = intake.as_ref().and_then(|intake| intake.crash.as_ref()) {
+			logs::record_crash(state, ticket_id, crash).await;
+		}
 		let summarized = intake.as_ref().is_some_and(|intake| intake.summarized);
 		let arrived = summarized
 			.then(|| texts.as_ref().map(|(texts, _)| texts.clone()))
