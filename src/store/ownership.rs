@@ -9,10 +9,13 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, Utc};
 use entities::{
-	ownership_grant, player_owned_cosmetic, prelude::*,
-	sea_orm_active_enums::TransactionProvider,
+	cosmetic, ownership_grant, player_owned_cosmetic, prelude::*,
+	sea_orm_active_enums::{OwnershipEventKind, TransactionProvider},
+	transaction, transaction_line,
 };
 use sea_orm::{ActiveValue, DbErr, QueryOrder as _, QuerySelect as _, Set, Statement, prelude::*};
+
+use crate::database::record_ownership_events;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Held {
@@ -133,6 +136,175 @@ pub(crate) async fn record(
 	.await?;
 
 	Ok(())
+}
+
+/// Gives each variant of a group to everyone who owns the whole group, and
+/// returns what each player now holds that they did not. A purchase owns the
+/// group when its line sold the group, or sold the cosmetic before it was
+/// grouped; bundle lines never do. A grant with no line (admin, gift code,
+/// event) owns it when it holds every variant that existed when it was made,
+/// as granting the group did, unless it came from a subscription, which
+/// grants a bundle's cosmetics. Each copy keeps its transaction, line, term
+/// and active flag, so refunds, revokes, chargebacks and rentals treat it
+/// like the grant it came from. Lock the group row first.
+pub(crate) async fn fill_group(
+	db: &impl ConnectionTrait,
+	group_id: i32,
+) -> Result<HashMap<i32, Vec<i32>>, DbErr> {
+	let mut created: Vec<(i32, DateTimeWithTimeZone)> = Cosmetic::find()
+		.select_only()
+		.column(cosmetic::Column::Id)
+		.column(cosmetic::Column::CreatedAt)
+		.filter(cosmetic::Column::GroupId.eq(group_id))
+		.into_tuple()
+		.all(db)
+		.await?;
+	created.sort_unstable();
+	if created.len() < 2 {
+		return Ok(HashMap::new());
+	}
+	let variants: Vec<i32> = created.iter().map(|&(id, _)| id).collect();
+
+	// Before reading grants, so a refund or revoke in flight is seen.
+	let owners: Vec<i32> = OwnershipGrant::find()
+		.select_only()
+		.column(ownership_grant::Column::PlayerId)
+		.distinct()
+		.filter(ownership_grant::Column::CosmeticId.is_in(variants.clone()))
+		.into_tuple()
+		.all(db)
+		.await?;
+	lock_players(db, owners).await?;
+
+	let mut purchases: HashMap<(i32, Option<i32>, Option<i64>), Vec<ownership_grant::Model>> =
+		HashMap::new();
+	for grant in OwnershipGrant::find()
+		.filter(ownership_grant::Column::CosmeticId.is_in(variants.clone()))
+		.order_by_asc(ownership_grant::Column::Id)
+		.all(db)
+		.await?
+	{
+		purchases
+			.entry((grant.player_id, grant.transaction_id, grant.transaction_line_id))
+			.or_default()
+			.push(grant);
+	}
+
+	let line_ids: HashSet<i64> = purchases.keys().filter_map(|&(_, _, line)| line).collect();
+	let group_lines: HashSet<i64> = TransactionLine::find()
+		.filter(transaction_line::Column::Id.is_in(line_ids))
+		.all(db)
+		.await?
+		.into_iter()
+		.filter(|line| {
+			line.bundle_id.is_none()
+				&& (line.cosmetic_group_id == Some(group_id)
+					|| line.cosmetic_id.is_some_and(|id| variants.contains(&id)))
+		})
+		.map(|line| line.id)
+		.collect();
+	let unlined: HashSet<i32> = purchases
+		.keys()
+		.filter(|&&(_, _, line)| line.is_none())
+		.filter_map(|&(_, transaction, _)| transaction)
+		.collect();
+	let subscriptions: HashSet<i32> = Transaction::find()
+		.select_only()
+		.column(transaction::Column::Id)
+		.filter(transaction::Column::Id.is_in(unlined))
+		.filter(transaction::Column::SubscriptionId.is_not_null())
+		.into_tuple()
+		.all(db)
+		.await?
+		.into_iter()
+		.collect();
+
+	let mut copies = Vec::new();
+	let mut events = Vec::new();
+	let mut touched: HashMap<i32, Vec<i32>> = HashMap::new();
+	for grants in purchases.values() {
+		let template = &grants[0];
+		let held: HashSet<i32> = grants.iter().map(|grant| grant.cosmetic_id).collect();
+		let whole_group = match template.transaction_line_id {
+			Some(line) => group_lines.contains(&line),
+			None if template.transaction_id.is_some_and(|id| subscriptions.contains(&id)) => false,
+			None => held_whole_group(&created, &held, template.granted_at),
+		};
+		if !whole_group {
+			continue;
+		}
+		let gaps: Vec<i32> = variants
+			.iter()
+			.copied()
+			.filter(|variant| !held.contains(variant))
+			.collect();
+		if gaps.is_empty() {
+			continue;
+		}
+		touched.entry(template.player_id).or_default().extend(&gaps);
+		copies.extend(gaps.iter().map(|&variant| ownership_grant::ActiveModel {
+			id: ActiveValue::NotSet,
+			player_id: Set(template.player_id),
+			cosmetic_id: Set(variant),
+			provider: Set(template.provider.clone()),
+			transaction_id: Set(template.transaction_id),
+			transaction_line_id: Set(template.transaction_line_id),
+			days: Set(template.days),
+			granted_at: Set(template.granted_at),
+			active: Set(template.active),
+			ends_at: Set(template.ends_at),
+		}));
+		if template.active {
+			events.push((template.clone(), gaps));
+		}
+	}
+	if copies.is_empty() {
+		return Ok(HashMap::new());
+	}
+
+	OwnershipGrant::insert_many(copies).exec_without_returning(db).await?;
+	let mut given: HashMap<i32, Vec<i32>> = HashMap::new();
+	// ponytail: one settle per owner, batch it if a group ever has thousands of owners
+	for (player_id, mut cosmetic_ids) in touched {
+		cosmetic_ids.sort_unstable();
+		cosmetic_ids.dedup();
+		let added: Vec<i32> = settle(db, player_id, &cosmetic_ids)
+			.await?
+			.into_iter()
+			.filter(|(_, settled)| matches!(settled, Settled::Added(_) | Settled::Changed(_)))
+			.map(|(id, _)| id)
+			.collect();
+		if !added.is_empty() {
+			given.insert(player_id, added);
+		}
+	}
+	for (template, mut gaps) in events {
+		let added = given.get(&template.player_id).map_or(&[][..], Vec::as_slice);
+		gaps.retain(|variant| added.contains(variant));
+		record_ownership_events(
+			db,
+			template.player_id,
+			&gaps,
+			OwnershipEventKind::Granted,
+			template.provider,
+			template.transaction_id,
+			template.transaction_line_id,
+			template.ends_at,
+		)
+		.await?;
+	}
+	Ok(given)
+}
+
+/// Whether a grant made at `granted_at` holding `held` got every variant
+/// that existed then.
+fn held_whole_group(
+	created: &[(i32, DateTimeWithTimeZone)],
+	held: &HashSet<i32>,
+	granted_at: DateTimeWithTimeZone,
+) -> bool {
+	let mut existed = created.iter().filter(|&&(_, at)| at <= granted_at).peekable();
+	existed.peek().is_some() && existed.all(|(id, _)| held.contains(id))
 }
 
 /// Turns the grants of these lines on or off, returning the ones that moved.
@@ -281,6 +453,19 @@ mod tests {
 			.parse::<DateTimeWithTimeZone>()
 			.unwrap()
 			+ Duration::days(day)
+	}
+
+	#[test]
+	fn only_grants_of_the_whole_group_get_new_variants() {
+		let created = [(1, at(0)), (2, at(0)), (3, at(5))];
+		let whole = |held: &[i32], day| held_whole_group(&created, &held.iter().copied().collect(), at(day));
+		assert!(whole(&[1, 2], 1));
+		assert!(whole(&[1, 2, 3], 6));
+		// Granted one variant of the group, not the group.
+		assert!(!whole(&[1], 1));
+		assert!(!whole(&[1, 2], 6));
+		// Granted before the group existed.
+		assert!(!whole(&[], -1));
 	}
 
 	#[test]

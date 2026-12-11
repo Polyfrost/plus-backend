@@ -331,6 +331,42 @@ pub(in crate::api) fn split_emotes<'a>(cosmetics: impl Iterator<Item = &'a cosme
 	)
 }
 
+/// Tells each player's clients about the cosmetics they were just given,
+/// keyed by player id. Runs after the grants are committed, so a failure is
+/// only logged.
+pub(in crate::api) async fn notify_given(state: &ApiState, given: &HashMap<i32, Vec<i32>>) {
+	if let Err(error) = try_notify_given(state, given).await {
+		tracing::warn!(%error, "could not notify players of given cosmetics");
+	}
+}
+
+async fn try_notify_given(
+	state: &ApiState,
+	given: &HashMap<i32, Vec<i32>>,
+) -> Result<(), DbErr> {
+	if given.is_empty() {
+		return Ok(());
+	}
+	let ids: HashSet<i32> = given.values().flatten().copied().collect();
+	let cosmetics: HashMap<i32, cosmetic::Model> = Cosmetic::find()
+		.filter(cosmetic::Column::Id.is_in(ids))
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|cosmetic| (cosmetic.id, cosmetic))
+		.collect();
+	for player in User::find()
+		.filter(user::Column::Id.is_in(given.keys().copied()))
+		.all(&state.database)
+		.await?
+	{
+		let (cosmetic_ids, emote_ids) =
+			split_emotes(given[&player.id].iter().filter_map(|id| cosmetics.get(id)));
+		notify(state, player.minecraft_uuid, &cosmetic_ids, &emote_ids, false).await;
+	}
+	Ok(())
+}
+
 pub(in crate::api) async fn notify(
 	state: &ApiState,
 	player: Uuid,
