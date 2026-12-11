@@ -1378,3 +1378,30 @@ pub enum PetInteractions {
 	#[sea_orm(string_value = "off")]
 	Off,
 }
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "support_test_build_outcome"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportTestBuildOutcome {
+	#[sea_orm(string_value = "fixed")]
+	Fixed,
+	#[sea_orm(string_value = "still_broken")]
+	StillBroken,
+	#[sea_orm(string_value = "new_problem")]
+	NewProblem,
+}

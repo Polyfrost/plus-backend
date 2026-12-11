@@ -10,8 +10,10 @@ use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
+		SupportChannel,
 		SupportInstallAction,
 		SupportResolution,
+		SupportTestBuildOutcome,
 		SupportTicketStatus
 	},
 	support_contacts,
@@ -57,6 +59,7 @@ use crate::{
 			attachments,
 			copy,
 			events,
+			outcomes,
 			read_log::{self, Reach},
 			releases::{self, SOURCE_SELF, after_deliver, deliver_any_age},
 			staff::{
@@ -141,6 +144,23 @@ pub(super) enum BuildReport {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AnswerView {
+	contact_id: Uuid,
+	contact_name: Option<String>,
+	outcome: SupportTestBuildOutcome,
+	channel: SupportChannel,
+	updated_at: DateTime<FixedOffset>
+}
+
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub(super) struct BuildResults {
+	fixed: u32,
+	still_broken: u32,
+	new_problem: u32,
+	no_answer: u32
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct LastWord {
 	name: Option<String>,
 	at: DateTime<FixedOffset>,
@@ -174,7 +194,9 @@ pub(super) struct TestBuildView {
 	created_at: DateTime<FixedOffset>,
 	expires_at: DateTime<FixedOffset>,
 	sent_at: Option<DateTime<FixedOffset>>,
-	installs: Vec<InstallView>
+	installs: Vec<InstallView>,
+	answers: Vec<AnswerView>,
+	results: BuildResults
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -219,7 +241,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 was sent, and `still_broken` when the player reopened the ticket after \
 			 that, whichever came last. `last_word` is the player's latest public \
 			 message since the build was sent, cut to 200 characters. `target_set_at` \
-			 is when the fix version was last set."
+			 is when the fix version was last set. `answers` holds each player's \
+			 answer to \"Did the test build fix it?\", newest first, and `results` \
+			 counts them, with `no_answer` for players who downloaded or installed \
+			 the build, haven't removed it and haven't answered."
 		)
 		.tag("support")
 }
@@ -374,13 +399,18 @@ async fn views(
 		.collect();
 	let uploaders =
 		user_names(db, builds.iter().filter_map(|build| build.uploaded_by)).await?;
+	let answer_rows = outcomes::rows_of(db, &build_ids).await?;
 	let rows = SupportTestBuildInstalls::find()
 		.filter(support_test_build_installs::Column::TestBuildId.is_in(build_ids))
 		.order_by_desc(support_test_build_installs::Column::UpdatedAt)
 		.order_by_desc(support_test_build_installs::Column::Id)
 		.all(db)
 		.await?;
-	let contact_ids: Vec<Uuid> = rows.iter().map(|row| row.contact_id).collect();
+	let contact_ids: Vec<Uuid> = rows
+		.iter()
+		.map(|row| row.contact_id)
+		.chain(answer_rows.iter().map(|row| row.contact_id))
+		.collect();
 	let contact_names: HashMap<Uuid, String> = if contact_ids.is_empty() {
 		HashMap::new()
 	} else {
@@ -398,10 +428,17 @@ async fn views(
 			.collect()
 	};
 	let mut installs: HashMap<Uuid, Vec<InstallView>> = HashMap::new();
+	let mut holders: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
 	let mut seen: HashSet<(Uuid, Uuid, Option<String>)> = HashSet::new();
 	for row in rows {
 		if !seen.insert((row.test_build_id, row.contact_id, row.instance_id.clone())) {
 			continue;
+		}
+		if row.action != SupportInstallAction::Removed {
+			holders
+				.entry(row.test_build_id)
+				.or_default()
+				.insert(row.contact_id);
 		}
 		installs
 			.entry(row.test_build_id)
@@ -413,6 +450,19 @@ async fn views(
 				instance_name: row.instance_name,
 				action: row.action,
 				reason: row.reason,
+				updated_at: row.updated_at
+			});
+	}
+	let mut answers: HashMap<Uuid, Vec<AnswerView>> = HashMap::new();
+	for row in answer_rows {
+		answers
+			.entry(row.test_build_id)
+			.or_default()
+			.push(AnswerView {
+				contact_name: contact_names.get(&row.contact_id).cloned(),
+				contact_id: row.contact_id,
+				outcome: row.outcome,
+				channel: row.channel,
 				updated_at: row.updated_at
 			});
 	}
@@ -448,6 +498,11 @@ async fn views(
 					.uploaded_by
 					.and_then(|id| uploaders.get(&id).cloned()),
 				installs: installs.remove(&build.id).unwrap_or_default(),
+				results: results(
+					answers.get(&build.id).map(Vec::as_slice).unwrap_or_default(),
+					holders.remove(&build.id).unwrap_or_default().into_iter()
+				),
+				answers: answers.remove(&build.id).unwrap_or_default(),
 				id: build.id,
 				ticket_id: build.ticket_id,
 				project_id: build.project_id,
@@ -468,6 +523,21 @@ async fn views(
 			}
 		})
 		.collect())
+}
+
+fn results(answers: &[AnswerView], holders: impl Iterator<Item = Uuid>) -> BuildResults {
+	let mut results = BuildResults::default();
+	for answer in answers {
+		match answer.outcome {
+			SupportTestBuildOutcome::Fixed => results.fixed += 1,
+			SupportTestBuildOutcome::StillBroken => results.still_broken += 1,
+			SupportTestBuildOutcome::NewProblem => results.new_problem += 1
+		}
+	}
+	let answered: HashSet<Uuid> = answers.iter().map(|answer| answer.contact_id).collect();
+	let waiting: HashSet<Uuid> = holders.filter(|id| !answered.contains(id)).collect();
+	results.no_answer = u32::try_from(waiting.len()).unwrap_or(u32::MAX);
+	results
 }
 
 fn report(

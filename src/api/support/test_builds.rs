@@ -58,6 +58,7 @@ use crate::api::{
 		contacts,
 		copy,
 		events,
+		outcomes,
 		player::{self, SupportPlayer},
 		push::{Audience, PushKind},
 		realtime::{self, SupportPacketTestBuild},
@@ -302,9 +303,16 @@ async fn views(
 		.collect();
 	let uploaders =
 		user_names(db, builds.iter().filter_map(|build| build.uploaded_by)).await?;
+	let build_ids: Vec<Uuid> = builds.iter().map(|build| build.id).collect();
+	let answers = outcomes::of_builds(db, &build_ids).await?;
+	let reached = outcomes::reached(db, &build_ids).await?;
 	Ok(builds
 		.into_iter()
 		.map(|build| SupportPacketTestBuild {
+			outcome: answers.get(&build.id).copied(),
+			asks_outcome: !build.bad
+				&& build.released_at.is_none()
+				&& reached.contains(&build.id),
 			page_url: page_url(runtime, &build),
 			project: projects.get(&build.project_id).cloned().unwrap_or_default(),
 			uploaded_by_name: build
@@ -334,7 +342,11 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 			"Newest first, bad and expired ones included. `project` is the project's \
 			 name. `page_url` opens the build's download page; it stops working at \
 			 `expires_at`. `target_version` stays null until the maintainer sets the \
-			 release with the fix. `SupportTestBuildUpdated` carries the same shape."
+			 release with the fix. `outcome` is the player's answer to \"Did the test \
+			 build fix it?\" (`fixed`, `still_broken`, `new_problem`) or null. \
+			 `asks_outcome` is true once the build was installed or downloaded, while \
+			 it isn't bad or released: show the question then. \
+			 `SupportTestBuildUpdated` carries the same shape."
 		)
 		.tag("support")
 }
@@ -405,6 +417,15 @@ async fn list(
 	}))
 }
 
+pub(super) async fn view(
+	state: &ApiState,
+	build: support_test_builds::Model
+) -> Result<Option<SupportPacketTestBuild>, DbErr> {
+	Ok(views(&state.database, &state.support_runtime, vec![build])
+		.await?
+		.pop())
+}
+
 async fn own_build(
 	state: &ApiState,
 	player: &SupportPlayer,
@@ -448,9 +469,9 @@ async fn download(
 ) -> SupportResult<Json<DownloadLink>> {
 	let build = own_build(&state, &player, path.id).await?;
 	usable(&build, Utc::now())?;
-	Ok(Json(DownloadLink {
-		url: presigned(&state.s3_bucket, &build).await?
-	}))
+	let url = presigned(&state.s3_bucket, &build).await?;
+	outcomes::record_download(&state.database, build.id).await?;
+	Ok(Json(DownloadLink { url }))
 }
 
 async fn record(
@@ -536,6 +557,7 @@ async fn report_install(
 		body.reason.map(ReportedReason::as_str)
 	)
 	.await?;
+	announce_updated(&state, build.id).await;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -612,6 +634,8 @@ async fn page_download(
 		None
 	)
 	.await?;
+	outcomes::record_download(&state.database, build.id).await?;
+	announce_updated(&state, build.id).await;
 	Ok(Json(DownloadLink { url }))
 }
 

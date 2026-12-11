@@ -32,6 +32,7 @@ mod localized;
 mod logs;
 mod macros;
 mod messages;
+mod outcomes;
 mod ownership;
 mod panel;
 mod persona;
@@ -78,6 +79,7 @@ pub(in crate::api) use self::{
 	incidents::spawn_incident_worker,
 	issue_sync::spawn_issue_sync,
 	kb::spawn_kb_sync,
+	outcomes::spawn_outcome_asker,
 	queue::spawn_queue_sweeper,
 	realtime::{
 		OpenedConnection,
@@ -274,6 +276,7 @@ pub(in crate::api) fn router() -> ApiRouter<ApiState> {
 		.merge(incidents::router())
 		.merge(requests::router())
 		.merge(test_builds::router())
+		.merge(outcomes::router())
 }
 
 pub(in crate::api) fn public_router() -> ApiRouter<ApiState> {

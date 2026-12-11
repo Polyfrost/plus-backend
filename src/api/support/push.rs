@@ -89,7 +89,8 @@ pub(in crate::api) enum PushKind {
 	ReleaseWarning,
 	Overdue,
 	DeliveryFailed,
-	Alert
+	Alert,
+	TestBuildResult
 }
 
 impl PushKind {
@@ -116,7 +117,9 @@ impl PushKind {
 			Self::Overdue => format!("Ticket #{number} is still waiting for an owner."),
 			Self::DeliveryFailed =>
 				format!("A reply on ticket #{number} couldn't be delivered on Discord."),
-			Self::Alert => "Something in the support feed needs a look.".to_owned()
+			Self::Alert => "Something in the support feed needs a look.".to_owned(),
+			Self::TestBuildResult =>
+				format!("A player answered about a test build on ticket #{number}.")
 		}
 	}
 }
@@ -139,7 +142,8 @@ pub(in crate::api) struct NotifyPrefs {
 	pub(in crate::api) release_warning: bool,
 	pub(in crate::api) overdue: bool,
 	pub(in crate::api) delivery_failed: bool,
-	pub(in crate::api) alert: bool
+	pub(in crate::api) alert: bool,
+	pub(in crate::api) test_build_result: bool
 }
 
 impl Default for NotifyPrefs {
@@ -153,7 +157,8 @@ impl Default for NotifyPrefs {
 			release_warning: true,
 			overdue: true,
 			delivery_failed: true,
-			alert: true
+			alert: true,
+			test_build_result: true
 		}
 	}
 }
@@ -178,7 +183,8 @@ impl NotifyPrefs {
 			PushKind::ReleaseWarning => self.release_warning,
 			PushKind::Overdue => self.overdue,
 			PushKind::DeliveryFailed => self.delivery_failed,
-			PushKind::Alert => self.alert
+			PushKind::Alert => self.alert,
+			PushKind::TestBuildResult => self.test_build_result
 		}
 	}
 }

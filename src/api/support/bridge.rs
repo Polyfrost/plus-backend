@@ -25,6 +25,7 @@ use entities::{
 		SupportAuthorKind,
 		SupportChannel,
 		SupportChoiceOutcome,
+		SupportTestBuildOutcome,
 		SupportTicketStatus
 	},
 	support_attachments,
@@ -76,6 +77,7 @@ use crate::api::{
 		language,
 		limits::{self, AltFacts, NewTicketCheck, Refusal},
 		link,
+		outcomes,
 		player::{announce_landed, announce_messages, announce_solved, announce_ticket},
 		queue,
 		realtime,
@@ -1052,6 +1054,10 @@ enum Button {
 		ticket_id: Uuid,
 		incident_id: Uuid,
 		mine: bool
+	},
+	TestBuild {
+		build_id: Uuid,
+		outcome: SupportTestBuildOutcome
 	}
 }
 
@@ -1088,6 +1094,9 @@ fn parse_button(custom_id: &str) -> Option<Button> {
 		"same" => Button::Same { choice_id: uuid()? },
 		"new" => Button::New { choice_id: uuid()? },
 		_ => {
+			if let Some((build_id, outcome)) = outcomes::parse_button(kind, first, rest) {
+				return Some(Button::TestBuild { build_id, outcome });
+			}
 			let (ticket_id, incident_id, mine) =
 				incidents::parse_button(kind, first, rest)?;
 			Button::Incident {
@@ -1189,6 +1198,10 @@ async fn interaction(
 				reply: Some(BotReply::text(text))
 			}))
 		};
+	}
+	if let Button::TestBuild { build_id, outcome } = button {
+		let reply = outcomes::press(&state, &contact, body.slot, build_id, outcome).await?;
+		return Ok(Json(InteractionResult { reply: Some(reply) }));
 	}
 	let context = Context {
 		cipher,
@@ -1433,7 +1446,8 @@ async fn interaction(
 		Button::Link { .. }
 		| Button::Same { .. }
 		| Button::New { .. }
-		| Button::Incident { .. } => older()
+		| Button::Incident { .. }
+		| Button::TestBuild { .. } => older()
 	}
 }
 

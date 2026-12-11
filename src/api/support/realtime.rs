@@ -13,6 +13,7 @@ use entities::{
 		SupportRequestKind,
 		SupportRequestStatus,
 		SupportResolution,
+		SupportTestBuildOutcome,
 		SupportTicketStatus
 	},
 	support_attachments,
@@ -129,6 +130,8 @@ pub struct SupportPacketTestBuild {
 	pub page_url: Option<String>,
 	pub uploaded_by_name: Option<String>,
 	pub target_version: Option<String>,
+	pub outcome: Option<SupportTestBuildOutcome>,
+	pub asks_outcome: bool,
 	pub sent_at: Option<DateTime<FixedOffset>>,
 	pub created_at: DateTime<FixedOffset>
 }

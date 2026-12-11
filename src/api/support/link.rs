@@ -73,6 +73,7 @@ use crate::{
 			deliveries::{self, Outgoing},
 			events,
 			intake::Context,
+			outcomes,
 			player::{SupportClient, SupportPlayer, announce_ticket},
 			realtime::{self, LinkNoticeKind, SupportPacketNotice},
 			rules,
@@ -461,6 +462,7 @@ async fn merge_discord_contact(
 			.filter(support_test_build_installs::Column::ContactId.eq(orphan.id))
 			.exec(db)
 			.await?;
+		outcomes::move_contact(db, orphan.id, contact.id).await?;
 		SupportUploads::update_many()
 			.col_expr(support_uploads::Column::ContactId, Expr::value(contact.id))
 			.filter(support_uploads::Column::ContactId.eq(orphan.id))
@@ -1028,9 +1030,10 @@ async fn detach_in_txn(
 				support_queued_messages::Column::ContactId,
 				Expr::value(orphan_id)
 			)
-			.filter(support_queued_messages::Column::TicketId.is_in(ids))
+			.filter(support_queued_messages::Column::TicketId.is_in(ids.clone()))
 			.exec(db)
 			.await?;
+		outcomes::move_tickets(db, &ids, orphan_id).await?;
 	}
 	SupportQueuedMessages::update_many()
 		.col_expr(
