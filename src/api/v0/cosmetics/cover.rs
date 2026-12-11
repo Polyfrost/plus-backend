@@ -237,10 +237,16 @@ fn load(
 	slot: Option<BodySlot>,
 	data: &[u8],
 ) -> Result<Loaded, RenderError> {
-	let files = if is_zip(data) {
-		legacy_files(unzip(data)?)
+	let (files, glows) = if is_zip(data) {
+		let files = unzip(data)?;
+		let glows = files
+			.iter()
+			.filter(|(name, _)| is_glow(name) && !is_resource_fork(name))
+			.cloned()
+			.collect();
+		(legacy_files(files), glows)
 	} else {
-		vec![("cosmetic.png".to_owned(), data.to_vec())]
+		(vec![("cosmetic.png".to_owned(), data.to_vec())], Vec::new())
 	};
 	let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
 	let parts = bundle::parts(&names);
@@ -257,15 +263,24 @@ fn load(
 
 	match cosmetic_type {
 		CosmeticType::Cape => {
-			let still = decode(file(parts.texture, "texture")?)?;
+			let index = parts.texture.ok_or(RenderError::Missing("texture"))?;
+			let mut still = decode(&files[index].1)?;
+			let glow = cape_glow(&files, &files[index].0, &glows)
+				.filter(|glow| glow.dimensions() == still.dimensions());
+			if let Some(glow) = &glow {
+				add_glow(&mut still, glow);
+			}
 			let sheet = match parts.sheet {
 				Some(index) => {
-					let sheet = decode(&files[index].1)?;
+					let mut sheet = decode(&files[index].1)?;
 					let (frames, frame_seconds) = bundle::cape_sheet(
 						still.dimensions().into(),
 						sheet.dimensions().into(),
 						&files[index].0,
 					);
+					if let Some(glow) = glow.as_ref().filter(|_| frames > 1) {
+						add_glow(&mut sheet, glow);
+					}
 					(frames > 1).then_some((sheet, frames, frame_seconds))
 				}
 				None => None,
@@ -342,11 +357,6 @@ fn legacy_files(mut files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
 		!matches!(file.as_str(), "manifest.json" | "palettes.json")
 			&& !file.ends_with(".idx.png")
 	});
-	let is_glow = |name: &str| {
-		file_name(name)
-			.strip_suffix(".png")
-			.is_some_and(|stem| stem.ends_with("_glow"))
-	};
 	let has_colour = files
 		.iter()
 		.any(|(name, _)| file_name(name).ends_with(".png") && !is_glow(name));
@@ -354,6 +364,70 @@ fn legacy_files(mut files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
 		files.retain(|(name, _)| !is_glow(name));
 	}
 	files
+}
+
+const GLOW_SUFFIXES: [&str; 4] = ["_glow.png", ".glow.png", "_emissive.png", ".emissive.png"];
+
+fn glow_stem(name: &str) -> Option<String> {
+	let file = file_name(name);
+	GLOW_SUFFIXES
+		.iter()
+		.find_map(|suffix| file.strip_suffix(suffix).map(str::to_owned))
+}
+
+fn is_glow(name: &str) -> bool {
+	glow_stem(name).is_some()
+}
+
+fn is_resource_fork(name: &str) -> bool {
+	name.contains("__MACOSX") || file_name(name).starts_with("._")
+}
+
+fn cape_glow(
+	files: &[(String, Vec<u8>)],
+	texture: &str,
+	glows: &[(String, Vec<u8>)],
+) -> Option<RgbaImage> {
+	let stem = |name: &str| {
+		let file = file_name(name);
+		match file.rsplit_once('.') {
+			Some((stem, _)) => stem.to_owned(),
+			None => file,
+		}
+	};
+	let texture = stem(texture);
+	let mut glows: Vec<_> = glows
+		.iter()
+		.filter_map(|(name, data)| Some((name, glow_stem(name)?, data)))
+		.collect();
+	glows.sort_by(|a, b| a.0.cmp(b.0));
+	glows
+		.iter()
+		.find(|(_, glow, _)| *glow == texture)
+		.or_else(|| {
+			glows
+				.iter()
+				.find(|(_, glow, _)| files.iter().all(|(name, _)| stem(name) != *glow))
+		})
+		.and_then(|(_, _, data)| decode(data).ok())
+}
+
+fn add_glow(base: &mut RgbaImage, glow: &RgbaImage) {
+	let frame = glow.as_raw().len();
+	for frame in base.chunks_exact_mut(frame) {
+		for (pixel, glow) in frame.chunks_exact_mut(4).zip(glow.as_raw().chunks_exact(4)) {
+			if pixel[3] == 0 {
+				pixel.copy_from_slice(glow);
+				continue;
+			}
+			let alpha = u16::from(glow[3]);
+			for channel in 0..3 {
+				let added = u16::from(pixel[channel]) + u16::from(glow[channel]) * alpha / 255;
+				pixel[channel] = added.min(255) as u8;
+			}
+			pixel[3] = pixel[3].max(glow[3]);
+		}
+	}
 }
 
 fn file_name(path: &str) -> String {
@@ -695,6 +769,82 @@ mod tests {
 			("textures/wings.png", sample("textures/wings.png")),
 		]);
 		assert!(load(skin(), Arms::Wide, &CosmeticType::Wings, None, &bundle).is_ok());
+	}
+
+	fn png(image: &RgbaImage) -> Vec<u8> {
+		let mut bytes = Cursor::new(Vec::new());
+		image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+		bytes.into_inner()
+	}
+
+	fn filled(width: u32, height: u32, pixel: [u8; 4]) -> RgbaImage {
+		RgbaImage::from_pixel(width, height, image::Rgba(pixel))
+	}
+
+	#[test]
+	fn glow_is_added_as_the_cape_layer_adds_it() {
+		let mut base = RgbaImage::from_fn(2, 1, |x, _| {
+			image::Rgba(if x == 0 { [100, 0, 250, 255] } else { [9, 9, 9, 0] })
+		});
+		add_glow(&mut base, &filled(2, 1, [200, 50, 20, 128]));
+		assert_eq!(base.get_pixel(0, 0).0, [200, 25, 255, 255]);
+		assert_eq!(base.get_pixel(1, 0).0, [200, 50, 20, 128], "clear pixels show the glow");
+
+		let mut sheet = filled(2, 3, [0, 0, 0, 255]);
+		add_glow(&mut sheet, &filled(2, 1, [0, 255, 0, 255]));
+		assert!(sheet.pixels().all(|p| p.0 == [0, 255, 0, 255]), "every frame glows");
+	}
+
+	#[test]
+	fn capes_pick_the_glow_the_client_does() {
+		let entry = |name: &str, pixel: [u8; 4]| (name.to_owned(), png(&filled(1, 1, pixel)));
+		let red = [255, 0, 0, 255];
+		let blue = [0, 0, 255, 255];
+		let picked = |files: &[(String, Vec<u8>)], glows: &[(String, Vec<u8>)], texture| {
+			cape_glow(files, texture, glows).map(|glow| glow.get_pixel(0, 0).0)
+		};
+
+		let files = [entry("cape_red.png", red), entry("cape_blue.png", blue)];
+		let glows = [entry("cape_red.emissive.png", red), entry("cape_blue_glow.png", blue)];
+		assert_eq!(picked(&files, &glows, "cape_blue.png"), Some(blue));
+		assert_eq!(picked(&files, &glows, "cape_red.png"), Some(red));
+
+		let files = [entry("textures/cape.png", red)];
+		for name in ["cape.glow.png", "art_emissive.png", "Cape_Glow.png"] {
+			let glows = [entry(name, blue)];
+			assert_eq!(picked(&files, &glows, "textures/cape.png"), Some(blue), "{name}");
+		}
+		let other = [entry("cape.png", red), entry("hat.png", red)];
+		assert_eq!(picked(&other, &[entry("hat_glow.png", blue)], "cape.png"), None);
+		assert_eq!(picked(&files, &[], "textures/cape.png"), None);
+	}
+
+	#[test]
+	fn glow_capes_are_drawn_lit_rather_than_black() {
+		let lit = [40, 220, 90, 255];
+		let cape = |glow: Option<&str>, sheet: bool| {
+			let base = png(&filled(64, 32, [0, 0, 0, 255]));
+			let glow_png = png(&filled(64, 32, lit));
+			let sheet_png = png(&filled(64, 64, [0, 0, 0, 255]));
+			let mut files: Vec<(&str, &[u8])> = vec![("cape.png", &base)];
+			if let Some(name) = glow {
+				files.push((name, &glow_png));
+			}
+			if sheet {
+				files.push(("cape.sheet", &sheet_png));
+			}
+			let bundle = zip(&files);
+			let renders =
+				draw(skin(), Arms::Wide, CosmeticType::Cape, None, 0.0, true, &bundle).unwrap();
+			let cover = decode(&renders.cover).unwrap();
+			cover.pixels().filter(|p| p.0[3] > 0).all(|p| p.0[1] > p.0[0] && p.0[1] > 50)
+		};
+
+		assert!(!cape(None, false), "a base alone is black");
+		for name in ["cape_glow.png", "cape.glow.png", "cape_emissive.png", "cape.emissive.png"] {
+			assert!(cape(Some(name), false), "{name}");
+		}
+		assert!(cape(Some("cape_glow.png"), true), "sheet frames glow too");
 	}
 
 	#[cfg(not(feature = "nameplate-engine"))]
