@@ -51,26 +51,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::api::{
-	ApiState,
-	api_tokens::TOKEN_HEADER,
-	permissions::perm,
-	support::{
-		SupportError,
-		SupportResult,
-		agent::AgentCaller,
-		read_log,
-		redaction,
-		staff::{
-			access::{APPEAL, ManageGate, Need, StaffGate, StatsGate},
-			attachments::{discord_bytes, stored_bytes},
-			views::user_names
-		},
-		sweepers::{purge, queue_purges},
-		tickets
-	}
+use crate::{
+	api::{
+		ApiState,
+		api_tokens::TOKEN_HEADER,
+		permissions::perm,
+		support::{
+			SupportError,
+			SupportResult,
+			agent::AgentCaller,
+			read_log,
+			redaction,
+			staff::{
+				access::{APPEAL, ManageGate, Need, StaffGate, StatsGate},
+				attachments::{discord_bytes, stored_bytes},
+				views::user_names
+			},
+			sweepers::{purge, queue_purges},
+			tickets
+		}
+	},
+	utils::encryption::MessageCipher
 };
-use crate::utils::encryption::MessageCipher;
 
 const PAGE: u64 = 50;
 const MAX_MESSAGES: u64 = 50;
@@ -203,6 +205,7 @@ pub(super) struct CaseView {
 	review_id: Option<Uuid>,
 	ticket_id: Option<Uuid>,
 	number: Option<i64>,
+	title: Option<String>,
 	category: Option<String>,
 	expected: Value,
 	messages: usize,
@@ -242,8 +245,28 @@ fn message_count(case: &support_regression_cases::Model) -> usize {
 		.unwrap_or_default()
 }
 
+fn short(text: &str) -> Option<String> {
+	let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+	let mut title: String = line.chars().take(MAX_LABEL).collect();
+	if line.chars().count() > MAX_LABEL {
+		title.push('\u{2026}');
+	}
+	Some(title)
+}
+
+fn first_line(
+	cipher: Option<&MessageCipher>,
+	case: &support_regression_cases::Model
+) -> Option<String> {
+	let sealed = case.first_messages.get("messages")?;
+	let messages: Vec<StoredMessage> =
+		serde_json::from_value(cipher?.decrypt_json(sealed).ok()?).ok()?;
+	messages.iter().find_map(|message| short(&message.content))
+}
+
 async fn views(
 	db: &impl ConnectionTrait,
+	cipher: Option<&MessageCipher>,
 	rows: Vec<support_regression_cases::Model>
 ) -> Result<Vec<CaseView>, DbErr> {
 	let ticket_ids: Vec<Uuid> = rows.iter().filter_map(|row| row.ticket_id).collect();
@@ -268,6 +291,9 @@ async fn views(
 				review_id: row.review_id,
 				ticket_id: row.ticket_id,
 				number: ticket.map(|ticket| ticket.number),
+				title: ticket
+					.and_then(|ticket| short(&redaction::redact(&ticket.subject)))
+					.or_else(|| first_line(cipher, &row)),
 				category: ticket.and_then(|ticket| ticket.category.clone()),
 				messages: message_count(&row),
 				attachments: files_of(&row).len(),
@@ -544,7 +570,7 @@ pub(super) async fn add(
 		review = %review.id,
 		"Added a reviewed reply to the regression set"
 	);
-	let view = views(db, vec![case])
+	let view = views(db, Some(cipher), vec![case])
 		.await?
 		.pop()
 		.ok_or_else(|| SupportError::internal("regression case view missing"))?;
@@ -560,7 +586,8 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 		.summary("The regression set")
 		.description(
 			"Newest first, 50 at a time; pass `next_cursor` back as `cursor` for more. \
-			 Each case carries its review and ticket (`null` once gone), the `expected` \
+			 Each case carries its review and ticket (`null` once gone), a `title` (the \
+			 ticket's subject, else the player's first line, redacted), the `expected` \
 			 outcome, how many messages and files it holds, who added it and \
 			 `expires_at` (the closed-ticket retention after its ticket closed, `null` \
 			 while the ticket is open). The messages themselves are only in the export. \
@@ -606,7 +633,7 @@ pub(super) async fn list(
 	rows.truncate(PAGE as usize);
 	let next_cursor = more.then(|| rows.last().map(|row| row.id)).flatten();
 	let ticket_ids: Vec<Uuid> = rows.iter().filter_map(|row| row.ticket_id).collect();
-	let items = views(db, rows).await?;
+	let items = views(db, state.support_runtime.cipher().ok(), rows).await?;
 	read_log::panel_read(db, &staff, LIST_ROUTE, read_log::Reach::Many, ticket_ids).await;
 	Ok(Json(CaseList {
 		items,
