@@ -419,6 +419,13 @@ pub(crate) struct ServeArgs {
 	)]
 	pub(crate) support_anthropic_keys: Secret,
 	#[bpaf(
+		long("support-anthropic-admin-keys"),
+		argument::<String>("KEYS"),
+		map(Secret),
+		fallback_with(secret_or_empty("SUPPORT_ANTHROPIC_ADMIN_KEYS"))
+	)]
+	pub(crate) support_anthropic_admin_keys: Secret,
+	#[bpaf(
 		long("support-screening-model"),
 		env("SUPPORT_SCREENING_MODEL"),
 		fallback(String::from("claude-haiku-5-5"))

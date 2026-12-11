@@ -23,6 +23,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		agent::org_usage::{self, Reconciliation},
 		persona::{self, Arm},
 		staff::access::{APPEAL, StaffGate, StatsGate}
 	}
@@ -177,7 +178,8 @@ pub(super) struct AgentStats {
 	cost_per_resolved: Option<f64>,
 	cost_filtered: bool,
 	kb_gaps: i64,
-	by_model: Vec<ModelStats>
+	by_model: Vec<ModelStats>,
+	reconciliation: Option<Reconciliation>
 }
 
 #[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
@@ -396,8 +398,15 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 reopens within 7 days and thumbs-downs as shares of its resolves, flags as \
 			 a share of its replies, spend per UTC day (all of the agent's usage, not \
 			 narrowed by the filters, so `cost_filtered` is `false`), spend per \
-			 resolve, KB gaps and turns and spend per model and prompt version. `agent` \
-			 is `null` while every mode is `off`. Requires `VIEW_SUPPORT`."
+			 resolve, KB gaps and turns and spend per model and prompt version. \
+			 `agent.reconciliation` compares the spend the agent and the backend \
+			 reported with the spend pulled from each key pool organization's Usage and \
+			 Cost API, per UTC day and organization, over the whole UTC days the window \
+			 touches. A day is `complete` once the pulled data covers all of it, and \
+			 `differs` marks complete days and organizations whose two numbers are more \
+			 than 1 cent and 2% apart. Organization totals count complete days only. It \
+			 is `null` when no organization has an admin key. `agent` is `null` while \
+			 every mode is `off`. Requires `VIEW_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -462,7 +471,8 @@ fn projects(raw: Option<&str>) -> SupportResult<Vec<Uuid>> {
 
 async fn agent_stats(
 	db: &impl ConnectionTrait,
-	window: &Window
+	window: &Window,
+	organizations: Vec<String>
 ) -> SupportResult<AgentStats> {
 	let totals = AgentTotals::find_by_statement(statement(AGENT_TOTALS, window))
 		.one(db)
@@ -489,7 +499,9 @@ async fn agent_stats(
 		cost_per_day,
 		cost_filtered: false,
 		kb_gaps: totals.kb_gaps,
-		by_model: rows(db, BY_MODEL, window).await?
+		by_model: rows(db, BY_MODEL, window).await?,
+		reconciliation: org_usage::reconcile(db, organizations, window.from, window.to)
+			.await?
 	})
 }
 
@@ -510,7 +522,8 @@ pub(super) async fn stats(
 		projects: projects(query.project_id.as_deref())?,
 		categories: list(query.category.as_deref())
 	};
-	let agent_on = state.settings.get().support_agent.any_on();
+	let settings = state.settings.get();
+	let agent_on = settings.support_agent.any_on();
 	let db = &state.database;
 	let totals = Totals::find_by_statement(statement(TOTALS, &window))
 		.one(db)
@@ -530,7 +543,11 @@ pub(super) async fn stats(
 		})
 		.collect();
 	let agent = if agent_on {
-		Some(agent_stats(db, &window).await?)
+		let organizations = state
+			.support_runtime
+			.usage_puller()
+			.organizations(&settings.support_agent);
+		Some(agent_stats(db, &window, organizations).await?)
 	} else {
 		None
 	};

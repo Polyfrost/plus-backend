@@ -12,6 +12,7 @@ mod gaps;
 pub(in crate::api) mod handoff;
 mod issues;
 mod library;
+pub(in crate::api) mod org_usage;
 pub(in crate::api) mod pacing;
 pub(in crate::api) mod quality;
 mod releases;

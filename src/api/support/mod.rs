@@ -122,6 +122,7 @@ struct RuntimeInner {
 	github: github::GitHubApp,
 	push: push::WebPush,
 	screener: screening::classifier::Screener,
+	usage_puller: agent::org_usage::UsagePuller,
 	backend_version: Option<String>,
 	replies: Cache<String, DateTime<Utc>>,
 	notices: Cache<String, ()>
@@ -190,6 +191,7 @@ impl SupportRuntime {
 				github: github::GitHubApp::from_args(args),
 				push: push::WebPush::from_args(args),
 				screener: screening::classifier::Screener::from_args(args),
+				usage_puller: agent::org_usage::UsagePuller::from_args(args),
 				backend_version: Some(args.support_backend_version.trim())
 					.filter(|version| !version.is_empty())
 					.map(str::to_owned),
@@ -232,6 +234,10 @@ impl SupportRuntime {
 
 	pub(in crate::api) fn screener(&self) -> &screening::classifier::Screener {
 		&self.inner.screener
+	}
+
+	pub(in crate::api) fn usage_puller(&self) -> &agent::org_usage::UsagePuller {
+		&self.inner.usage_puller
 	}
 
 	pub(in crate::api) fn agent_events(&self) -> &agent::events::AgentEvents {

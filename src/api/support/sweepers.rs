@@ -50,7 +50,7 @@ use crate::{
 		ApiState,
 		support::{
 			SupportResult,
-			agent::{approvals, audit, pacing, quality, watchdog},
+			agent::{approvals, audit, org_usage, pacing, quality, watchdog},
 			bridge::announce_settled,
 			choices::{self, Decided},
 			contacts,
@@ -117,6 +117,7 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 		state.support_runtime.agent_events().screen_wake()
 	);
 	audit::spawn_audit(state.clone());
+	org_usage::spawn_usage_pull(state.clone());
 	quality::spawn_quality_check(state.clone());
 	let clocks = state.clone();
 	tokio::spawn(async move {

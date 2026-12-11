@@ -64,7 +64,7 @@ impl fmt::Debug for Screener {
 	}
 }
 
-fn parse_keys(raw: &str) -> HashMap<String, String> {
+pub(in crate::api) fn parse_keys(raw: &str) -> HashMap<String, String> {
 	raw.split([',', '\n'])
 		.filter_map(|entry| entry.split_once('='))
 		.map(|(key_ref, key)| (key_ref.trim().to_owned(), key.trim().to_owned()))
