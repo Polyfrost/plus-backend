@@ -47,6 +47,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		agent::canary,
 		alerts,
 		copy,
 		encrypted::open_sealed_or_plain,
@@ -490,6 +491,9 @@ pub(super) async fn flag(
 	.await?;
 	txn.commit().await?;
 	state.support_runtime.staff_events().ticket_updated(&ticket);
+	if matches!(body.kind, FlagKind::Unsafe) {
+		canary::check_now(&state).await;
+	}
 	Ok(Json(view(&state, review).await?))
 }
 
@@ -584,10 +588,12 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Newest first, 50 at a time; pass `next_cursor` back as `cursor` for more. \
 			 `status=open` lists the ones without a verdict, `status=reviewed` the \
-			 rest; `source` is `sample`, `flag`, `thumbs_down` or `reopen`. `total` \
-			 counts every review matching the filters. `sampling` lists each category \
-			 in `send` with `full_until`: until then every agent-resolved ticket in it \
-			 is sampled, after that one in ten. `regression_case_id` is set once the review was added to the regression \
+			 rest; `source` is `sample`, `flag`, `thumbs_down`, `reopen` or `canary`. \
+			 `total` counts every review matching the filters. `sampling` lists each \
+			 category in `send` with `full_until`: until then every agent-resolved \
+			 ticket in it is sampled, after that one in ten. While a canary runs, every \
+			 resolved ticket a canary turn worked is reviewed with source `canary`. \
+			 `regression_case_id` is set once the review was added to the regression \
 			 set. Each item carries the ticket's `resolution`, `rating`, `persona` and \
 			 test `arm` (`F` or `S`), the flagged reply's text in `message_content`, \
 			 and the `model` and `prompt_version` of the agent turn that wrote it (the \
@@ -644,8 +650,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			"Marks a review `good`, `wrong` or `harmful` and records what was fixed in \
 			 `fix_note` (a macro edit, a Knowledgebase article, a rule or a prompt \
 			 change). Reviewing again replaces the verdict. A `harmful` verdict counts \
-			 against the category in the daily quality check. `422 too_long` for a long \
-			 note. Requires `MANAGE_SUPPORT`."
+			 against the category in the daily quality check, and on a canary ticket it \
+			 rolls the canary back. `422 too_long` for a long note. Requires \
+			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -675,6 +682,9 @@ pub(super) async fn put(
 	active.reviewed_by = Set(Some(staff.user.id));
 	active.reviewed_at = Set(Some(Utc::now().fixed_offset()));
 	let review = active.update(&state.database).await?;
+	if matches!(body.verdict, Verdict::Harmful) {
+		canary::check_now(&state).await;
+	}
 	Ok(Json(view(&state, review).await?))
 }
 

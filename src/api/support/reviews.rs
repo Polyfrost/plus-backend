@@ -2,6 +2,7 @@ use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::SupportReviewSource,
+	support_agent_turns,
 	support_reviews,
 	support_settings_history,
 	support_tickets
@@ -23,7 +24,10 @@ use sea_orm::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::api::ApiState;
+use crate::api::{
+	ApiState,
+	support::settings::{AgentCanary, SupportAgentSettings}
+};
 
 pub(in crate::api) const FULL_DAYS: i64 = 7;
 const SAMPLE_PERCENT: u32 = 10;
@@ -120,11 +124,66 @@ pub(in crate::api) fn full_until(first: DateTime<FixedOffset>) -> DateTime<Fixed
 
 fn sampled(full: bool, roll: u32) -> bool { full || roll < SAMPLE_PERCENT }
 
+fn review(
+	ticket_id: Uuid,
+	source: SupportReviewSource,
+	now: DateTime<FixedOffset>
+) -> support_reviews::ActiveModel {
+	support_reviews::ActiveModel {
+		id: Set(Uuid::now_v7()),
+		ticket_id: Set(ticket_id),
+		message_id: Set(None),
+		source: Set(source),
+		flag_kind: Set(None),
+		note: Set(None),
+		created_by: Set(None),
+		verdict: Set(None),
+		fix_note: Set(None),
+		reviewed_by: Set(None),
+		created_at: Set(now),
+		reviewed_at: Set(None)
+	}
+}
+
+async fn review_canary(
+	db: &impl ConnectionTrait,
+	canary: &AgentCanary,
+	ticket_id: Uuid,
+	now: DateTime<FixedOffset>
+) -> Result<bool, DbErr> {
+	let worked = SupportAgentTurns::find()
+		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
+		.filter(support_agent_turns::Column::CanaryId.eq(canary.id))
+		.count(db)
+		.await?;
+	if worked == 0 {
+		return Ok(false);
+	}
+	let queued = SupportReviews::find()
+		.filter(support_reviews::Column::TicketId.eq(ticket_id))
+		.filter(support_reviews::Column::Source.eq(SupportReviewSource::Canary))
+		.filter(support_reviews::Column::CreatedAt.gte(canary.started_at.fixed_offset()))
+		.count(db)
+		.await?;
+	if queued == 0 {
+		SupportReviews::insert(review(ticket_id, SupportReviewSource::Canary, now))
+			.exec_without_returning(db)
+			.await?;
+	}
+	Ok(true)
+}
+
 pub(in crate::api) async fn sample_resolved(
 	db: &impl ConnectionTrait,
+	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model
 ) -> Result<(), DbErr> {
 	let now = Utc::now().fixed_offset();
+	if let Some(canary) = &agent.canary
+		&& review_canary(db, canary, ticket.id, now).await?
+	{
+		return Ok(());
+	}
 	let full = match &ticket.category {
 		Some(category) => first_send_at(db, category)
 			.await?
@@ -143,22 +202,9 @@ pub(in crate::api) async fn sample_resolved(
 	if open > 0 {
 		return Ok(());
 	}
-	SupportReviews::insert(support_reviews::ActiveModel {
-		id: Set(Uuid::now_v7()),
-		ticket_id: Set(ticket.id),
-		message_id: Set(None),
-		source: Set(SupportReviewSource::Sample),
-		flag_kind: Set(None),
-		note: Set(None),
-		created_by: Set(None),
-		verdict: Set(None),
-		fix_note: Set(None),
-		reviewed_by: Set(None),
-		created_at: Set(now),
-		reviewed_at: Set(None)
-	})
-	.exec_without_returning(db)
-	.await?;
+	SupportReviews::insert(review(ticket.id, SupportReviewSource::Sample, now))
+		.exec_without_returning(db)
+		.await?;
 	Ok(())
 }
 

@@ -623,7 +623,7 @@ pub(super) async fn apply(
 					BY_AGENT
 				)
 				.await?;
-				reviews::sample_resolved(db, &ticket).await?;
+				reviews::sample_resolved(db, &settings.support_agent, &ticket).await?;
 				let contact = contacts::by_id(db, ticket.contact_id)
 					.await?
 					.ok_or(SupportError::NotFound)?;

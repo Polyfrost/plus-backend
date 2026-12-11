@@ -61,7 +61,10 @@ const SAFETY_KEYS: &[&str] = &[
 	"support_agent.key_pool",
 	"support_agent.overflow",
 	"support_agent.persona_arm",
-	"support_agent.legal_check_confirmed"
+	"support_agent.legal_check_confirmed",
+	"support_agent.canary",
+	"support_agent.live_prompt_version",
+	"support_agent.live_model"
 ];
 
 pub(in crate::api) const INCIDENT_OVERFLOW_KEY: &str = "support_agent.incident_overflow";

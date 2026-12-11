@@ -20,6 +20,14 @@ pub(in crate::api) enum Arm {
 
 fn first_byte(id: Uuid) -> u8 { Sha256::digest(id.as_bytes())[0] }
 
+pub(in crate::api) fn percentile(contact_id: Uuid, salt: &[u8]) -> u32 {
+	let digest = Sha256::new()
+		.chain_update(salt)
+		.chain_update(contact_id.as_bytes())
+		.finalize();
+	u32::from(u16::from_be_bytes([digest[0], digest[1]])) % 100
+}
+
 pub(in crate::api) fn arm(contact_id: Uuid, test: bool) -> Arm {
 	if test && first_byte(contact_id) & 1 == 1 {
 		Arm::S

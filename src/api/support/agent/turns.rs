@@ -62,6 +62,7 @@ use crate::{
 				AgentTicketPath,
 				TurnPath,
 				assign::{CATEGORY_PICK_VIA, INTAKE_VIA},
+				canary,
 				drafts,
 				fanout,
 				handoff::{self, Handoff, Outcome, hand_off},
@@ -258,7 +259,10 @@ pub(super) struct TurnStarted {
 	models: Vec<&'static str>,
 	pacing_step: u8,
 	budget: TurnBudget,
-	link_approval_timeout_secs: u64
+	link_approval_timeout_secs: u64,
+	prompt_version: Option<String>,
+	model: Option<String>,
+	canary: bool
 }
 
 pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
@@ -269,17 +273,20 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			 (the key pool entry to call with, null when no pool is set), `models` (no \
 			 `opus` from pacing step 1), `pacing_step`, the token and log byte `budget` \
 			 left, and `link_approval_timeout_secs` for the prompt (from \
-			 `support_agent.link_approval_timeout_secs`). Starting a turn drops a reply \
-			 still held for link approval and supersedes a pending draft. One turn runs \
-			 per ticket at a time: `409 turn_running` while another holds the lock, \
-			 which expires after `support_agent.turn_lock_secs`. `503 agent_paused` at \
-			 pacing's hard stop or with the key pool exhausted: the ticket goes to a \
-			 person, or a Solved check resolves with the player's choice. `409 \
-			 handed_off` when the backend handed the ticket to a person instead (a cap, \
-			 the budget, a request for a person, human-only work, failed turns, a \
-			 screening flag or cutoff). The backend screens the ticket's player text \
-			 first: when the classifier can't answer, the attempt counts as a failed \
-			 turn (not toward the circuit breaker) and answers `503 \
+			 `support_agent.link_approval_timeout_secs`). `prompt_version` and `model` \
+			 are what the turn runs: the canary's for a contact in a running canary \
+			 (`canary: true`), else `support_agent.live_prompt_version` and \
+			 `live_model`, `null` meaning the agent's own default. Starting a turn \
+			 drops a reply still held for link approval and supersedes a pending draft. \
+			 One turn runs per ticket at a time: `409 turn_running` while another holds \
+			 the lock, which expires after `support_agent.turn_lock_secs`. `503 \
+			 agent_paused` at pacing's hard stop or with the key pool exhausted: the \
+			 ticket goes to a person, or a Solved check resolves with the player's \
+			 choice. `409 handed_off` when the backend handed the ticket to a person \
+			 instead (a cap, the budget, a request for a person, human-only work, \
+			 failed turns, a screening flag or cutoff). The backend screens the \
+			 ticket's player text first: when the classifier can't answer, the attempt \
+			 counts as a failed turn (not toward the circuit breaker) and answers `503 \
 			 screening_unavailable`. `429 hourly_cap` while the hourly turn cap is \
 			 reached, and for Discord-only contacts past its linked-first share. `409 \
 			 not_agent_owned`, `409 paused`, `409 closed`, `409 greeting_hold` while a \
@@ -1077,6 +1084,7 @@ pub(super) async fn start(
 	let budget = &agent.budget;
 	let turn_id = Uuid::now_v7();
 	let key_ref = pick.key_ref();
+	let assigned = canary::assign(agent, contact.id);
 	SupportAgentTurns::insert(support_agent_turns::ActiveModel {
 		id: Set(turn_id),
 		ticket_id: Set(ticket.id),
@@ -1094,7 +1102,7 @@ pub(super) async fn start(
 		failed: Set(false),
 		replied: Set(false),
 		screening_error: Set(false),
-		canary_id: Set(None)
+		canary_id: Set(assigned.canary_id)
 	})
 	.exec_without_returning(&txn)
 	.await?;
@@ -1143,7 +1151,10 @@ pub(super) async fn start(
 					.turn_log_bytes
 					.min(budget.ticket_log_bytes.saturating_sub(used_bytes))
 			},
-			link_approval_timeout_secs: agent.link_approval_timeout_secs
+			link_approval_timeout_secs: agent.link_approval_timeout_secs,
+			canary: assigned.canary_id.is_some(),
+			prompt_version: assigned.prompt_version,
+			model: assigned.model
 		})
 	))
 }

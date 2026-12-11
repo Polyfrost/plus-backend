@@ -53,6 +53,7 @@ use crate::{
 			agent::{
 				approvals,
 				audit,
+				canary,
 				org_usage,
 				pacing,
 				quality,
@@ -127,6 +128,7 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 	audit::spawn_audit(state.clone());
 	org_usage::spawn_usage_pull(state.clone());
 	quality::spawn_quality_check(state.clone());
+	canary::spawn_canary_check(state.clone());
 	let clocks = state.clone();
 	tokio::spawn(async move {
 		let mut interval = tokio::time::interval(CLOCK_INTERVAL);

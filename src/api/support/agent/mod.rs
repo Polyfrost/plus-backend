@@ -1,6 +1,7 @@
 pub(in crate::api) mod approvals;
 pub(in crate::api) mod assign;
 pub(in crate::api) mod audit;
+pub(in crate::api) mod canary;
 mod code;
 mod drafts;
 mod escalate;
@@ -337,6 +338,16 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/agent/support/code/file",
 			get_with(code::file, code::file_doc)
+		)
+		.api_route(
+			"/admin/support/agent/canary",
+			get_with(canary::get, canary::get_doc)
+				.put_with(canary::put, canary::put_doc)
+				.delete_with(canary::delete, canary::delete_doc)
+		)
+		.api_route(
+			"/admin/support/agent/canary/promote",
+			post_with(canary::promote, canary::promote_doc)
 		)
 		.api_route(
 			"/admin/support/reviews/{id}/regression-case",

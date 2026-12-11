@@ -434,7 +434,35 @@ pub(crate) struct SupportAgentSettings {
 	pub(crate) secret_patterns: Vec<String>,
 	pub(crate) screening: AgentScreening,
 	pub(crate) key_pool: Vec<AgentKey>,
-	pub(crate) overflow: bool
+	pub(crate) overflow: bool,
+	pub(crate) live_prompt_version: Option<String>,
+	pub(crate) live_model: Option<String>,
+	pub(crate) canary: Option<AgentCanary>
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct AgentCanary {
+	pub(crate) id: Uuid,
+	pub(crate) prompt_version: String,
+	pub(crate) model: Option<String>,
+	pub(crate) share: u32,
+	pub(crate) started_at: DateTime<Utc>,
+	pub(crate) started_by: Option<i32>
+}
+
+impl AgentCanary {
+	pub(crate) const MAX_LABEL: usize = 100;
+
+	fn valid(&self) -> bool {
+		let label = |text: &str| {
+			!text.trim().is_empty()
+				&& text.trim() == text
+				&& text.chars().count() <= Self::MAX_LABEL
+		};
+		(1..=50).contains(&self.share)
+			&& label(&self.prompt_version)
+			&& self.model.as_deref().is_none_or(label)
+	}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -652,7 +680,10 @@ impl Default for SupportAgentSettings {
 			]),
 			screening: AgentScreening::default(),
 			key_pool: Vec::new(),
-			overflow: false
+			overflow: false,
+			live_prompt_version: None,
+			live_model: None,
+			canary: None
 		}
 	}
 }
@@ -852,6 +883,19 @@ impl SupportAgentSettings {
 				"support_agent.key_pool entries need a unique organization and a key \
 				 reference, a grant day from 1 to 31, and only the last entry may have \
 				 no grant day"
+			),
+			(
+				self.canary.as_ref().is_none_or(AgentCanary::valid)
+					&& [&self.live_prompt_version, &self.live_model].iter().all(
+						|label| {
+							label.as_deref().is_none_or(|text| {
+								valid_phrase(text)
+									&& text.chars().count() <= AgentCanary::MAX_LABEL
+							})
+						}
+					),
+				"support_agent.canary needs a prompt_version, a share from 1 to 50, and \
+				 labels of up to 100 characters"
 			)
 		];
 		match rules.into_iter().find(|(valid, _)| !valid) {

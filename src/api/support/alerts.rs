@@ -65,6 +65,8 @@ pub(in crate::api) const ESCALATION_OVERDUE: &str = "escalation_overdue";
 pub(in crate::api) const INCIDENT_FIX_UNREACHED: &str = "incident_fix_unreached";
 pub(in crate::api) const INCIDENT_ISSUE_CLOSED: &str = "incident_issue_closed";
 pub(in crate::api) const PRIVACY_EDIT_FAILING: &str = "privacy_edit_failing";
+pub(in crate::api) const AGENT_CANARY_ROLLBACK: &str = "agent_canary_rollback";
+pub(in crate::api) const AGENT_CANARY_EXPIRED: &str = "agent_canary_expired";
 const NOT_IN_FEED: [&str; 1] = [KB_GAP];
 const NO_PUSH: [&str; 2] = [KB_GAP, DELIVERY_FAILED];
 
@@ -268,6 +270,13 @@ pub(super) async fn about_appeals<'a>(
 		.collect())
 }
 
+fn canary_line(alert: &support_alerts::Model, rest: &str) -> String {
+	match alert.data.get("prompt_version").and_then(Value::as_str) {
+		Some(version) => format!("The {version} canary {rest}"),
+		None => format!("The canary {rest}")
+	}
+}
+
 pub(super) fn describe(alert: &support_alerts::Model) -> String {
 	let number = alert.data.get("number").and_then(Value::as_i64);
 	let bot = alert.data.get("bot").and_then(Value::as_str);
@@ -289,6 +298,13 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 		(AGENT_CIRCUIT_BREAKER, ..) => "The agent circuit breaker tripped.".to_owned(),
 		(AGENT_AUTO_DOWNGRADE, ..) =>
 			"A category was moved to draft mode after a quality drop.".to_owned(),
+		(AGENT_CANARY_ROLLBACK, ..) => canary_line(
+			alert,
+			"was rolled back after crossing a quality limit. Everyone is on the live \
+			 version again."
+		),
+		(AGENT_CANARY_EXPIRED, ..) =>
+			canary_line(alert, "ran 14 days without being promoted, so it stopped."),
 		(AGENT_PACING_STEP, ..) => "Agent pacing stepped down for today.".to_owned(),
 		(AGENT_KEY_SWITCH, ..) => "The agent switched to another API key.".to_owned(),
 		(AGENT_POOL_EXHAUSTED, ..) => "Every agent API key is used up.".to_owned(),
