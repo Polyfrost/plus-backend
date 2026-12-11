@@ -29,6 +29,29 @@ const TRAILING: &[char] = &[
 	'.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>', '*', '_'
 ];
 const BUILD_PATH: &str = "/support/builds/";
+const SENTENCE_ENDS: &[char] = &['.', '!', '?', ';', '\n'];
+const SECRET_REQUESTS: &[&str] = &[
+	"send",
+	"share",
+	"give",
+	"tell",
+	"provide",
+	"post",
+	"paste",
+	"dm",
+	"reply with",
+	"what is your",
+	"what's your",
+	"whats your",
+	"what are your",
+	"how old",
+	"need your",
+	"let me know your",
+	"let us know your"
+];
+const NOT_ASKING: &[&str] = &[
+	"don't", "dont", "never", "will", "we'll", "i'll", "they'll", "it'll"
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Problem {
@@ -61,6 +84,27 @@ fn listed(lower: &str, patterns: &[String]) -> bool {
 		.any(|pattern| !pattern.is_empty() && lower.contains(&pattern))
 }
 
+fn not_asking(before: &[String]) -> bool {
+	matches!(before, [.., last] if NOT_ASKING.contains(&last.as_str()))
+		|| matches!(before, [.., first, second] if first == "do" && second == "not")
+}
+
+fn asks_for(words: &[String]) -> bool {
+	SECRET_REQUESTS.iter().any(|request| {
+		let wanted = phrase_words(request);
+		words.windows(wanted.len()).enumerate().any(|(at, window)| {
+			window == wanted.as_slice() && !words.get(..at).is_some_and(not_asking)
+		})
+	})
+}
+
+fn asks_for_secret(lower: &str, patterns: &[String]) -> bool {
+	lower
+		.replace('\u{2019}', "'")
+		.split(SENTENCE_ENDS)
+		.any(|sentence| listed(sentence, patterns) && asks_for(&phrase_words(sentence)))
+}
+
 pub(super) fn check_agent_text(
 	text: &str,
 	agent: &SupportAgentSettings
@@ -70,7 +114,7 @@ pub(super) fn check_agent_text(
 		return Err(Problem::Mention);
 	}
 	let lower = text.to_lowercase();
-	if listed(&lower, &agent.secret_patterns) {
+	if asks_for_secret(&lower, &agent.secret_patterns) {
 		return Err(Problem::Secret);
 	}
 	if listed(&lower, &agent.money_patterns) {
