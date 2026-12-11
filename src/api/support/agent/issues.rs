@@ -70,7 +70,6 @@ use crate::api::{
 			issues::{
 				IssueError,
 				IssueFields,
-				LABELS,
 				NewIssue,
 				clean,
 				filing_in_progress,
@@ -549,8 +548,7 @@ pub(super) async fn file(
 			&state.client,
 			&repo,
 			&prepared.github_title,
-			&prepared.body,
-			LABELS
+			&prepared.body
 		)
 		.await;
 	match filed {

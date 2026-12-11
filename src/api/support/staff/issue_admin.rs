@@ -58,7 +58,6 @@ use uuid::Uuid;
 use super::issues::{
 	IssueError,
 	IssueFields,
-	LABELS,
 	check_personal,
 	clean,
 	issue_event,
@@ -1004,7 +1003,8 @@ pub(super) fn file_draft_doc(op: TransformOperation) -> TransformOperation {
 		.summary("File a draft issue on GitHub")
 		.description(
 			"Runs the privacy check on the draft's fields again (`422 personal_data`), \
-			 files it with the `support` and `bug` labels and resolves its linked \
+			 files it with the `support` label and the repo's own bug label (`bug` \
+			 when it has none) and resolves its linked \
 			 tickets as `bug_filed`. `409 not_draft` when it's already filed, `409 \
 			 issue_filing` while it's being filed, `503 github_not_configured` without \
 			 the GitHub app, `502 github_unavailable` when GitHub fails (the draft \
@@ -1071,7 +1071,7 @@ pub(super) async fn file_draft(
 	);
 	let title = neutralize(&fields.title);
 	let created = match github
-		.create_issue(&state.client, &repo, &title, &rendered, LABELS)
+		.create_issue(&state.client, &repo, &title, &rendered)
 		.await
 	{
 		Ok(created) => {

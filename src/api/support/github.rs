@@ -30,6 +30,10 @@ const TOKEN_TTL: Duration = Duration::from_secs(50 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ERROR_CHARS: usize = 300;
 const FAILING_GRACE: TimeDelta = TimeDelta::minutes(10);
+const SUPPORT_LABEL: &str = "support";
+const FALLBACK_BUG_LABEL: &str = "bug";
+const BUG_LABEL_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const LABEL_PAGE: usize = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::api) enum GitHubError {
@@ -54,6 +58,7 @@ pub(in crate::api) struct GitHubApp {
 	app: Option<AppKey>,
 	webhook_secret: Option<Vec<u8>>,
 	tokens: Cache<String, String>,
+	bug_labels: Cache<String, String>,
 	direct: Option<Client>,
 	failures: AtomicU32,
 	health: Mutex<Health>
@@ -285,6 +290,7 @@ impl GitHubApp {
 			app,
 			webhook_secret: (!secret.is_empty()).then(|| secret.as_bytes().to_vec()),
 			tokens: Cache::builder().time_to_live(TOKEN_TTL).build(),
+			bug_labels: Cache::builder().time_to_live(BUG_LABEL_TTL).build(),
 			direct: Client::builder().redirect(Policy::none()).build().ok(),
 			failures: AtomicU32::new(0),
 			health: Mutex::new(Health::default())
@@ -528,15 +534,48 @@ impl GitHubApp {
 		Ok(body.get("data").cloned().unwrap_or(Value::Null))
 	}
 
+	async fn bug_label(&self, client: &Client, repo: &str, token: &str) -> String {
+		let key = repo.to_lowercase();
+		if let Some(label) = self.bug_labels.get(&key).await {
+			return label;
+		}
+		let listed = match self
+			.send(request(
+				client.get(format!("{API}/repos/{repo}/labels?per_page={LABEL_PAGE}")),
+				token
+			))
+			.await
+		{
+			Ok(response) => read::<Vec<FoundLabel>>(response).await,
+			Err(error) => Err(error)
+		};
+		match listed {
+			Ok(labels) => {
+				let label = pick_bug_label(labels.iter().map(|label| label.name.as_str()))
+					.unwrap_or(FALLBACK_BUG_LABEL)
+					.to_owned();
+				self.bug_labels.insert(key, label.clone()).await;
+				label
+			}
+			Err(error) => {
+				tracing::warn!(%error, repo, "couldn't read the repo's labels, using the default bug label");
+				FALLBACK_BUG_LABEL.to_owned()
+			}
+		}
+	}
+
 	pub(in crate::api) async fn create_issue(
 		&self,
 		client: &Client,
 		repo: &str,
 		title: &str,
-		body: &str,
-		labels: &[&str]
+		body: &str
 	) -> Result<CreatedIssue, GitHubError> {
 		let token = self.installation_token(client, repo).await?;
+		let labels = [
+			SUPPORT_LABEL.to_owned(),
+			self.bug_label(client, repo, &token).await
+		];
 		let response = self
 			.send(
 				request(client.post(format!("{API}/repos/{repo}/issues")), &token)
@@ -716,6 +755,31 @@ impl GitHubApp {
 		}
 		read(response).await
 	}
+}
+
+fn bug_label_rank(name: &str) -> Option<u8> {
+	let lower = name.trim().to_lowercase();
+	if lower == FALLBACK_BUG_LABEL {
+		return Some(0);
+	}
+	let core = lower
+		.rsplit([':', '/'])
+		.next()
+		.unwrap_or(&lower)
+		.trim_matches(|c: char| !c.is_alphanumeric());
+	match core {
+		"bug" => Some(1),
+		"bugs" | "bug report" => Some(2),
+		_ => None
+	}
+}
+
+fn pick_bug_label<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+	names
+		.into_iter()
+		.filter_map(|name| bug_label_rank(name).map(|rank| (rank, name)))
+		.min_by_key(|(rank, _)| *rank)
+		.map(|(_, name)| name)
 }
 
 fn owner_of(repo: &str) -> &str { repo.split_once('/').map_or(repo, |(owner, _)| owner) }

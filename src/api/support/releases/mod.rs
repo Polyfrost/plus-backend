@@ -6,7 +6,6 @@ mod sources;
 use std::{
 	collections::{HashMap, HashSet},
 	mem,
-	sync::{LazyLock, Mutex},
 	time::Duration
 };
 
@@ -35,13 +34,16 @@ use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
+	DbBackend,
 	DbErr,
 	EntityTrait,
+	FromQueryResult,
 	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
 	Set,
+	Statement,
 	TransactionTrait,
 	prelude::DateTimeWithTimeZone,
 	sea_query::{Expr, LockBehavior, LockType, SimpleExpr}
@@ -94,6 +96,19 @@ pub(in crate::api) const SOURCE_GITHUB: &str = "github_releases";
 pub(in crate::api) const SOURCE_SELF: &str = "self";
 pub(in crate::api) const SOURCE_NONE: &str = "none";
 pub(in crate::api) const SOURCE_BUNDLES: &str = "oneclient_bundles";
+const STATE_OK: &str = "ok";
+const STATE_FAILED: &str = "failed";
+const RECORD_CHECK_SQL: &str =
+	"INSERT INTO support_release_checks (project_id, source, latest, error, state, \
+	 failures, checked_at) VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 = 'failed' THEN 1 \
+	 ELSE 0 END, now()) ON CONFLICT (project_id) DO UPDATE SET source = \
+	 EXCLUDED.source, latest = COALESCE(EXCLUDED.latest, support_release_checks.latest), \
+	 error = EXCLUDED.error, state = EXCLUDED.state, failures = CASE WHEN \
+	 EXCLUDED.state = 'failed' THEN support_release_checks.failures + 1 ELSE 0 END, \
+	 checked_at = EXCLUDED.checked_at RETURNING failures";
+const CHECK_STATUS_SQL: &str =
+	"SELECT project_id, source, latest, error, state, failures, checked_at FROM \
+	 support_release_checks WHERE project_id = ANY($1)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -113,46 +128,78 @@ pub(in crate::api) struct CheckStatus {
 	pub(in crate::api) failures: u32
 }
 
-static CHECKS: LazyLock<Mutex<HashMap<Uuid, CheckStatus>>> =
-	LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub(in crate::api) fn check_status(project_id: Uuid) -> Option<CheckStatus> {
-	CHECKS
-		.lock()
-		.ok()
-		.and_then(|checks| checks.get(&project_id).cloned())
+#[derive(Debug, FromQueryResult)]
+struct CheckRow {
+	project_id: Uuid,
+	source: String,
+	latest: Option<String>,
+	error: Option<String>,
+	state: String,
+	failures: i32,
+	checked_at: DateTimeWithTimeZone
 }
 
-fn record_check(
+#[derive(Debug, FromQueryResult)]
+struct FailureCount {
+	failures: i32
+}
+
+pub(in crate::api) async fn check_statuses(
+	db: &impl ConnectionTrait,
+	project_ids: Vec<Uuid>
+) -> Result<HashMap<Uuid, CheckStatus>, DbErr> {
+	if project_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let rows = CheckRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		CHECK_STATUS_SQL,
+		[project_ids.into()]
+	))
+	.all(db)
+	.await?;
+	Ok(rows
+		.into_iter()
+		.map(|row| {
+			(row.project_id, CheckStatus {
+				source: row.source,
+				latest: row.latest,
+				error: row.error,
+				state: if row.state == STATE_FAILED {
+					CheckState::Failed
+				} else {
+					CheckState::Ok
+				},
+				checked_at: row.checked_at.with_timezone(&Utc),
+				failures: u32::try_from(row.failures).unwrap_or(0)
+			})
+		})
+		.collect())
+}
+
+async fn record_check(
+	db: &impl ConnectionTrait,
 	project: &support_projects::Model,
-	outcome: Result<Option<String>, &str>,
-	failures: u32
-) {
-	let Ok(mut checks) = CHECKS.lock() else {
-		return;
+	outcome: Result<Option<String>, &str>
+) -> Result<u32, DbErr> {
+	let (latest, error, state) = match outcome {
+		Ok(latest) => (latest, None, STATE_OK),
+		Err(error) => (None, Some(error.to_owned()), STATE_FAILED)
 	};
-	let previous = checks
-		.get(&project.id)
-		.and_then(|status| status.latest.clone());
-	let status = match outcome {
-		Ok(latest) => CheckStatus {
-			source: project.release_source.clone(),
-			latest: latest.or(previous),
-			error: None,
-			state: CheckState::Ok,
-			checked_at: Utc::now(),
-			failures
-		},
-		Err(error) => CheckStatus {
-			source: project.release_source.clone(),
-			latest: previous,
-			error: Some(error.to_owned()),
-			state: CheckState::Failed,
-			checked_at: Utc::now(),
-			failures
-		}
-	};
-	checks.insert(project.id, status);
+	let row = FailureCount::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		RECORD_CHECK_SQL,
+		[
+			project.id.into(),
+			project.release_source.clone().into(),
+			latest.into(),
+			error.into(),
+			state.into()
+		]
+	))
+	.one(db)
+	.await?;
+	Ok(row.map_or(0, |row| u32::try_from(row.failures).unwrap_or(0)))
 }
 
 fn latest_of(availability: &Availability) -> Option<String> {
@@ -572,7 +619,6 @@ fn facts_of(state: &ApiState, ticket: &support_tickets::Model) -> Facts {
 #[derive(Default)]
 struct Checker {
 	sources: Sources,
-	failures: HashMap<Uuid, u32>,
 	bundles: Option<Result<BundleIndex, String>>,
 	notes: Vec<(support_projects::Model, Vec<Release>)>,
 	notes_task: Option<JoinHandle<()>>
@@ -747,7 +793,7 @@ async fn check_project(
 	let (availability, releases) = match fetch(state, checker, project).await {
 		Ok(fetched) => fetched,
 		Err(error) => {
-			failed(state, checker, project, &error).await;
+			failed(state, project, &error).await;
 			return Ok(());
 		}
 	};
@@ -757,7 +803,7 @@ async fn check_project(
 		match bundle_index(state, checker).await {
 			Ok(_) => true,
 			Err(error) => {
-				failed(state, checker, project, &error).await;
+				failed(state, project, &error).await;
 				if source == SOURCE_BUNDLES {
 					return Ok(());
 				}
@@ -768,8 +814,7 @@ async fn check_project(
 		false
 	};
 	if bundles || !needs_bundles {
-		succeeded(state, checker, project).await;
-		record_check(project, Ok(latest_of(&availability)), 0);
+		succeeded(state, project, latest_of(&availability)).await;
 	}
 	let index = if bundles {
 		match &checker.bundles {
@@ -868,18 +913,17 @@ fn alert_filter(project_id: Uuid) -> SimpleExpr {
 	])
 }
 
-async fn failed(
-	state: &ApiState,
-	checker: &mut Checker,
-	project: &support_projects::Model,
-	error: &str
-) {
+async fn failed(state: &ApiState, project: &support_projects::Model, error: &str) {
 	tracing::warn!(project = %project.slug, error, "a release source couldn't be read");
-	let count = checker.failures.entry(project.id).or_insert(0);
-	*count = count.saturating_add(1);
-	record_check(project, Err(error), *count);
+	let count = match record_check(&state.database, project, Err(error)).await {
+		Ok(count) => count,
+		Err(error) => {
+			tracing::warn!(error = %error, "couldn't record a failed release check");
+			return;
+		}
+	};
 	let threshold = state.settings.get().support.releases.failures_before_alert;
-	if *count != threshold {
+	if count != threshold {
 		return;
 	}
 	let result = async {
@@ -917,10 +961,12 @@ async fn failed(
 
 async fn succeeded(
 	state: &ApiState,
-	checker: &mut Checker,
-	project: &support_projects::Model
+	project: &support_projects::Model,
+	latest: Option<String>
 ) {
-	checker.failures.remove(&project.id);
+	if let Err(error) = record_check(&state.database, project, Ok(latest)).await {
+		tracing::warn!(error = %error, "couldn't record a release check");
+	}
 	let open = SupportAlerts::find()
 		.filter(support_alerts::Column::Kind.eq(RELEASE_CHECKS_FAILING))
 		.filter(support_alerts::Column::ResolvedAt.is_null())

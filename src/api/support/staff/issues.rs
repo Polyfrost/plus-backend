@@ -63,7 +63,6 @@ use crate::{
 	utils::encryption::MessageCipher
 };
 
-pub(in crate::api::support) const LABELS: &[&str] = &["support", "bug"];
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_FIELD_CHARS: usize = 4000;
 const MAX_STEPS: usize = 30;
@@ -253,8 +252,9 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 		.summary("File a GitHub issue from a ticket")
 		.description(
 			"Renders the issue body from the template fields, checks every field for \
-			 personal data, files it through the GitHub app with the `support` and \
-			 `bug` labels, and links the ticket to the new `support_issues` row. Once \
+			 personal data, files it through the GitHub app with the `support` label \
+			 and the repo's own bug label (`bug` when it has none), and links the \
+			 ticket to the new `support_issues` row. Once \
 			 filed, an unsolved ticket resolves as `bug_filed` and the player is told \
 			 on Discord and in game. `repo` must be on `support.github_repos`. `422 \
 			 personal_data` names the field to fix. `409 issue_filing` while another \
@@ -322,8 +322,7 @@ pub(super) async fn file(
 			&state.client,
 			&repo,
 			&prepared.github_title,
-			&prepared.body,
-			LABELS
+			&prepared.body
 		)
 		.await;
 	let filer = Filer {

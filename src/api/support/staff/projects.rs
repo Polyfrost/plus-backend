@@ -44,7 +44,7 @@ use crate::api::{
 		SupportError,
 		SupportResult,
 		github::GitHubStatus,
-		releases::{CheckStatus, check_status},
+		releases::{CheckStatus, check_statuses},
 		settings::{SupportSettings, valid_repo},
 		staff::{access::StaffGate, macros::IdPath, views::user_names}
 	}
@@ -512,10 +512,8 @@ async fn views(
 	.into_iter()
 	.map(|row| (row.key, row.n))
 	.collect();
-	let checks: HashMap<Uuid, CheckStatus> = projects
-		.iter()
-		.filter_map(|project| check_status(project.id).map(|check| (project.id, check)))
-		.collect();
+	let checks: HashMap<Uuid, CheckStatus> =
+		check_statuses(db, projects.iter().map(|project| project.id).collect()).await?;
 	Ok(projects
 		.into_iter()
 		.map(|project| ProjectView {
