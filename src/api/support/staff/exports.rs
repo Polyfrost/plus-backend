@@ -79,9 +79,11 @@ const TEAM: &str = "Polyfrost team";
 const RUNNING: &str = "running";
 const READY: &str = "ready";
 const FAILED: &str = "failed";
+const EXPIRED: &str = "expired";
 const KEY_PREFIX: &str = "support/exports/";
 const LINK_TTL_SECS: u32 = 60 * 60;
 const KEEP_DAYS: i64 = 7;
+const KEEP_EXPIRED_DAYS: i64 = 30;
 const STALE_RUNNING_HOURS: i64 = 2;
 const MAX_REASON_CHARS: usize = 500;
 const SWEEP_LIMIT: u64 = 200;
@@ -142,13 +144,15 @@ pub(super) struct ExportView {
 
 impl ExportView {
 	fn of(row: support_data_exports::Model, names: &HashMap<i32, String>) -> Self {
+		let expired = row.status == READY
+			&& row.expires_at.is_some_and(|at| at <= Utc::now().fixed_offset());
 		Self {
 			id: row.id,
 			contact_id: row.contact_id,
 			requested_by: row.requested_by,
 			requested_by_name: row.requested_by.and_then(|id| names.get(&id)).cloned(),
 			reason: row.reason,
-			status: row.status,
+			status: if expired { EXPIRED.to_owned() } else { row.status },
 			size_bytes: row.size_bytes,
 			created_at: row.created_at,
 			ready_at: row.ready_at,
@@ -193,9 +197,10 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getSupportDataExport")
 		.summary("An export's status and download link")
 		.description(
-			"`status` is `running`, `ready` or `failed`. Once ready, `url` is a \
-			 pre-signed download link that works for one hour. The file is deleted 7 \
-			 days after it's ready (`expires_at`) or when the contact is deleted. \
+			"`status` is `running`, `ready`, `failed` or `expired`. Once ready, `url` \
+			 is a pre-signed download link that works for one hour. The file is deleted \
+			 7 days after it's ready (`expires_at`) or when the contact is deleted; the \
+			 row then shows `expired` for 30 more days. \
 			 `downloaded_by` is the admin who first made a link. A failed export has a \
 			 short `failure_reason`. `ADMINISTRATOR` only."
 		)
@@ -206,8 +211,9 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listSupportDataExports")
 		.summary("A contact's data exports")
 		.description(
-			"The contact's exports that haven't expired, newest first, without download \
-			 links. `ADMINISTRATOR` only."
+			"The contact's exports, newest first, without download links. Expired ones \
+			 stay listed as `expired` for 30 days after their file is deleted, failed \
+			 ones for 7 days. `ADMINISTRATOR` only."
 		)
 		.tag("support")
 }
@@ -1134,28 +1140,58 @@ pub(in crate::api::support) async fn sweep(state: &ApiState) -> SupportResult<bo
 		)
 		.exec(db)
 		.await?;
+	let expired: Vec<(Uuid, String)> = SupportDataExports::find()
+		.select_only()
+		.columns([
+			support_data_exports::Column::Id,
+			support_data_exports::Column::S3Key
+		])
+		.filter(support_data_exports::Column::ExpiresAt.lte(now))
+		.filter(support_data_exports::Column::S3Key.is_not_null())
+		.limit(SWEEP_LIMIT)
+		.into_tuple()
+		.all(db)
+		.await?;
 	let gone = SupportDataExports::find()
 		.filter(
-			support_data_exports::Column::ExpiresAt.lte(now).or(
-				support_data_exports::Column::Status.eq(FAILED).and(
+			support_data_exports::Column::ExpiresAt
+				.lte(now - TimeDelta::days(KEEP_EXPIRED_DAYS))
+				.or(support_data_exports::Column::Status.eq(FAILED).and(
 					support_data_exports::Column::CreatedAt
 						.lte(now - TimeDelta::days(KEEP_DAYS))
-				)
-			)
+				))
 		)
 		.limit(SWEEP_LIMIT)
 		.all(db)
 		.await?;
-	if gone.is_empty() {
+	if expired.is_empty() && gone.is_empty() {
 		return Ok(false);
 	}
-	let keys: Vec<String> = gone.iter().filter_map(|row| row.s3_key.clone()).collect();
-	let ids: Vec<Uuid> = gone.iter().map(|row| row.id).collect();
+	let mut keys: Vec<String> = expired.iter().map(|(_, key)| key.clone()).collect();
+	keys.extend(gone.iter().filter_map(|row| row.s3_key.clone()));
 	queue_purges(db, &keys).await?;
-	SupportDataExports::delete_many()
-		.filter(support_data_exports::Column::Id.is_in(ids))
-		.exec(db)
-		.await?;
+	if !expired.is_empty() {
+		SupportDataExports::update_many()
+			.col_expr(
+				support_data_exports::Column::S3Key,
+				Expr::value(Option::<String>::None)
+			)
+			.filter(
+				support_data_exports::Column::Id
+					.is_in(expired.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+			)
+			.exec(db)
+			.await?;
+	}
+	if !gone.is_empty() {
+		SupportDataExports::delete_many()
+			.filter(
+				support_data_exports::Column::Id
+					.is_in(gone.iter().map(|row| row.id).collect::<Vec<_>>())
+			)
+			.exec(db)
+			.await?;
+	}
 	purge(state, &keys).await?;
 	Ok(false)
 }
