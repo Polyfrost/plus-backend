@@ -42,6 +42,7 @@ use sea_orm::{
 	DbErr,
 	EntityTrait,
 	FromQueryResult,
+	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
@@ -812,6 +813,44 @@ pub(super) async fn load(
 	}));
 	items.sort_by_key(|item| Reverse(item.at()));
 	Ok(items)
+}
+
+pub(super) async fn badge_count(
+	db: &impl ConnectionTrait,
+	staff: &SupportStaff
+) -> Result<Option<u64>, DbErr> {
+	if !staff.full_view() {
+		return Ok(None);
+	}
+	let mut tickets = SupportFeed::find()
+		.inner_join(SupportTickets)
+		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed));
+	if !staff.sees_appeals() {
+		tickets = tickets.filter(
+			Condition::any()
+				.add(support_tickets::Column::Category.is_null())
+				.add(support_tickets::Column::Category.ne(APPEAL))
+		);
+	}
+	let tickets = tickets.count(db).await?;
+	let open: Vec<(Uuid, Value)> = SupportAlerts::find()
+		.select_only()
+		.columns([support_alerts::Column::Id, support_alerts::Column::Data])
+		.filter(support_alerts::Column::ResolvedAt.is_null())
+		.filter(support_alerts::Column::Kind.is_not_in(alerts::not_in_feed()))
+		.order_by_desc(support_alerts::Column::CreatedAt)
+		.limit(ALERT_LIMIT)
+		.into_tuple()
+		.all(db)
+		.await?;
+	let hidden = if staff.sees_appeals() {
+		0
+	} else {
+		alerts::about_appeals(db, open.iter().map(|(id, data)| (*id, data)))
+			.await?
+			.len()
+	};
+	Ok(Some(tickets + (open.len() - hidden) as u64))
 }
 
 pub(in crate::api) async fn delivery_failed(

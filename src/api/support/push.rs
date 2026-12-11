@@ -13,7 +13,14 @@ use base64::{
 	engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig}
 };
 use chrono::{TimeDelta, Utc};
-use entities::{prelude::*, support_alerts, support_push_subscriptions, support_tickets};
+use entities::{
+	prelude::*,
+	sea_orm_active_enums::SupportLinkApprovalStatus,
+	support_alerts,
+	support_link_approvals,
+	support_push_subscriptions,
+	support_tickets
+};
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, errors::Error as JwtError};
 use reqwest::{
@@ -38,7 +45,7 @@ use sea_orm::{
 	sea_query::{Expr, OnConflict}
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_value, to_vec};
+use serde_json::{Value, from_value, json, to_vec};
 use sha2::Sha256;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
@@ -47,7 +54,12 @@ use crate::{
 	api::{
 		ApiState,
 		permissions::{has, perm, roles_of, union},
-		support::{alerts, staff::access::SupportStaff}
+		support::{
+			alerts,
+			feed,
+			persona,
+			staff::access::{Ownership, SupportStaff, ownership_of}
+		}
 	},
 	commands::ServeArgs
 };
@@ -75,6 +87,7 @@ const JWT_HOURS: i64 = 12;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ENDPOINT: usize = 2048;
 pub(super) const FOLD: Duration = Duration::from_secs(5 * 60);
+const LINK_APPROVAL_KIND: &str = "link_approval";
 pub(super) const STAFF_BITS: u64 =
 	perm::VIEW_SUPPORT | perm::MANAGE_SUPPORT | perm::SUPPORT_DEV;
 
@@ -90,7 +103,9 @@ pub(in crate::api) enum PushKind {
 	Overdue,
 	DeliveryFailed,
 	Alert,
-	TestBuildResult
+	TestBuildResult,
+	IssueAlert,
+	AdminAlert
 }
 
 impl PushKind {
@@ -119,7 +134,60 @@ impl PushKind {
 				format!("A reply on ticket #{number} couldn't be delivered on Discord."),
 			Self::Alert => "Something in the support feed needs a look.".to_owned(),
 			Self::TestBuildResult =>
-				format!("A player answered about a test build on ticket #{number}.")
+				format!("A player answered about the test build on ticket #{number}."),
+			Self::IssueAlert => "An issue you can see needs a look.".to_owned(),
+			Self::AdminAlert => "An admin action needs a look.".to_owned()
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct PushAction {
+	action: &'static str,
+	title: &'static str,
+	method: &'static str,
+	path: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	body: Option<Value>,
+	done: String,
+	#[serde(skip)]
+	admin_only: bool
+}
+
+impl PushAction {
+	fn claim(ticket: &support_tickets::Model) -> Self {
+		Self {
+			action: "claim",
+			title: "Claim",
+			method: "POST",
+			path: format!("/admin/support/tickets/{}/claim", ticket.id),
+			body: None,
+			done: format!("Claimed #{}", ticket.number),
+			admin_only: false
+		}
+	}
+
+	fn decide(approval_id: Uuid, approve: bool) -> Self {
+		Self {
+			action: if approve { "approve" } else { "deny" },
+			title: if approve { "Approve" } else { "Deny" },
+			method: "PUT",
+			path: format!("/admin/support/link-approvals/{approval_id}"),
+			body: Some(json!({ "decision": if approve { "approve" } else { "deny" } })),
+			done: if approve { "Approved" } else { "Denied" }.to_owned(),
+			admin_only: false
+		}
+	}
+
+	fn reconfirm(incident_id: &str) -> Self {
+		Self {
+			action: "reconfirm",
+			title: "Re-confirm",
+			method: "POST",
+			path: format!("/admin/support/incidents/{incident_id}/overflow/confirm"),
+			body: None,
+			done: "Re-confirmed".to_owned(),
+			admin_only: true
 		}
 	}
 }
@@ -143,7 +211,9 @@ pub(in crate::api) struct NotifyPrefs {
 	pub(in crate::api) overdue: bool,
 	pub(in crate::api) delivery_failed: bool,
 	pub(in crate::api) alert: bool,
-	pub(in crate::api) test_build_result: bool
+	pub(in crate::api) test_build_result: bool,
+	pub(in crate::api) issue_alert: bool,
+	pub(in crate::api) admin_alert: bool
 }
 
 impl Default for NotifyPrefs {
@@ -158,7 +228,9 @@ impl Default for NotifyPrefs {
 			overdue: true,
 			delivery_failed: true,
 			alert: true,
-			test_build_result: true
+			test_build_result: true,
+			issue_alert: true,
+			admin_alert: true
 		}
 	}
 }
@@ -184,7 +256,9 @@ impl NotifyPrefs {
 			PushKind::Overdue => self.overdue,
 			PushKind::DeliveryFailed => self.delivery_failed,
 			PushKind::Alert => self.alert,
-			PushKind::TestBuildResult => self.test_build_result
+			PushKind::TestBuildResult => self.test_build_result,
+			PushKind::IssueAlert => self.issue_alert,
+			PushKind::AdminAlert => self.admin_alert
 		}
 	}
 }
@@ -199,11 +273,23 @@ struct Message {
 	alert_id: Option<Uuid>,
 	alert_kind: Option<String>,
 	url: Option<String>,
-	folded: u32
+	folded: u32,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	link_approval_id: Option<Uuid>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	actions: Vec<PushAction>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	badge: Option<u64>
 }
 
 impl Message {
 	fn ticket(kind: PushKind, ticket: &support_tickets::Model, body: String) -> Self {
+		let actions = match kind {
+			PushKind::NewTicket | PushKind::Overdue
+				if ownership_of(ticket) != Ownership::Agent =>
+				vec![PushAction::claim(ticket)],
+			_ => Vec::new()
+		};
 		Self {
 			kind,
 			title: format!("Ticket #{}", ticket.number),
@@ -213,11 +299,19 @@ impl Message {
 			alert_id: None,
 			alert_kind: None,
 			url: None,
-			folded: 0
+			folded: 0,
+			link_approval_id: None,
+			actions,
+			badge: None
 		}
 	}
 
 	fn alert(alert: &support_alerts::Model) -> Self {
+		let actions = match alert.data.get("incident_id").and_then(Value::as_str) {
+			Some(incident_id) if alert.kind == alerts::OVERFLOW_RECONFIRM =>
+				vec![PushAction::reconfirm(incident_id)],
+			_ => Vec::new()
+		};
 		Self {
 			kind: PushKind::Alert,
 			title: "Support alert".to_owned(),
@@ -227,7 +321,39 @@ impl Message {
 			alert_id: Some(alert.id),
 			alert_kind: Some(alert.kind.clone()),
 			url: None,
-			folded: 0
+			folded: 0,
+			link_approval_id: None,
+			actions,
+			badge: None
+		}
+	}
+
+	fn link_approval(
+		ticket: &support_tickets::Model,
+		approval: &support_link_approvals::Model,
+		minutes: i64
+	) -> Self {
+		Self {
+			kind: PushKind::Alert,
+			title: format!("Ticket #{}", ticket.number),
+			body: format!(
+				"{} wants to send a link to {}. If nobody approves it in {minutes} min, \
+				 the reply goes out without it.",
+				persona::name(ticket),
+				approval.host
+			),
+			ticket_id: Some(ticket.id),
+			number: Some(ticket.number),
+			alert_id: None,
+			alert_kind: Some(LINK_APPROVAL_KIND.to_owned()),
+			url: None,
+			folded: 0,
+			link_approval_id: Some(approval.id),
+			actions: vec![
+				PushAction::decide(approval.id, true),
+				PushAction::decide(approval.id, false),
+			],
+			badge: None
 		}
 	}
 }
@@ -248,7 +374,12 @@ pub(super) enum Job {
 		body: Option<String>
 	},
 	Alert(Box<support_alerts::Model>),
+	LinkApprovals {
+		ticket: Box<support_tickets::Model>,
+		approval_ids: Vec<Uuid>
+	},
 	Notice {
+		kind: PushKind,
 		user_id: i32,
 		title: String,
 		body: String,
@@ -373,12 +504,37 @@ impl WebPush {
 	}
 
 	pub(super) fn notice(&self, user_id: i32, title: &str, body: String, url: String) {
+		self.notice_of(PushKind::Alert, user_id, title, body, url);
+	}
+
+	pub(in crate::api) fn notice_of(
+		&self,
+		kind: PushKind,
+		user_id: i32,
+		title: &str,
+		body: String,
+		url: String
+	) {
 		self.queue(Job::Notice {
+			kind,
 			user_id,
 			title: title.to_owned(),
 			body,
 			url
 		});
+	}
+
+	pub(super) fn link_approvals(
+		&self,
+		ticket: &support_tickets::Model,
+		approval_ids: &[Uuid]
+	) {
+		if !approval_ids.is_empty() {
+			self.queue(Job::LinkApprovals {
+				ticket: Box::new(ticket.clone()),
+				approval_ids: approval_ids.to_vec()
+			});
+		}
 	}
 
 	pub(super) fn alert(&self, alert: &support_alerts::Model) {
@@ -671,6 +827,9 @@ async fn may_receive(
 	if kind == PushKind::Alert && !staff.full_view() {
 		return Ok(false);
 	}
+	if kind == PushKind::AdminAlert && !staff.holds(perm::ADMINISTRATOR) {
+		return Ok(false);
+	}
 	if let Some(ticket) = ticket
 		&& staff.ticket_access(db, ticket).await?.is_none()
 	{
@@ -749,15 +908,51 @@ impl Pusher {
 					}
 				}
 			}
+			Job::LinkApprovals {
+				ticket,
+				approval_ids
+			} => {
+				let now = Utc::now().fixed_offset();
+				let approvals = SupportLinkApprovals::find()
+					.filter(support_link_approvals::Column::Id.is_in(approval_ids))
+					.filter(
+						support_link_approvals::Column::Status
+							.eq(SupportLinkApprovalStatus::Open)
+					)
+					.filter(support_link_approvals::Column::ExpiresAt.gt(now))
+					.all(db)
+					.await?;
+				if approvals.is_empty() {
+					return Ok(());
+				}
+				let mut users = Vec::new();
+				for user_id in subscribers(db).await? {
+					if may_receive(db, user_id, PushKind::Alert, Some(ticket.as_ref()))
+						.await? && still_staff(db, user_id)
+						.await?
+						.is_some_and(|staff| staff.holds(perm::MANAGE_SUPPORT))
+					{
+						users.push(user_id);
+					}
+				}
+				for approval in &approvals {
+					let minutes = (approval.expires_at - now).num_minutes().max(1);
+					let message = Message::link_approval(&ticket, approval, minutes);
+					for user_id in &users {
+						deliver(state, *user_id, message.clone());
+					}
+				}
+			}
 			Job::Notice {
+				kind,
 				user_id,
 				title,
 				body,
 				url
-			} => {
-				if may_receive(db, user_id, PushKind::Alert, None).await? {
+			} =>
+				if may_receive(db, user_id, kind, None).await? {
 					deliver(state, user_id, Message {
-						kind: PushKind::Alert,
+						kind,
 						title,
 						body,
 						ticket_id: None,
@@ -765,10 +960,12 @@ impl Pusher {
 						alert_id: None,
 						alert_kind: None,
 						url: Some(url),
-						folded: 0
+						folded: 0,
+						link_approval_id: None,
+						actions: Vec::new(),
+						badge: None
 					});
-				}
-			}
+				},
 			Job::Flush { user_id, ticket_id } => {
 				let Some(fold) = self.folds.get_mut(&(user_id, ticket_id)) else {
 					return Ok(());
@@ -845,7 +1042,16 @@ async fn send_all(
 ) -> Result<(), DbErr> {
 	let db = &state.database;
 	let push = state.support_runtime.push();
-	let Ok(payload) = to_vec(message) else {
+	let mut message = message.clone();
+	match still_staff(db, user_id).await? {
+		Some(staff) => {
+			let admin = staff.holds(perm::ADMINISTRATOR);
+			message.actions.retain(|action| admin || !action.admin_only);
+			message.badge = feed::badge_count(db, &staff).await?;
+		}
+		None => return Ok(())
+	}
+	let Ok(payload) = to_vec(&message) else {
 		return Ok(());
 	};
 	let subscriptions = SupportPushSubscriptions::find()

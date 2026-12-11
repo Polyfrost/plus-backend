@@ -246,6 +246,10 @@ pub(super) fn announce_approvals(
 	message: &support_messages::Model,
 	approval_ids: &[Uuid]
 ) {
+	state
+		.support_runtime
+		.push()
+		.link_approvals(ticket, approval_ids);
 	let staff = state.support_runtime.staff_events();
 	staff.message(ticket, message);
 	staff.publish(StaffEvent {

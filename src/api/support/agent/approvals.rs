@@ -62,7 +62,8 @@ use crate::{
 			staff::{
 				access::{ManageGate, StaffGate},
 				events::StaffEvent,
-				replies::{Reply, SentReply, after_reply, deliver_held}
+				replies::{Reply, SentReply, after_reply, deliver_held},
+				views::user_names
 			}
 		}
 	},
@@ -433,7 +434,15 @@ pub(super) async fn decide(
 		.ok_or(SupportError::NotFound)?;
 	let now = Utc::now().fixed_offset();
 	if approval.status != SupportLinkApprovalStatus::Open || approval.expires_at <= now {
-		return Err(decided());
+		let by = match approval.decided_by {
+			Some(id) => user_names(&txn, [id]).await?.remove(&id),
+			None => None
+		};
+		return Err(match by {
+			Some(name) =>
+				SupportError::conflict("decided", format!("Already answered by {name}")),
+			None => decided()
+		});
 	}
 	let status = match body.decision {
 		Decision::Deny => SupportLinkApprovalStatus::Denied,
