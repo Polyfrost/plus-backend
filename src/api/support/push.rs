@@ -192,6 +192,7 @@ struct Message {
 	number: Option<i64>,
 	alert_id: Option<Uuid>,
 	alert_kind: Option<String>,
+	url: Option<String>,
 	folded: u32
 }
 
@@ -205,6 +206,7 @@ impl Message {
 			number: Some(ticket.number),
 			alert_id: None,
 			alert_kind: None,
+			url: None,
 			folded: 0
 		}
 	}
@@ -218,6 +220,7 @@ impl Message {
 			number: None,
 			alert_id: Some(alert.id),
 			alert_kind: Some(alert.kind.clone()),
+			url: None,
 			folded: 0
 		}
 	}
@@ -239,6 +242,12 @@ pub(super) enum Job {
 		body: Option<String>
 	},
 	Alert(Box<support_alerts::Model>),
+	Notice {
+		user_id: i32,
+		title: String,
+		body: String,
+		url: String
+	},
 	Flush {
 		user_id: i32,
 		ticket_id: Uuid
@@ -354,6 +363,15 @@ impl WebPush {
 			kind,
 			ticket: Box::new(ticket.clone()),
 			body
+		});
+	}
+
+	pub(super) fn notice(&self, user_id: i32, title: &str, body: String, url: String) {
+		self.queue(Job::Notice {
+			user_id,
+			title: title.to_owned(),
+			body,
+			url
 		});
 	}
 
@@ -723,6 +741,26 @@ impl Pusher {
 					{
 						deliver(state, user_id, message.clone());
 					}
+				}
+			}
+			Job::Notice {
+				user_id,
+				title,
+				body,
+				url
+			} => {
+				if may_receive(db, user_id, PushKind::Alert, None).await? {
+					deliver(state, user_id, Message {
+						kind: PushKind::Alert,
+						title,
+						body,
+						ticket_id: None,
+						number: None,
+						alert_id: None,
+						alert_kind: None,
+						url: Some(url),
+						folded: 0
+					});
 				}
 			}
 			Job::Flush { user_id, ticket_id } => {

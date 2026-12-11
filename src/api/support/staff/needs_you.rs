@@ -11,7 +11,13 @@ use axum::{
 	http::StatusCode
 };
 use chrono::{DateTime, FixedOffset, Utc};
-use entities::{prelude::*, support_issues, support_needs_you, support_projects};
+use entities::{
+	prelude::*,
+	support_incidents,
+	support_issues,
+	support_needs_you,
+	support_projects
+};
 use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
@@ -34,6 +40,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		incidents::INCIDENT_FIX,
 		issue_sync::{DUPLICATE_OF, FIXED_VERSION},
 		releases::{self, Published, SOURCE_GITHUB, SOURCE_MODRINTH, SOURCE_SELF},
 		staff::{
@@ -68,6 +75,7 @@ pub(super) struct NeedsYouItem {
 	issue_id: Option<Uuid>,
 	ticket_id: Option<Uuid>,
 	project_id: Option<Uuid>,
+	incident_id: Option<Uuid>,
 	asked_at: DateTime<FixedOffset>,
 	reasked_at: Option<DateTime<FixedOffset>>,
 	data: Option<Value>,
@@ -101,6 +109,13 @@ impl Viewer {
 				_ => self.manage
 			},
 			_ => false
+		}
+	}
+
+	fn sees_incident(&self, creator: Option<i32>) -> bool {
+		match creator {
+			Some(id) => id == self.user_id,
+			None => self.manage
 		}
 	}
 }
@@ -167,7 +182,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 maintainers, or to `MANAGE_SUPPORT` holders when the project has none. \
 			 GitHub purge requests (`github_purge`) and `scan-data/` removals \
 			 (`scan_data_removal`) go to `ADMINISTRATOR` only, and `data` is returned \
-			 decrypted on `scan_data_removal` items. `issue` is the linked issue's row. \
+			 decrypted on `scan_data_removal` items. \"Mark the incident fixed?\" \
+			 (`incident_fix`, with `incident_id`) goes to the incident's creator, or to \
+			 `MANAGE_SUPPORT` holders when it has none, and is done once the incident is \
+			 marked fixed or closed. `issue` is the linked issue's row. \
 			 On `fixed_version` items, `suggested_version` is the first release the \
 			 release check saw after the issue closed and `suggested_released_at` its \
 			 release date; for a `self` project it's the version the backend runs, with \
@@ -203,10 +221,33 @@ pub(super) async fn list(
 			.map(|project| (project.id, project))
 			.collect()
 	};
+	let incident_ids: Vec<Uuid> = open
+		.iter()
+		.filter_map(|item| item.incident_id)
+		.collect::<HashSet<_>>()
+		.into_iter()
+		.collect();
+	let creators: HashMap<Uuid, Option<i32>> = if incident_ids.is_empty() {
+		HashMap::new()
+	} else {
+		SupportIncidents::find()
+			.filter(support_incidents::Column::Id.is_in(incident_ids))
+			.all(db)
+			.await?
+			.into_iter()
+			.map(|incident| (incident.id, incident.created_by))
+			.collect()
+	};
 	let viewer = Viewer::of(&staff);
 	let shown: Vec<support_needs_you::Model> = open
 		.into_iter()
 		.filter(|item| {
+			if item.kind == INCIDENT_FIX {
+				return item
+					.incident_id
+					.and_then(|id| creators.get(&id))
+					.is_some_and(|creator| viewer.sees_incident(*creator));
+			}
 			let maintainers = item
 				.project_id
 				.and_then(|id| projects.get(&id))
@@ -262,6 +303,7 @@ pub(super) async fn list(
 			issue_id: item.issue_id,
 			ticket_id: item.ticket_id,
 			project_id: item.project_id,
+			incident_id: item.incident_id,
 			asked_at: item.asked_at,
 			reasked_at: item.reasked_at,
 			data,
@@ -278,8 +320,9 @@ pub(super) fn done_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"`ADMINISTRATOR` only. Sets `done_at` and clears `data` in the same \
 			 transaction. `409 wrong_kind` for `fixed_version` and `duplicate_of`, \
-			 which are answered with `PUT /admin/support/issues/{id}`; `409 done` when \
-			 it's already done."
+			 which are answered with `PUT /admin/support/issues/{id}`, and for \
+			 `incident_fix`, which is done by marking the incident fixed; `409 done` \
+			 when it's already done."
 		)
 		.tag("support")
 }
@@ -295,6 +338,12 @@ pub(super) async fn done(
 		.one(&txn)
 		.await?
 		.ok_or(SupportError::NotFound)?;
+	if item.kind == INCIDENT_FIX {
+		return Err(SupportError::conflict(
+			"wrong_kind",
+			"Mark the incident fixed instead"
+		));
+	}
 	if !matches!(item.kind.as_str(), GITHUB_PURGE | SCAN_DATA_REMOVAL) {
 		return Err(SupportError::conflict(
 			"wrong_kind",

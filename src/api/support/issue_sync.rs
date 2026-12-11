@@ -466,6 +466,7 @@ pub(super) async fn ask(
 		issue_id: Set(Some(issue.id)),
 		ticket_id: Set(None),
 		project_id: Set(issue.project_id),
+		incident_id: Set(None),
 		asked_at: Set(Utc::now().fixed_offset()),
 		reasked_at: Set(None),
 		done_at: Set(None),

@@ -660,6 +660,14 @@ pub(crate) const INCIDENT_NOT_MINE: &str = "It's something else";
 pub(crate) const INCIDENT_JOINED: &str =
 	"Thanks. We'll message you here when the fix is out.";
 pub(crate) const INCIDENT_LEFT: &str = "Got it. We'll treat this as a separate problem.";
+pub(crate) const INCIDENT_FIX_ASK_TITLE: &str = "Mark the incident fixed?";
+
+pub(crate) fn incident_fix_ask(title: &str) -> String {
+	format!(
+		"The GitHub issue for \"{title}\" was closed. Mark the incident fixed once the \
+		 fix is released."
+	)
+}
 
 pub(crate) fn incident_banner(
 	title: &str,

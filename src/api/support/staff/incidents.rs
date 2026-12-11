@@ -558,6 +558,9 @@ pub(super) async fn put(
 		active.status = Set(status);
 	}
 	let updated = active.update(&txn).await?;
+	if updated.status == SupportIncidentStatus::Closed {
+		incidents::settle_fix_ask(&txn, updated.id).await?;
+	}
 	txn.commit().await?;
 	notify_agent(&state, updated.id, "update").await;
 	Ok(Json(view(&state.database, staff.user.id, updated).await?))
@@ -792,6 +795,7 @@ pub(super) async fn fix(
 	active.fixed_in_version = Set(target.as_ref().map(|target| target.version.clone()));
 	active.fixed_mod_id = Set(target.as_ref().and_then(|target| target.mod_id.clone()));
 	let fixed = active.update(&txn).await?;
+	incidents::settle_fix_ask(&txn, fixed.id).await?;
 	txn.commit().await?;
 	notify_agent(&state, fixed.id, "fixed").await;
 	match &target {

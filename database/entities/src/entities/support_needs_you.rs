@@ -10,6 +10,7 @@ pub struct Model {
 	pub issue_id: Option<Uuid>,
 	pub ticket_id: Option<Uuid>,
 	pub project_id: Option<Uuid>,
+	pub incident_id: Option<Uuid>,
 	pub asked_at: DateTimeWithTimeZone,
 	pub reasked_at: Option<DateTimeWithTimeZone>,
 	pub done_at: Option<DateTimeWithTimeZone>,
@@ -27,6 +28,14 @@ pub enum Relation {
 		on_delete = "Cascade"
 	)]
 	SupportIssues,
+	#[sea_orm(
+		belongs_to = "super::support_incidents::Entity",
+		from = "Column::IncidentId",
+		to = "super::support_incidents::Column::Id",
+		on_update = "NoAction",
+		on_delete = "Cascade"
+	)]
+	SupportIncidents,
 	#[sea_orm(
 		belongs_to = "super::support_projects::Entity",
 		from = "Column::ProjectId",
@@ -47,6 +56,10 @@ pub enum Relation {
 
 impl Related<super::support_issues::Entity> for Entity {
 	fn to() -> RelationDef { Relation::SupportIssues.def() }
+}
+
+impl Related<super::support_incidents::Entity> for Entity {
+	fn to() -> RelationDef { Relation::SupportIncidents.def() }
 }
 
 impl Related<super::support_projects::Entity> for Entity {

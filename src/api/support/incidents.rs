@@ -19,6 +19,7 @@ use entities::{
 	support_events,
 	support_incidents,
 	support_messages,
+	support_needs_you,
 	support_tickets,
 	user
 };
@@ -46,7 +47,7 @@ use crate::{
 		ApiState,
 		support::{
 			SupportResult,
-			alerts::{self, INCIDENT_FIX_UNREACHED, INCIDENT_ISSUE_CLOSED},
+			alerts::{self, INCIDENT_FIX_UNREACHED},
 			contacts,
 			copy,
 			deliveries::{self, PRIMARY, SECONDARY},
@@ -68,6 +69,7 @@ use crate::{
 pub(in crate::api) const EVENT_KIND: &str = "incident";
 pub(in crate::api) const JOIN: &str = "join";
 pub(in crate::api) const DETACH: &str = "detach";
+pub(in crate::api) const INCIDENT_FIX: &str = "incident_fix";
 const CHOSEN: &str = "chosen";
 const NOT_THIS: &str = "not_this_incident";
 const BANNER: &str = "banner";
@@ -1032,6 +1034,61 @@ pub(in crate::api) async fn covers_issue(
 	}))
 }
 
+async fn asked_to_fix(db: &impl ConnectionTrait, incident_id: Uuid) -> Result<bool, DbErr> {
+	Ok(SupportNeedsYou::find()
+		.filter(support_needs_you::Column::IncidentId.eq(incident_id))
+		.filter(support_needs_you::Column::Kind.eq(INCIDENT_FIX))
+		.count(db)
+		.await?
+		> 0)
+}
+
+async fn ask_to_fix(
+	state: &ApiState,
+	incident: &support_incidents::Model
+) -> SupportResult<()> {
+	support_needs_you::ActiveModel {
+		id: Set(Uuid::now_v7()),
+		kind: Set(INCIDENT_FIX.to_owned()),
+		issue_id: Set(None),
+		ticket_id: Set(None),
+		project_id: Set(incident.project_id),
+		incident_id: Set(Some(incident.id)),
+		asked_at: Set(Utc::now().fixed_offset()),
+		reasked_at: Set(None),
+		done_at: Set(None),
+		data: Set(None)
+	}
+	.insert(&state.database)
+	.await?;
+	if let Some(user_id) = incident.created_by {
+		state.support_runtime.push().notice(
+			user_id,
+			copy::INCIDENT_FIX_ASK_TITLE,
+			copy::incident_fix_ask(&incident.title),
+			format!("/support/incidents/{}", incident.id)
+		);
+	}
+	Ok(())
+}
+
+pub(in crate::api) async fn settle_fix_ask(
+	db: &impl ConnectionTrait,
+	incident_id: Uuid
+) -> Result<(), DbErr> {
+	SupportNeedsYou::update_many()
+		.col_expr(
+			support_needs_you::Column::DoneAt,
+			Expr::value(Utc::now().fixed_offset())
+		)
+		.filter(support_needs_you::Column::IncidentId.eq(incident_id))
+		.filter(support_needs_you::Column::Kind.eq(INCIDENT_FIX))
+		.filter(support_needs_you::Column::DoneAt.is_null())
+		.exec(db)
+		.await?;
+	Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct IssueState {
 	state: String
@@ -1053,7 +1110,7 @@ async fn check_issues(state: &ApiState) -> SupportResult<()> {
 		else {
 			continue;
 		};
-		if alert_exists(&state.database, INCIDENT_ISSUE_CLOSED, incident.id).await? {
+		if asked_to_fix(&state.database, incident.id).await? {
 			continue;
 		}
 		let issue: IssueState = match github
@@ -1067,18 +1124,7 @@ async fn check_issues(state: &ApiState) -> SupportResult<()> {
 			}
 		};
 		if issue.state == "closed" {
-			raise_once(
-				state,
-				INCIDENT_ISSUE_CLOSED,
-				incident.id,
-				json!({
-					"incident_id": incident.id,
-					"title": incident.title,
-					"created_by": incident.created_by,
-					"issue_url": incident.github_issue_url,
-				})
-			)
-			.await?;
+			ask_to_fix(state, &incident).await?;
 		}
 	}
 	Ok(())
