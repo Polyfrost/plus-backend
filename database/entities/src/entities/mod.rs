@@ -134,6 +134,7 @@ pub mod support_reviews;
 pub mod support_rules;
 pub mod support_audit_runs;
 pub mod support_eval_runs;
+pub mod support_data_exports;
 pub mod support_screenings;
 pub mod support_settings_history;
 pub mod support_staff_status;

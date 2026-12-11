@@ -4,6 +4,7 @@ pub(in crate::api) mod attachments;
 mod contacts;
 mod escalation;
 pub(in crate::api) mod events;
+pub(in crate::api::support) mod exports;
 mod handover;
 mod incidents;
 pub(in crate::api::support) mod issue_admin;
@@ -146,6 +147,18 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/support/contacts/{id}/link",
 			post_with(contacts::link_button, contacts::link_doc)
+		)
+		.api_route(
+			"/admin/support/contacts/{id}/export",
+			post_with(exports::start, exports::start_doc)
+		)
+		.api_route(
+			"/admin/support/contacts/{id}/exports",
+			get_with(exports::list, exports::list_doc)
+		)
+		.api_route(
+			"/admin/support/exports/{id}",
+			get_with(exports::get, exports::get_doc)
 		)
 		.api_route(
 			"/admin/support/tickets/{id}/github-issue",

@@ -48,6 +48,7 @@ use crate::api::{
 		staff::{
 			access::{APPEAL, StaffGate, maintainers_of},
 			events::{REMOVED_AUDIENCE, StaffEvent, TICKET_REMOVED},
+			exports,
 			issues::{IssueFields, panel_origin, render},
 			needs_you::{AdminGate, GITHUB_PURGE, SCAN_DATA_REMOVAL}
 		},
@@ -214,6 +215,7 @@ pub(in crate::api) async fn run(
 			.await?;
 		keys.extend(builds);
 	}
+	keys.extend(exports::keys_for(db, &contact_ids).await?);
 	if !contact_ids.is_empty() {
 		let uploads: Vec<String> = SupportUploads::find()
 			.select_only()

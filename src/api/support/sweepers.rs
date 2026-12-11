@@ -67,7 +67,7 @@ use crate::{
 			settings::{SupportAgentSettings, SupportClockSettings},
 			slots,
 			solve_check::{self, By, Check, Choice},
-			staff::pause,
+			staff::{exports, pause},
 			tickets
 		}
 	},
@@ -164,6 +164,7 @@ async fn run_retention(state: &ApiState) {
 	logged("closed ticket retention", sweep_closed_tickets(state).await);
 	logged("attachment retention", sweep_old_attachments(state).await);
 	logged("row retention", prune_rows(state).await);
+	logged("data exports", exports::sweep(state).await);
 	logged("storage purges", sweep_purges(state).await);
 }
 
