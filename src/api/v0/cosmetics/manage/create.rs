@@ -19,7 +19,8 @@ use entities::sea_orm_active_enums::{AssetKind, BodySlot, CosmeticType};
 use image::{ImageFormat, ImageReader};
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set,
+	ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Set,
+	TransactionTrait,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -40,6 +41,7 @@ use crate::{
 				},
 				effect::{EffectSlotError, check_slots},
 				engine::{BundleAnalysis, BundleKind, CosmeticBundleError, check_upload},
+				grant::notify_given,
 				limits::{
 					BundleLimitError, BundleLimits, CREATE_BODY_LIMIT, MAX_COVER_BYTES,
 					check_download, prepare_bundle_off_thread,
@@ -54,6 +56,7 @@ use crate::{
 	},
 	paynow::{PayNowError, catalog},
 	store::{
+		ownership,
 		product_settings::Key,
 		storefront::push_regional_prices_or_warn,
 	},
@@ -670,6 +673,7 @@ async fn endpoint(
 		None => automatic_cover.or(renders.map(|(cover, _)| cover)),
 	};
 
+	let joins_existing_group = existing_group.is_some();
 	let group = match group_name {
 		Some(group_name) => {
 			let group = match existing_group {
@@ -719,6 +723,15 @@ async fn endpoint(
 		None => (None, base_price),
 	};
 
+	let txn = state.database.begin().await?;
+	// Held until commit, so a checkout of this group either grants the new
+	// variant too or records grants that `fill_group` then sees.
+	if let Some(group) = &group {
+		CosmeticGroup::find_by_id(group.id)
+			.lock_exclusive()
+			.one(&txn)
+			.await?;
+	}
 	let model = cosmetic::ActiveModel {
 		asset_id: Set(Some(asset.id)),
 		cover_asset_id: Set(cover_asset_id),
@@ -737,8 +750,13 @@ async fn endpoint(
 		description: Set(description),
 		..Default::default()
 	}
-	.insert(&state.database)
+	.insert(&txn)
 	.await?;
+	let given = match &group {
+		Some(group) if joins_existing_group => ownership::fill_group(&txn, group.id).await?,
+		_ => HashMap::new(),
+	};
+	txn.commit().await?;
 
 	crate::api::v0::cosmetics::notify_catalog_updated(&state);
 	if model.group_id.is_some() {
@@ -828,6 +846,7 @@ async fn endpoint(
 	.await?;
 
 	crate::api::v0::cosmetics::notify_catalog_updated(&state);
+	notify_given(&state, &given).await;
 
 	Ok(Json(CreateResponse {
 		cosmetic: infos.remove(0),
