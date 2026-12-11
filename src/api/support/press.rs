@@ -263,7 +263,8 @@ async fn link_press(
 			"type": 1,
 			"components": [deliveries::link_button(copy::OPEN_LINK, &url)],
 		}])),
-		update: false
+		update: false,
+		..Default::default()
 	}))
 }
 
@@ -277,7 +278,8 @@ fn refusal_reply(
 		Refusal::AltAccount | Refusal::AltUnsolved => BotReply {
 			content: Some(text),
 			components: Some(json!([discord::link_row(discord_user_id)])),
-			update: false
+			update: false,
+			..Default::default()
 		},
 		_ => BotReply::text(text)
 	})

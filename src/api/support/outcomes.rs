@@ -63,7 +63,7 @@ use crate::{
 			choices::{self, Settled},
 			contacts,
 			copy,
-			deliveries::{self, PRIMARY, SECONDARY},
+			deliveries::{self, SECONDARY, SUCCESS},
 			discord::{self, Say},
 			events,
 			intake::{self, ContactMessage, Context, Landing},
@@ -100,6 +100,8 @@ const WHAT_HAPPENED: &str = "What happened?";
 const WHAT_IS_NEW: &str = "What's the new problem?";
 const OLDER_BUTTON: &str = "That button is from an older ticket.";
 const ALREADY_RELEASED: &str = "The fix for this test build is already out.";
+const FIX_OUT: &str = "The fix is out now, so this question is closed.";
+const PICKED: &str = "\u{2705}";
 const BAD_BUILD: &str = "This test build has a problem, so there's nothing to answer.";
 
 const OUTCOMES: [SupportTestBuildOutcome; 3] = [
@@ -148,6 +150,31 @@ fn thanks(uploader: &str, outcome: SupportTestBuildOutcome) -> String {
 	}
 }
 
+fn file_stem(file_name: &str) -> &str {
+	match file_name.rsplit_once('.') {
+		Some((stem, _)) if !stem.is_empty() => stem,
+		_ => file_name
+	}
+}
+
+fn question(build: &support_test_builds::Model, uploader: &str) -> String {
+	format!(
+		"{QUESTION}\n-# {}, sent by {uploader}",
+		file_stem(&build.file_name)
+	)
+}
+
+async fn uploader_name(
+	db: &impl ConnectionTrait,
+	build: &support_test_builds::Model
+) -> Result<String, DbErr> {
+	Ok(match build.uploaded_by {
+		Some(id) => user_names(db, [id]).await?.remove(&id),
+		None => None
+	}
+	.unwrap_or_else(|| copy::TEST_BUILD_TEAM.to_owned()))
+}
+
 pub(super) fn button_id(build_id: Uuid, outcome: SupportTestBuildOutcome) -> String {
 	format!("{BUTTON_PREFIX}:{}:{}", build_id.simple(), code(outcome))
 }
@@ -171,15 +198,14 @@ fn components(build_id: Uuid, picked: Option<SupportTestBuildOutcome>) -> Value 
 		OUTCOMES
 			.into_iter()
 			.map(|outcome| {
-				deliveries::button(
-					if picked == Some(outcome) {
-						PRIMARY
-					} else {
-						SECONDARY
-					},
-					label(outcome),
-					&button_id(build_id, outcome)
-				)
+				let id = button_id(build_id, outcome);
+				if picked == Some(outcome) {
+					let mut button = deliveries::button(SUCCESS, label(outcome), &id);
+					button["emoji"] = json!({ "name": PICKED });
+					button
+				} else {
+					deliveries::button(SECONDARY, label(outcome), &id)
+				}
 			})
 			.collect()
 	)
@@ -455,11 +481,7 @@ pub(super) async fn answer(
 	if build.bad {
 		return Err(SupportError::conflict("bad", BAD_BUILD));
 	}
-	let uploader = match build.uploaded_by {
-		Some(id) => user_names(db, [id]).await?.remove(&id),
-		None => None
-	}
-	.unwrap_or_else(|| copy::TEST_BUILD_TEAM.to_owned());
+	let uploader = uploader_name(db, &build).await?;
 	let user = match contact.user_id {
 		Some(id) => User::find_by_id(id).one(db).await?,
 		None => None
@@ -767,22 +789,56 @@ pub(super) async fn press(
 	.await
 	{
 		Ok(answered) => answered,
-		Err(SupportError::Refused { message, .. }) => return Ok(BotReply::text(message)),
+		Err(SupportError::Conflict {
+			code: "released", ..
+		}) =>
+			return Ok(BotReply {
+				content: Some(FIX_OUT.to_owned()),
+				ephemeral: true,
+				..Default::default()
+			}),
+		Err(SupportError::Refused { message, .. }) =>
+			return Ok(BotReply {
+				content: Some(message),
+				ephemeral: true,
+				..Default::default()
+			}),
 		Err(SupportError::Conflict { message, .. }) =>
 			return Ok(BotReply {
 				content: Some(message),
 				components: Some(json!([])),
-				update: true
+				update: true,
+				..Default::default()
 			}),
 		Err(SupportError::NotFound) => return Ok(BotReply::text(OLDER_BUTTON)),
 		Err(error) => return Err(error)
 	};
+	let thanked = answered
+		.line
+		.as_ref()
+		.and(contact.discord_user_id.as_deref());
+	if let Some(discord_user_id) = thanked {
+		let text = thanks(&answered.uploader, outcome);
+		let landed = answered.landed();
+		discord::say(
+			&txn,
+			cipher,
+			landed.slot.unwrap_or(slot),
+			discord_user_id,
+			Say::text(Some(landed.id), &text)
+		)
+		.await?;
+	}
 	txn.commit().await?;
+	if thanked.is_some() {
+		state.support_runtime.stream().wake();
+	}
 	after(state, &answered).await;
 	Ok(BotReply {
-		content: Some(thanks(&answered.uploader, outcome)),
+		content: Some(question(&answered.build, &answered.uploader)),
 		components: Some(components(build_id, Some(outcome))),
-		update: true
+		update: true,
+		..Default::default()
 	})
 }
 
@@ -909,9 +965,10 @@ async fn ask(
 			let Some(route) = ask_route(&txn, &ticket, &contact).await? else {
 				return Ok(false);
 			};
+			let text = question(&build, &uploader_name(&txn, &build).await?);
 			discord::say(&txn, cipher, route.slot, &route.discord_user_id, Say {
 				components: components(build.id, None),
-				..Say::text(Some(ticket.id), QUESTION)
+				..Say::text(Some(ticket.id), &text)
 			})
 			.await?;
 			asked = true;

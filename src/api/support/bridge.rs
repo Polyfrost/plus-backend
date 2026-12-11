@@ -139,7 +139,9 @@ pub(super) struct BotReply {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub(super) components: Option<Value>,
 	#[serde(skip_serializing_if = "is_false")]
-	pub(super) update: bool
+	pub(super) update: bool,
+	#[serde(skip_serializing_if = "is_false")]
+	pub(super) ephemeral: bool
 }
 
 fn is_false(value: &bool) -> bool { !*value }
@@ -361,7 +363,8 @@ fn refusal_reply(refusal: &Refusal, state: &ApiState, discord_user_id: &str) -> 
 		Refusal::AltAccount | Refusal::AltUnsolved => BotReply {
 			content: Some(text),
 			components: Some(json!([discord::link_row(discord_user_id)])),
-			update: false
+			update: false,
+			..Default::default()
 		},
 		_ => BotReply::text(text)
 	}
@@ -1166,7 +1169,8 @@ async fn interaction(
 					"type": 1,
 					"components": [deliveries::link_button(copy::OPEN_LINK, &url)],
 				}])),
-				update: false
+				update: false,
+				..Default::default()
 			})
 		}));
 	}
@@ -1399,7 +1403,8 @@ async fn interaction(
 				reply: Some(BotReply {
 					content: None,
 					components: Some(Value::Array(rows)),
-					update: true
+					update: true,
+					..Default::default()
 				})
 			}))
 		}
