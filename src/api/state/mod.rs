@@ -43,8 +43,10 @@ use crate::{
 		api_tokens::ApiTokens,
 		eos::EosClient,
 		lockouts::LockoutLog,
+		oauth::OauthConfig,
 		rate_limit::{RateLimiter, RequestLimits},
 		settings::SharedSettings,
+		support::SupportRuntime,
 		v0::{
 			account::links::{self, DiscordOAuth},
 			bonuses::{self, BonusCatalog},
@@ -156,11 +158,12 @@ pub(super) struct ApiStateInner {
 	pub(super) oidc_issuer: String,
 	pub(super) oidc_signing_key: Arc<OidcSigningKey>,
 	pub(super) oidc_codes: PendingCodes<AuthorizationCode>,
+	pub(super) oauth: OauthConfig,
 	pub(super) special_chat_targets: Vec<Uuid>,
 	pub(super) special_chat_auto_reply: Option<String>,
-	pub(super) support: Option<SupportConfig>,
 	pub(super) discord: Option<DiscordOAuth>,
 	pub(super) link_states: PendingCodes<i32>,
+	pub(super) support_runtime: SupportRuntime,
 	pub(super) oneclient_sync: Option<SyncStorage>,
 	pub(super) settings: SharedSettings,
 	pub(super) instrumentation: Instrumentation,
@@ -187,20 +190,6 @@ pub(super) struct ApiStateInner {
 	pub(super) bonus_preview_limit: RateLimiter<i32>,
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
 	pub(super) pricing_regions: RegionCache,
-}
-
-#[derive(Clone)]
-pub(super) struct SupportConfig {
-	pub(super) account_uuid: Uuid,
-	pub(super) bridge_token: String,
-}
-
-impl std::fmt::Debug for SupportConfig {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("SupportConfig")
-			.field("account_uuid", &self.account_uuid)
-			.finish_non_exhaustive()
-	}
 }
 
 #[derive(Clone)]
@@ -306,14 +295,17 @@ impl ApiState {
 			oidc_issuer: args.oidc_issuer.clone(),
 			oidc_signing_key: Arc::new(oidc_signing_key),
 			oidc_codes: oidc::new_authorization_code_cache(),
+			oauth: OauthConfig::new(
+				&args.mcp_consent_url,
+				&args.mcp_redirect_allowlist,
+				&args.dashboard_origins,
+			),
 			special_chat_targets: args.special_chat_targets.clone(),
 			special_chat_auto_reply: args.special_chat_auto_reply.clone(),
-			support: args
-				.support_account_uuid
-				.zip(args.support_bridge_token.clone().filter(|token| !token.is_empty()))
-				.map(|(account_uuid, bridge_token)| SupportConfig { account_uuid, bridge_token }),
 			discord: DiscordOAuth::from_args(args),
 			link_states: links::new_link_state_cache(),
+			support_runtime: SupportRuntime::from_args(args)
+				.expect("MESSAGE_ENCRYPTION_KEYS or MESSAGE_ENCRYPTION_KEY_ID is invalid"),
 			oneclient_sync,
 			settings,
 			instrumentation,
