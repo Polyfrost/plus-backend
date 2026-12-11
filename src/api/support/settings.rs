@@ -14,6 +14,7 @@ const MB: u64 = 1024 * 1024;
 const MAX_SECS: u64 = 10 * 365 * DAY;
 const MAX_FILE_BYTES: u64 = 25 * MB;
 const MAX_CATEGORIES: usize = 20;
+const BUG_CATEGORY: &str = "bug";
 
 pub(crate) const DEFAULT_CATEGORIES: &[&str] = &[
 	"crash",
@@ -646,6 +647,20 @@ impl SupportAgentSettings {
 			.fold(base, |mode, &project| mode.stricter(project))
 	}
 
+	pub(crate) fn issue_mode(&self, project: Option<Uuid>) -> AgentMode {
+		if !self.enabled {
+			return AgentMode::Off;
+		}
+		self.issue_scope_mode(project)
+	}
+
+	fn issue_scope_mode(&self, project: Option<Uuid>) -> AgentMode {
+		match project.and_then(|id| self.project_modes.get(&id)) {
+			Some(&mode) => mode,
+			None => self.scope_mode(Some(BUG_CATEGORY), None)
+		}
+	}
+
 	fn scope_mode(&self, category: Option<&str>, project: Option<Uuid>) -> AgentMode {
 		let base = category
 			.and_then(|category| self.category_modes.get(category))
@@ -669,10 +684,15 @@ impl SupportAgentSettings {
 				.map(move |&project| (Some(name), Some(project)))
 				.chain([(Some(name), None)])
 		});
-		scopes.chain([(None, None)]).any(|(category, project)| {
+		let tickets = scopes.chain([(None, None)]).any(|(category, project)| {
 			self.scope_mode(category, project) != AgentMode::Send
 				&& after.scope_mode(category, project) == AgentMode::Send
-		})
+		});
+		tickets
+			|| projects.iter().map(|&id| Some(id)).chain([None]).any(|project| {
+				self.issue_scope_mode(project) != AgentMode::Send
+					&& after.issue_scope_mode(project) == AgentMode::Send
+			})
 	}
 
 	pub(crate) fn any_on(&self) -> bool {

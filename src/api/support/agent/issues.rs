@@ -86,7 +86,6 @@ use crate::api::{
 pub(super) const ACTION: &str = "issue_linked";
 const MODE_REASON: &str = "mode";
 const CAP_REASON: &str = "cap";
-const BUG_CATEGORY: &str = "bug";
 const MAX_RESULTS: usize = 20;
 pub(super) const MAX_QUERY_CHARS: usize = 256;
 const FILED_TODAY_SQL: &str =
@@ -299,17 +298,19 @@ async fn effects(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	issue: &support_issues::Model
-) -> Result<support_tickets::Model, DbErr> {
+) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
 	if issue.gone_at.is_some() {
-		return Ok(ticket);
+		return Ok((ticket, Vec::new()));
 	}
 	match issue.state {
-		SupportIssueState::Draft => issue_sync::hold(db, ticket, None).await,
+		SupportIssueState::Draft =>
+			Ok((issue_sync::hold(db, ticket, None).await?, Vec::new())),
 		SupportIssueState::ClosedCompleted if issue.fixed_in_version.is_some() => {
-			add_watches(db, issue, slice::from_ref(&ticket), None).await?;
-			Ok(ticket)
+			let added = add_watches(db, issue, slice::from_ref(&ticket), None).await?;
+			let fire = issue_sync::shipped_watches(db, issue, added).await?;
+			Ok((ticket, fire))
 		}
-		_ => Ok(ticket)
+		_ => Ok((ticket, Vec::new()))
 	}
 }
 
@@ -344,13 +345,13 @@ pub(super) async fn queued(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	action: &Value
-) -> Result<support_tickets::Model, DbErr> {
+) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
 	let Some(issue_id) = action
 		.get("issue_id")
 		.and_then(Value::as_str)
 		.and_then(|id| Uuid::parse_str(id).ok())
 	else {
-		return Ok(ticket);
+		return Ok((ticket, Vec::new()));
 	};
 	let linked = SupportTicketIssues::find()
 		.filter(support_ticket_issues::Column::TicketId.eq(ticket.id))
@@ -358,11 +359,11 @@ pub(super) async fn queued(
 		.count(db)
 		.await?;
 	if linked == 0 {
-		return Ok(ticket);
+		return Ok((ticket, Vec::new()));
 	}
 	match SupportIssues::find_by_id(issue_id).one(db).await? {
 		Some(issue) => effects(db, ticket, &issue).await,
-		None => Ok(ticket)
+		None => Ok((ticket, Vec::new()))
 	}
 }
 
@@ -484,10 +485,7 @@ pub(super) async fn file(
 		)
 		.into());
 	}
-	let projects: Vec<Uuid> = prepared.project_id.into_iter().collect();
-	let project_mode = settings
-		.support_agent
-		.effective_mode(Some(BUG_CATEGORY), &projects);
+	let project_mode = settings.support_agent.issue_mode(prepared.project_id);
 	if project_mode == AgentMode::Off {
 		return Err(SupportError::Forbidden(
 			"The support agent is off for bug issues in this repository"
@@ -693,6 +691,7 @@ pub(super) async fn link(
 	let reported = issue_sync::after_fix(&txn, &issue, &ticket, !linked, None).await?;
 	if !linked {
 		let before = ticket.clone();
+		let mut fire = Vec::new();
 		let (ticket, drafted) = match &act {
 			Act::Draft(draft) if has_effect(&issue) => {
 				if !queued_on(draft, issue.id) {
@@ -706,24 +705,34 @@ pub(super) async fn link(
 				(ticket, true)
 			}
 			Act::Draft(_) => (ticket, false),
-			Act::Now => (effects(&txn, ticket, &issue).await?, false)
+			Act::Now => {
+				let (ticket, added) = effects(&txn, ticket, &issue).await?;
+				fire = added;
+				(ticket, false)
+			}
 		};
 		txn.commit().await?;
 		if let Some(reported) = reported {
 			reported.announce(&state).await;
 		}
 		after_hold(&state, &before, &ticket).await;
+		issue_sync::fire_watches(&state, &fire).await;
 		return Ok(Json(AgentIssueResult::of(&issue, false, drafted)));
 	}
 	issue_event(&txn, ticket.id, "linked", &issue, caller.run_id).await?;
 	let before = ticket.clone();
+	let mut fire = Vec::new();
 	let (ticket, drafted) = match &act {
 		Act::Draft(draft) => {
 			drafts::queue(&txn, draft, json!({ "kind": ACTION, "issue_id": issue.id }))
 				.await?;
 			(ticket, true)
 		}
-		Act::Now => (effects(&txn, ticket, &issue).await?, false)
+		Act::Now => {
+			let (ticket, added) = effects(&txn, ticket, &issue).await?;
+			fire = added;
+			(ticket, false)
+		}
 	};
 	let candidate = alerts::issue_candidate(&txn, &issue).await?;
 	txn.commit().await?;
@@ -738,6 +747,7 @@ pub(super) async fn link(
 		state.support_runtime.staff_events().ticket_updated(&ticket);
 	}
 	after_hold(&state, &before, &ticket).await;
+	issue_sync::fire_watches(&state, &fire).await;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	Ok(Json(AgentIssueResult::of(&issue, true, drafted)))
 }

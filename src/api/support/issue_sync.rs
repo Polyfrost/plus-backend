@@ -966,6 +966,36 @@ async fn watch_event(
 	Ok(())
 }
 
+pub(super) async fn shipped_watches(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model,
+	added: Vec<Uuid>
+) -> Result<Vec<Uuid>, DbErr> {
+	if added.is_empty() {
+		return Ok(added);
+	}
+	let none_project = match issue.project_id {
+		Some(id) => SupportProjects::find_by_id(id)
+			.one(db)
+			.await?
+			.is_some_and(|project| project.release_source == SOURCE_NONE),
+		None => false
+	};
+	if none_project && shipped_already(db, issue).await? {
+		Ok(added)
+	} else {
+		Ok(Vec::new())
+	}
+}
+
+pub(super) async fn fire_watches(state: &ApiState, watch_ids: &[Uuid]) {
+	for watch_id in watch_ids {
+		if let Err(error) = releases::fire_watch(state, *watch_id).await {
+			tracing::warn!(%error, %watch_id, "a linked ticket's release watch didn't fire");
+		}
+	}
+}
+
 async fn shipped_already(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model
@@ -1066,16 +1096,7 @@ pub(super) async fn move_tickets(
 			.all(db)
 			.await?;
 		let added = add_watches(db, target, &moved, actor).await?;
-		let none_project = match target.project_id {
-			Some(id) => SupportProjects::find_by_id(id)
-				.one(db)
-				.await?
-				.is_some_and(|project| project.release_source == SOURCE_NONE),
-			None => false
-		};
-		if none_project && shipped_already(db, target).await? {
-			after.fire.extend(added);
-		}
+		after.fire.extend(shipped_watches(db, target, added).await?);
 	}
 	if let Some(alert) = alerts::issue_candidate(db, target).await? {
 		after.candidates.push(alert);

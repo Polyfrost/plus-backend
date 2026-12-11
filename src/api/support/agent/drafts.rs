@@ -68,6 +68,7 @@ use crate::{
 			events,
 			held,
 			incidents::Joined,
+			issue_sync,
 			player::{announce_messages, announce_ticket},
 			requests as ticket_requests,
 			settings::AgentMode,
@@ -231,6 +232,7 @@ pub(super) struct Delivered {
 	lines: Vec<support_messages::Model>,
 	requested: Vec<support_requests::Model>,
 	kicks: Vec<Uuid>,
+	fire: Vec<Uuid>,
 	joins: Vec<Joined>,
 	escalations: Vec<Escalated>,
 	handed: Option<Outcome>,
@@ -278,6 +280,7 @@ pub(super) async fn deliver(
 	let mut lines = Vec::new();
 	let mut requested = Vec::new();
 	let mut kicks = Vec::new();
+	let mut fire = Vec::new();
 	let mut joins = Vec::new();
 	let mut escalations = Vec::new();
 	for action in &actions {
@@ -314,7 +317,9 @@ pub(super) async fn deliver(
 				releases::queued_watch(db, &ticket, action, draft.agent_run_id).await?
 			),
 			Some(issues::ACTION) => {
-				ticket = issues::queued(db, ticket, action).await?;
+				let (queued, added) = issues::queued(db, ticket, action).await?;
+				ticket = queued;
+				fire.extend(added);
 			}
 			Some(releases::WATCH_REMOVE) => {
 				releases::queued_unwatch(db, &ticket, action, draft.agent_run_id).await?;
@@ -365,6 +370,7 @@ pub(super) async fn deliver(
 		lines,
 		requested,
 		kicks,
+		fire,
 		joins,
 		escalations,
 		handed,
@@ -380,6 +386,7 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 		lines,
 		requested,
 		kicks,
+		fire,
 		joins,
 		escalations,
 		handed,
@@ -389,6 +396,7 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 	ticket_requests::announce(state, &ticket, &requested).await;
 	after_reply(state, &sent).await;
 	releases::after_queued(state, &kicks, &joins).await;
+	issue_sync::fire_watches(state, &fire).await;
 	for escalated in &escalations {
 		escalation::after_escalate(state, escalated);
 	}
