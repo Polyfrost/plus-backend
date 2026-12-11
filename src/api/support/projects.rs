@@ -9,6 +9,8 @@ use entities::{
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
+	ConnectionTrait,
+	DbErr,
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
@@ -255,6 +257,36 @@ async fn run(
 	txn.commit().await?;
 	state.support_runtime.staff_events().ticket_updated(&ticket);
 	fanout::release_if_off(state, ticket.id).await;
+	Ok(())
+}
+
+pub(super) async fn keyword_project(
+	db: &impl ConnectionTrait,
+	text: &str
+) -> Result<Option<Uuid>, DbErr> {
+	let projects: Vec<ProjectKeys> = SupportProjects::find()
+		.filter(support_projects::Column::Archived.eq(false))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(ProjectKeys::of)
+		.collect();
+	Ok(keyword_hit(text, &projects))
+}
+
+pub(super) async fn write_keyword_event(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	project_id: Uuid
+) -> Result<(), DbErr> {
+	events::write(
+		db,
+		ticket_id,
+		None,
+		"project",
+		json!({ "from": [], "to": [project_id], "reason": BY_KEYWORDS })
+	)
+	.await?;
 	Ok(())
 }
 
