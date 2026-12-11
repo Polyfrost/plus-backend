@@ -115,6 +115,16 @@ const WORK_SQL: &str =
 	 u.audit_at IS NOT NULL)) ORDER BY COALESCE(w.waiting_since, k.woke_at, u.audit_at, \
 	 t.updated_at) ASC, t.id ASC LIMIT $1 OFFSET $2";
 
+const MATCHING_ISSUE_SQL: &str =
+	"SELECT i.id FROM support_tickets t JOIN support_ticket_issues l ON l.ticket_id = \
+	 t.id JOIN support_issues i ON i.id = l.issue_id WHERE (t.log_summary -> \
+	 'signatures') @> $1::jsonb AND $1::jsonb @> (t.log_summary -> 'signatures') AND \
+	 t.id <> $2 AND i.state = 'open' AND i.number IS NOT NULL AND i.gone_at IS NULL AND \
+	 ($3::text IS NULL OR t.log_summary ->> 'suspected_mod' IS NULL OR \
+	 lower(t.log_summary ->> 'suspected_mod') = lower($3::text)) AND NOT EXISTS (SELECT \
+	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) GROUP \
+	 BY i.id ORDER BY count(*) DESC, max(l.created_at) DESC LIMIT 1";
+
 #[derive(Debug, FromQueryResult)]
 struct WorkRow {
 	id: Uuid,
@@ -287,6 +297,21 @@ pub(super) struct AgentIssue {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AgentMatchingIssue {
+	issue_id: Uuid,
+	repo: String,
+	number: Option<i32>,
+	title: String,
+	state: SupportIssueState,
+	signatures: Vec<String>
+}
+
+#[derive(Debug, FromQueryResult)]
+struct MatchRow {
+	id: Uuid
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct AgentTicketView {
 	id: Uuid,
 	number: i64,
@@ -310,6 +335,7 @@ pub(super) struct AgentTicketView {
 	incident: Option<AgentIncident>,
 	requests: Vec<AgentRequest>,
 	issues: Vec<AgentIssue>,
+	matching_issue: Option<AgentMatchingIssue>,
 	attachments: Vec<AgentAttachment>,
 	messages: Vec<AgentMessage>,
 	whispers: Vec<AgentMessage>,
@@ -325,11 +351,62 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 state. The player shows by display name only. No Discord IDs, Minecraft \
 			 UUID, IPs, orders or other tickets' content. `requests` holds open and \
 			 declined requests, with `status` telling them apart. Whisper text isn't \
-			 marked as untrusted; GitHub text inside a whisper is. `409 \
+			 marked as untrusted; GitHub text inside a whisper is. `matching_issue` is \
+			 an open issue linked to another ticket whose log summary has exactly the \
+			 same matched `signatures` (and the same suspected mod when both name one), \
+			 set when the ticket has signatures and no open linked issue yet. `409 \
 			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
 			 mode is `off`."
 		)
 		.tag("support-agent")
+}
+
+async fn matching_issue(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	summary: Option<&Value>
+) -> SupportResult<Option<AgentMatchingIssue>> {
+	let Some(summary) = summary else {
+		return Ok(None);
+	};
+	let signatures: Vec<String> = summary
+		.get("signatures")
+		.and_then(Value::as_array)
+		.map(|list| {
+			list.iter()
+				.filter_map(Value::as_str)
+				.map(str::to_owned)
+				.collect()
+		})
+		.unwrap_or_default();
+	if signatures.is_empty() {
+		return Ok(None);
+	}
+	let suspected = summary
+		.get("suspected_mod")
+		.and_then(Value::as_str)
+		.map(str::to_owned);
+	let Some(row) = MatchRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		MATCHING_ISSUE_SQL,
+		[json!(signatures).into(), ticket_id.into(), suspected.into()]
+	))
+	.one(db)
+	.await?
+	else {
+		return Ok(None);
+	};
+	Ok(SupportIssues::find_by_id(row.id)
+		.one(db)
+		.await?
+		.map(|issue| AgentMatchingIssue {
+			issue_id: issue.id,
+			repo: issue.repo,
+			number: issue.number,
+			title: issue.title,
+			state: issue.state,
+			signatures
+		}))
 }
 
 fn open_text(
@@ -576,6 +653,14 @@ pub(super) async fn get(
 			})
 			.collect()
 	};
+	let matching_issue = if issues
+		.iter()
+		.any(|issue| issue.state == SupportIssueState::Open)
+	{
+		None
+	} else {
+		matching_issue(db, ticket.id, log_summary.as_ref()).await?
+	};
 	let owner = match ticket.assignment {
 		Some(SupportAssignment::Agent) => AgentOwner::Agent,
 		Some(_) if ticket.assignee_id.is_some() => AgentOwner::Staff,
@@ -608,6 +693,7 @@ pub(super) async fn get(
 		incident,
 		requests,
 		issues,
+		matching_issue,
 		attachments: attachments
 			.iter()
 			.map(|attachment| AgentAttachment {
