@@ -15,6 +15,7 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_alerts,
+	support_contacts,
 	support_events,
 	support_incidents,
 	support_messages,
@@ -311,6 +312,9 @@ async fn join_with(
 			..Say::text(Some(ticket.id), &content)
 		})
 		.await?;
+		if note == DiscordNote::Banner {
+			write_banner(db, ticket.id, incident.id).await?;
+		}
 		sent = true;
 	}
 	let user = match contact.user_id {
@@ -434,7 +438,20 @@ pub(in crate::api) fn rule_of(incident: &support_incidents::Model) -> Option<Rul
 
 struct Choices {
 	chosen: Option<Uuid>,
-	declined: Vec<Uuid>
+	declined: Vec<Uuid>,
+	bannered: Vec<Uuid>
+}
+
+impl Choices {
+	fn note(&self, incident: &support_incidents::Model, discord: bool) -> DiscordNote {
+		if !discord || self.bannered.contains(&incident.id) {
+			DiscordNote::Quiet
+		} else if incident.show_banner || incident.outage {
+			DiscordNote::Banner
+		} else {
+			DiscordNote::Message
+		}
+	}
 }
 
 async fn choices_of(
@@ -449,7 +466,8 @@ async fn choices_of(
 		.await?;
 	let mut choices = Choices {
 		chosen: None,
-		declined: Vec::new()
+		declined: Vec::new(),
+		bannered: Vec::new()
 	};
 	for row in rows {
 		let id = row
@@ -460,6 +478,7 @@ async fn choices_of(
 		match (row.data.get("action").and_then(Value::as_str), id) {
 			(Some(CHOSEN), Some(id)) => choices.chosen = Some(id),
 			(Some(NOT_THIS), Some(id)) => choices.declined.push(id),
+			(Some(BANNER), Some(id)) => choices.bannered.push(id),
 			_ => {}
 		}
 	}
@@ -527,6 +546,111 @@ async fn active_incidents(
 		.await
 }
 
+async fn write_banner(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	incident_id: Uuid
+) -> Result<(), DbErr> {
+	events::write(
+		db,
+		ticket_id,
+		None,
+		EVENT_KIND,
+		json!({ "action": BANNER, "incident_id": incident_id })
+	)
+	.await?;
+	Ok(())
+}
+
+async fn text_fits(
+	incident: &support_incidents::Model,
+	category: Option<&str>,
+	text: &str
+) -> SupportResult<bool> {
+	let Some(rule) = rule_of(incident) else {
+		return Ok(false);
+	};
+	let Ok(matcher) = rules::compile_matcher(rule, None).await? else {
+		return Ok(false);
+	};
+	if matcher.needs_logs() {
+		return Ok(false);
+	}
+	let mods = Mods::default();
+	Ok(matcher.matches_without_logs(&Facts {
+		category,
+		text,
+		first_message: true,
+		logs: &[],
+		mods: &mods
+	}))
+}
+
+async fn banner_for(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	text: Option<&str>
+) -> SupportResult<Option<support_incidents::Model>> {
+	if ticket.source != SupportChannel::Discord
+		|| ticket.incident_id.is_some()
+		|| ticket.status == SupportTicketStatus::Closed
+	{
+		return Ok(None);
+	}
+	let mut incidents = active_incidents(db).await?;
+	if incidents.is_empty() {
+		return Ok(None);
+	}
+	let choices = choices_of(db, ticket.id).await?;
+	if choices.chosen.is_some() {
+		return Ok(None);
+	}
+	incidents.retain(|incident| {
+		(incident.outage || incident.show_banner)
+			&& !choices.declined.contains(&incident.id)
+			&& !choices.bannered.contains(&incident.id)
+	});
+	incidents.sort_by_key(|incident| !incident.outage);
+	let category = ticket.category.as_deref();
+	for incident in incidents {
+		let fits = banner_fits(&incident, category, None)
+			|| ticket
+				.project_ids
+				.iter()
+				.any(|project| banner_fits(&incident, category, Some(*project)));
+		let fits = match text {
+			Some(text) if !fits => text_fits(&incident, category, text).await?,
+			_ => fits
+		};
+		if fits {
+			return Ok(Some(incident));
+		}
+	}
+	Ok(None)
+}
+
+pub(in crate::api) async fn offer_banner(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model,
+	text: Option<&str>
+) -> SupportResult<bool> {
+	let Some(route) = discord::route(db, ticket, contact).await? else {
+		return Ok(false);
+	};
+	let Some(incident) = banner_for(db, ticket, text).await? else {
+		return Ok(false);
+	};
+	discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+		components: banner_components(ticket.id, incident.id),
+		..Say::text(Some(ticket.id), &banner_text(&incident))
+	})
+	.await?;
+	write_banner(db, ticket.id, incident.id).await?;
+	Ok(true)
+}
+
 async fn on_created(state: &ApiState, ticket_id: Uuid) -> SupportResult<()> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
@@ -547,10 +671,6 @@ async fn on_created(state: &ApiState, ticket_id: Uuid) -> SupportResult<()> {
 		None => matching(state, &ticket, &incidents, &choices.declined, None).await?
 	};
 	let on_discord = ticket.source == SupportChannel::Discord;
-	let outage = incidents
-		.iter()
-		.find(|incident| incident.outage && !choices.declined.contains(&incident.id))
-		.cloned();
 	let txn = state.database.begin().await?;
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(());
@@ -560,13 +680,7 @@ async fn on_created(state: &ApiState, ticket_id: Uuid) -> SupportResult<()> {
 	}
 	let joined = match &picked {
 		Some(incident) => {
-			let note = if !on_discord {
-				DiscordNote::Quiet
-			} else if incident.show_banner || incident.outage {
-				DiscordNote::Banner
-			} else {
-				DiscordNote::Message
-			};
+			let note = choices.note(incident, on_discord);
 			let by = if choices.chosen.is_some() {
 				"player"
 			} else {
@@ -576,23 +690,9 @@ async fn on_created(state: &ApiState, ticket_id: Uuid) -> SupportResult<()> {
 		}
 		None => {
 			if on_discord
-				&& let Some(incident) = &outage
 				&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
-				&& let Some(route) = discord::route(&txn, &ticket, &contact).await?
+				&& offer_banner(&txn, cipher, &contact, &ticket, None).await?
 			{
-				discord::say(&txn, cipher, route.slot, &route.discord_user_id, Say {
-					components: banner_components(ticket.id, incident.id),
-					..Say::text(Some(ticket.id), &banner_text(incident))
-				})
-				.await?;
-				events::write(
-					&txn,
-					ticket.id,
-					None,
-					EVENT_KIND,
-					json!({ "action": BANNER, "incident_id": incident.id })
-				)
-				.await?;
 				txn.commit().await?;
 				state.support_runtime.stream().wake();
 				return Ok(());
@@ -645,11 +745,7 @@ async fn join_by_summary(
 	if choices.chosen.is_some() {
 		return Ok(());
 	}
-	let Some(incident) =
-		matching(state, &ticket, &incidents, &choices.declined, logs).await?
-	else {
-		return Ok(());
-	};
+	let picked = matching(state, &ticket, &incidents, &choices.declined, logs).await?;
 	let txn = state.database.begin().await?;
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(());
@@ -657,13 +753,16 @@ async fn join_by_summary(
 	if ticket.incident_id.is_some() || ticket.status == SupportTicketStatus::Closed {
 		return Ok(());
 	}
-	let note = if !discord::routes_to_discord(&txn, ticket.id).await? {
-		DiscordNote::Quiet
-	} else if incident.show_banner || incident.outage {
-		DiscordNote::Banner
-	} else {
-		DiscordNote::Message
+	let Some(incident) = picked else {
+		if let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
+			&& offer_banner(&txn, cipher, &contact, &ticket, None).await?
+		{
+			txn.commit().await?;
+			state.support_runtime.stream().wake();
+		}
+		return Ok(());
 	};
+	let note = choices.note(&incident, discord::routes_to_discord(&txn, ticket.id).await?);
 	let joined =
 		join_releasing(&txn, release, ticket, &incident, None, "rule", note).await?;
 	txn.commit().await?;

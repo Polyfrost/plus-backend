@@ -42,6 +42,7 @@ use crate::api::{
 		discord::{self, Say},
 		events,
 		guardrails,
+		incidents,
 		intake::{ContactMessage, Context},
 		language,
 		limits::{self, NewTicketCheck, Refusal},
@@ -309,7 +310,7 @@ pub(super) async fn decide_as_new(
 	if taken.displaced.is_some() {
 		discord::slot_switch(db, context.cipher, context.contact, &ticket).await?;
 	}
-	discord::send_welcome(
+	if discord::send_welcome(
 		db,
 		context.cipher,
 		context.settings,
@@ -318,7 +319,18 @@ pub(super) async fn decide_as_new(
 		&ticket,
 		&welcome
 	)
-	.await?;
+	.await?
+	.is_some()
+	{
+		incidents::offer_banner(
+			db,
+			context.cipher,
+			context.contact,
+			&ticket,
+			Some(&first_content)
+		)
+		.await?;
+	}
 	if greeting.is_some() {
 		discord::line(
 			db,

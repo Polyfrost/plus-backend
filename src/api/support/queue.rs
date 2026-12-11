@@ -37,6 +37,7 @@ use crate::{
 			copy,
 			discord::{self, DiscordSource, Fetched, InboundAttachment, Intake, Say},
 			encrypted,
+			incidents,
 			intake::{
 				self,
 				ClientTicket,
@@ -435,7 +436,7 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 				if !from_client && slot_moved(follow_up) {
 					discord::slot_switch(&txn, cipher, &contact, &opening.ticket).await?;
 				}
-				discord::send_welcome(
+				if discord::send_welcome(
 					&txn,
 					cipher,
 					&settings.support,
@@ -444,7 +445,18 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 					&opening.ticket,
 					&opening.welcome
 				)
-				.await?;
+				.await?
+				.is_some()
+				{
+					incidents::offer_banner(
+						&txn,
+						cipher,
+						&contact,
+						&opening.ticket,
+						Some(&content)
+					)
+					.await?;
+				}
 				if opening.greeting.is_some() {
 					discord::line(
 						&txn,

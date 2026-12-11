@@ -828,7 +828,7 @@ pub(super) async fn land_discord(
 				if slot_moved(follow_up) {
 					discord::slot_switch(&txn, cipher, contact, &opening.ticket).await?;
 				}
-				discord::send_welcome(
+				if discord::send_welcome(
 					&txn,
 					cipher,
 					settings,
@@ -837,7 +837,18 @@ pub(super) async fn land_discord(
 					&opening.ticket,
 					&opening.welcome
 				)
-				.await?;
+				.await?
+				.is_some()
+				{
+					incidents::offer_banner(
+						&txn,
+						cipher,
+						contact,
+						&opening.ticket,
+						Some(content)
+					)
+					.await?;
+				}
 				if opening.greeting.is_some() {
 					discord::line(
 						&txn,
@@ -1344,7 +1355,12 @@ async fn interaction(
 			let unowned = ticket.assignment.is_none();
 			let ticket =
 				assign::on_category_pick(&txn, &all.support_agent, ticket).await?;
+			let bannered =
+				incidents::offer_banner(&txn, cipher, &contact, &ticket, None).await?;
 			txn.commit().await?;
+			if bannered {
+				state.support_runtime.stream().wake();
+			}
 			state.support_runtime.staff_events().ticket_updated(&ticket);
 			if ticket.assignment == Some(SupportAssignment::Agent) {
 				if unowned {
