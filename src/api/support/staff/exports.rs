@@ -30,6 +30,7 @@ use entities::{
 	support_queued_messages,
 	support_requests,
 	support_test_build_installs,
+	support_test_build_outcomes,
 	support_test_builds,
 	support_tickets,
 	user
@@ -927,6 +928,25 @@ async fn gather(
 		})
 		.collect();
 
+	let outcomes: Vec<Value> = SupportTestBuildOutcomes::find()
+		.filter(support_test_build_outcomes::Column::ContactId.eq(contact.id))
+		.order_by_asc(support_test_build_outcomes::Column::CreatedAt)
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|outcome| {
+			json!({
+				"test_build_id": outcome.test_build_id,
+				"ticket_number": number_of(outcome.ticket_id),
+				"outcome": outcome.outcome,
+				"previous_outcome": outcome.previous_outcome,
+				"channel": outcome.channel,
+				"created_at": outcome.created_at,
+				"updated_at": outcome.updated_at,
+			})
+		})
+		.collect();
+
 	let mut queued = Vec::new();
 	for row in SupportQueuedMessages::find()
 		.filter(support_queued_messages::Column::ContactId.eq(contact.id))
@@ -1070,6 +1090,7 @@ async fn gather(
 			"requests": requests,
 			"test_builds": test_builds,
 			"test_build_installs": installs,
+			"test_build_outcomes": outcomes,
 			"queued_messages": queued,
 			"dm_choices": choices,
 			"pointer_replies": pointer,
