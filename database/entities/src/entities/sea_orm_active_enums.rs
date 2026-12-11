@@ -800,6 +800,8 @@ pub enum SupportReadVia {
 	Panel,
 	#[sea_orm(string_value = "mcp")]
 	Mcp,
+	#[sea_orm(string_value = "agent")]
+	Agent,
 }
 #[derive(
 	Debug,
@@ -938,6 +940,8 @@ pub enum SupportReviewSource {
 	ThumbsDown,
 	#[sea_orm(string_value = "reopen")]
 	Reopen,
+	#[sea_orm(string_value = "canary")]
+	Canary,
 }
 #[derive(
 	Debug,

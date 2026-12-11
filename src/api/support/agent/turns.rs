@@ -914,7 +914,8 @@ async fn screening_failed(
 		log_bytes: Set(0),
 		failed: Set(true),
 		replied: Set(false),
-		screening_error: Set(true)
+		screening_error: Set(true),
+		canary_id: Set(None)
 	})
 	.exec_without_returning(&txn)
 	.await?;
@@ -1092,7 +1093,8 @@ pub(super) async fn start(
 		log_bytes: Set(0),
 		failed: Set(false),
 		replied: Set(false),
-		screening_error: Set(false)
+		screening_error: Set(false),
+		canary_id: Set(None)
 	})
 	.exec_without_returning(&txn)
 	.await?;

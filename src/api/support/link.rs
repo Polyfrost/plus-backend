@@ -29,6 +29,7 @@ use entities::{
 	support_dm_choices,
 	support_events,
 	support_queued_messages,
+	support_regression_cases,
 	support_test_build_installs,
 	support_tickets,
 	support_uploads,
@@ -466,6 +467,14 @@ async fn merge_discord_contact(
 		SupportUploads::update_many()
 			.col_expr(support_uploads::Column::ContactId, Expr::value(contact.id))
 			.filter(support_uploads::Column::ContactId.eq(orphan.id))
+			.exec(db)
+			.await?;
+		SupportRegressionCases::update_many()
+			.col_expr(
+				support_regression_cases::Column::ContactId,
+				Expr::value(contact.id)
+			)
+			.filter(support_regression_cases::Column::ContactId.eq(orphan.id))
 			.exec(db)
 			.await?;
 
@@ -1034,6 +1043,14 @@ async fn detach_in_txn(
 			.exec(db)
 			.await?;
 		outcomes::move_tickets(db, &ids, orphan_id).await?;
+		SupportRegressionCases::update_many()
+			.col_expr(
+				support_regression_cases::Column::ContactId,
+				Expr::value(orphan_id)
+			)
+			.filter(support_regression_cases::Column::TicketId.is_in(ids))
+			.exec(db)
+			.await?;
 	}
 	SupportQueuedMessages::update_many()
 		.col_expr(

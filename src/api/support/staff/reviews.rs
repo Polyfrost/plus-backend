@@ -13,6 +13,7 @@ use entities::{
 	support_agent_turns,
 	support_alerts,
 	support_messages,
+	support_regression_cases,
 	support_reviews,
 	support_ticket_issues,
 	support_tickets
@@ -178,7 +179,8 @@ pub(super) struct ReviewView {
 	reviewed_by: Option<i32>,
 	reviewed_by_name: Option<String>,
 	created_at: DateTime<FixedOffset>,
-	reviewed_at: Option<DateTime<FixedOffset>>
+	reviewed_at: Option<DateTime<FixedOffset>>,
+	regression_case_id: Option<Uuid>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -339,6 +341,18 @@ async fn views(
 		.flatten()
 		.collect();
 	let names = user_names(db, people).await?;
+	let review_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+	let cases: HashMap<Uuid, Uuid> = if review_ids.is_empty() {
+		HashMap::new()
+	} else {
+		SupportRegressionCases::find()
+			.filter(support_regression_cases::Column::ReviewId.is_in(review_ids))
+			.all(db)
+			.await?
+			.into_iter()
+			.filter_map(|case| case.review_id.map(|review_id| (review_id, case.id)))
+			.collect()
+	};
 	let mut views = Vec::with_capacity(rows.len());
 	for row in rows {
 		let ticket = tickets.get(&row.ticket_id);
@@ -373,7 +387,8 @@ async fn views(
 			reviewed_by: row.reviewed_by,
 			reviewed_by_name: row.reviewed_by.and_then(|id| names.get(&id)).cloned(),
 			created_at: row.created_at,
-			reviewed_at: row.reviewed_at
+			reviewed_at: row.reviewed_at,
+			regression_case_id: cases.get(&row.id).copied()
 		});
 	}
 	Ok(views)
@@ -572,15 +587,15 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 rest; `source` is `sample`, `flag`, `thumbs_down` or `reopen`. `total` \
 			 counts every review matching the filters. `sampling` lists each category \
 			 in `send` with `full_until`: until then every agent-resolved ticket in it \
-			 is sampled, after that one in ten. Each item carries the ticket's \
-			 `resolution`, `rating`, `persona` and test `arm` (`F` or `S`), the flagged \
-			 reply's text in `message_content`, and the `model` and `prompt_version` of \
-			 the agent turn that wrote it (the ticket's last finished turn when no \
-			 reply is attached). `facets` lists the sorted values of `category`, \
-			 `persona`, `model` and `prompt_version` across every review matching the \
-			 filters, not just this page, without empty ones. Reviews of `appeal` \
-			 tickets are left out unless the caller has `VIEW_REPORTS`. Requires \
-			 `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
+			 is sampled, after that one in ten. `regression_case_id` is set once the review was added to the regression \
+			 set. Each item carries the ticket's `resolution`, `rating`, `persona` and \
+			 test `arm` (`F` or `S`), the flagged reply's text in `message_content`, \
+			 and the `model` and `prompt_version` of the agent turn that wrote it (the \
+			 ticket's last finished turn when no reply is attached). `facets` lists the \
+			 sorted values of `category`, `persona`, `model` and `prompt_version` \
+			 across every review matching the filters, not just this page, without \
+			 empty ones. Reviews of `appeal` tickets are left out unless the caller has \
+			 `VIEW_REPORTS`. Requires `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }

@@ -15,6 +15,7 @@ mod library;
 pub(in crate::api) mod org_usage;
 pub(in crate::api) mod pacing;
 pub(in crate::api) mod quality;
+pub(in crate::api) mod regression;
 mod releases;
 mod reply;
 mod requests;
@@ -336,5 +337,21 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/agent/support/code/file",
 			get_with(code::file, code::file_doc)
+		)
+		.api_route(
+			"/admin/support/reviews/{id}/regression-case",
+			post_with(regression::add, regression::add_doc)
+		)
+		.api_route(
+			"/admin/support/regression-cases",
+			get_with(regression::list, regression::list_doc)
+		)
+		.api_route(
+			"/admin/support/regression-cases/export",
+			get_with(regression::export, regression::export_doc)
+		)
+		.api_route(
+			"/admin/support/regression-cases/{id}",
+			delete_with(regression::delete, regression::delete_doc)
 		)
 }

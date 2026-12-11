@@ -124,6 +124,7 @@ pub use super::support_push_subscriptions::Entity as SupportPushSubscriptions;
 pub use super::support_queued_messages::Entity as SupportQueuedMessages;
 pub use super::support_read_log::Entity as SupportReadLog;
 pub use super::support_read_state::Entity as SupportReadState;
+pub use super::support_regression_cases::Entity as SupportRegressionCases;
 pub use super::support_release_notes::Entity as SupportReleaseNotes;
 pub use super::support_release_watches::Entity as SupportReleaseWatches;
 pub use super::support_requests::Entity as SupportRequests;

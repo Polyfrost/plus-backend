@@ -26,7 +26,8 @@ pub struct Model {
 	pub log_bytes: i64,
 	pub failed: bool,
 	pub replied: bool,
-	pub screening_error: bool
+	pub screening_error: bool,
+	pub canary_id: Option<Uuid>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

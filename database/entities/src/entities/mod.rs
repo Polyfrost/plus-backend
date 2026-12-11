@@ -127,6 +127,7 @@ pub mod support_push_subscriptions;
 pub mod support_queued_messages;
 pub mod support_read_log;
 pub mod support_read_state;
+pub mod support_regression_cases;
 pub mod support_release_notes;
 pub mod support_release_watches;
 pub mod support_requests;

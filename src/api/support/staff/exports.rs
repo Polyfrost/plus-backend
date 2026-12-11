@@ -28,6 +28,7 @@ use entities::{
 	support_messages,
 	support_pointer_replies,
 	support_queued_messages,
+	support_regression_cases,
 	support_requests,
 	support_test_build_installs,
 	support_test_build_outcomes,
@@ -62,6 +63,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			agent::regression,
 			attachments::StoredFile,
 			contacts::display_name,
 			encrypted::{PointerText, open_sealed_or_plain},
@@ -182,11 +184,11 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			 `export_id`. `reason` is required, at most 500 characters. The zip holds \
 			 `data.json` (the contact, tickets, messages, bot messages sent outside a \
 			 ticket thread, edits and deletes, events, \
-			 requests, test builds, queued messages, DM choices and pointer replies by \
-			 Discord ID, plus the contact's own text and name kept on pointer replies \
-			 to someone else's reply to them; internal notes and whispers name staff as \
-			 \"Polyfrost team\") and `files/` with the stored redacted attachments. \
-			 Discord-only files are \
+			 requests, test builds, queued messages, DM choices, regression cases and \
+			 pointer replies by Discord ID, plus the contact's own text and name kept \
+			 on pointer replies to someone else's reply to them; internal notes and whispers name staff as \
+			 \"Polyfrost team\") and `files/` with the stored redacted attachments and \
+			 regression case files. Discord-only files are \
 			 listed by name. The admin gets an `alert` push when it's ready. Writes a \
 			 read log row with every ticket ID. `ADMINISTRATOR` only."
 		)
@@ -953,6 +955,58 @@ async fn gather(
 		})
 		.collect();
 
+	let mut regression_cases = Vec::new();
+	for case in SupportRegressionCases::find()
+		.filter(support_regression_cases::Column::ContactId.eq(contact.id))
+		.order_by_asc(support_regression_cases::Column::CreatedAt)
+		.all(db)
+		.await?
+	{
+		let (messages, stored) = regression::opened(cipher, &case)?;
+		let mut paths = HashMap::new();
+		let mut case_files = Vec::with_capacity(stored.len());
+		for file in stored {
+			let path = format!(
+				"files/regression-{}-{}-{}",
+				case.id.simple(),
+				file.id.simple(),
+				safe_name(&file.file_name)
+			);
+			case_files.push(json!({
+				"file_name": file.file_name,
+				"kind": file.kind,
+				"size_bytes": file.size_bytes,
+				"file": path,
+			}));
+			files.push((path.clone(), file.s3_key));
+			paths.insert(file.id, path);
+		}
+		let messages: Vec<Value> = messages
+			.into_iter()
+			.map(|message| {
+				json!({
+					"content": message.content,
+					"at": message.at,
+					"files": message
+						.attachments
+						.iter()
+						.filter_map(|id| paths.get(id))
+						.collect::<Vec<_>>(),
+				})
+			})
+			.collect();
+		regression_cases.push(json!({
+			"ticket_number": case.ticket_id.and_then(number_of),
+			"messages": messages,
+			"files": case_files,
+			"client_info": case.client_info,
+			"log_summary": case.log_summary,
+			"expected": case.expected,
+			"created_at": case.created_at,
+			"expires_at": case.expires_at,
+		}));
+	}
+
 	let mut queued = Vec::new();
 	for row in SupportQueuedMessages::find()
 		.filter(support_queued_messages::Column::ContactId.eq(contact.id))
@@ -1097,6 +1151,7 @@ async fn gather(
 			"test_builds": test_builds,
 			"test_build_installs": installs,
 			"test_build_outcomes": outcomes,
+			"regression_cases": regression_cases,
 			"queued_messages": queued,
 			"dm_choices": choices,
 			"pointer_replies": pointer,

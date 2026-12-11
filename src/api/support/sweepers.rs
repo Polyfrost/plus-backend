@@ -50,7 +50,15 @@ use crate::{
 		ApiState,
 		support::{
 			SupportResult,
-			agent::{approvals, audit, org_usage, pacing, quality, watchdog},
+			agent::{
+				approvals,
+				audit,
+				org_usage,
+				pacing,
+				quality,
+				regression,
+				watchdog
+			},
 			bridge::announce_settled,
 			choices::{self, Decided},
 			contacts,
@@ -165,6 +173,7 @@ async fn run_retention(state: &ApiState) {
 	logged("attachment retention", sweep_old_attachments(state).await);
 	logged("row retention", prune_rows(state).await);
 	logged("data exports", exports::sweep(state).await);
+	logged("regression case retention", regression::sweep(state).await);
 	logged("storage purges", sweep_purges(state).await);
 }
 

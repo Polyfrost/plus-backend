@@ -117,6 +117,12 @@ pub(crate) const COLUMNS: &[EncryptedColumn] = &[
 		seal_plain: true,
 		..column("support_reviews", IdType::Uuid, "note", ColumnKind::Text)
 	},
+	column(
+		"support_regression_cases",
+		IdType::Uuid,
+		"first_messages",
+		ColumnKind::JsonField(&["messages"])
+	),
 	EncryptedColumn {
 		filter: Some("kind = 'kb_gap'"),
 		seal_plain: true,

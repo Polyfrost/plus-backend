@@ -43,6 +43,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		agent::regression,
 		issue_edits::{self, Edit},
 		queue,
 		staff::{
@@ -235,6 +236,7 @@ pub(in crate::api) async fn run(
 		for attachments in &queued {
 			keys.extend(queue::stored_keys(attachments));
 		}
+		keys.extend(regression::keys_for_contacts(db, &contact_ids).await?);
 	}
 
 	let issue_ids: Vec<Uuid> = if ticket_ids.is_empty() {
@@ -342,6 +344,7 @@ pub(in crate::api) async fn run(
 			.filter(support_uploads::Column::ContactId.is_in(contact_ids.clone()))
 			.exec(&txn)
 			.await?;
+		regression::delete_for_contacts(&txn, &contact_ids).await?;
 	}
 
 	let mut deliveries = Condition::any();
