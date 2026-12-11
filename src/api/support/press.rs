@@ -51,6 +51,7 @@ use crate::api::{
 		intake::Context,
 		limits::{self, AltFacts, NewTicketCheck, Refusal},
 		link,
+		outage,
 		panel,
 		pointer::{self, NewExample},
 		rules,
@@ -181,7 +182,8 @@ async fn server_interaction(
 	match button {
 		ServerButton::Link { discord_user_id } =>
 			link_press(&state, &body, &discord_user_id).await,
-		ServerButton::PanelOpen => open(&state, &body, SOURCE_PANEL).await,
+		ServerButton::PanelOpen =>
+			during_outage(&state, open(&state, &body, SOURCE_PANEL).await?).await,
 		ServerButton::PointerOpen {
 			pointer_id,
 			author_id
@@ -206,13 +208,26 @@ async fn server_interaction(
 					.exec(&state.database)
 					.await?;
 			}
-			open(&state, &body, SOURCE_POINTER).await
+			during_outage(&state, open(&state, &body, SOURCE_POINTER).await?).await
 		}
 		ServerButton::PointerNo {
 			pointer_id,
 			author_id
 		} => not_a_question(&state, &body, pointer_id, &author_id).await
 	}
+}
+
+async fn during_outage(
+	state: &ApiState,
+	Json(result): Json<ServerInteractionResult>
+) -> SupportResult<Json<ServerInteractionResult>> {
+	let Some(outage) = outage::current(&state.database).await? else {
+		return Ok(Json(result));
+	};
+	Ok(Json(ServerInteractionResult {
+		ephemeral: result.ephemeral.map(|reply| outage.wrap(reply)),
+		..result
+	}))
 }
 
 async fn pointer_row(
@@ -419,13 +434,17 @@ async fn open(
 		== Some(i64::from(slot));
 	let mut greeting = None;
 	if !greeted {
-		let delivery_id = discord::say(
-			&txn,
-			cipher,
-			slot,
-			discord_user_id,
-			Say::text(None, copy::PANEL_GREETING)
-		)
+		let outage = outage::current(&txn).await?;
+		let text = match &outage {
+			Some(outage) => outage.before(copy::PANEL_GREETING),
+			None => copy::PANEL_GREETING.to_owned()
+		};
+		let delivery_id = discord::say(&txn, cipher, slot, discord_user_id, Say {
+			components: outage
+				.map(|outage| outage.with_rows(json!([])))
+				.unwrap_or_else(|| json!([])),
+			..Say::text(None, &text)
+		})
 		.await?;
 		SupportContacts::update_many()
 			.col_expr(

@@ -59,6 +59,7 @@ use crate::api::{
 		copy,
 		deliveries::{self, SECONDARY},
 		encrypted::PointerText,
+		outage,
 		settings::{PointerChannelKind, PointerMode, SupportPointerSettings, discord_id},
 		stream::ServerInfo
 	}
@@ -517,21 +518,30 @@ async fn hit(
 	if mode == SupportPointerMode::Shadow {
 		return Ok(Json(HitResult::default()));
 	}
-	let content = match &body.repost_bot_id {
-		Some(_) => format!("<@{}> {}", body.author_id, copy::POINTER_REPLY),
+	let outage = outage::current(&state.database).await?;
+	let reply = match &outage {
+		Some(outage) => outage.before(copy::POINTER_REPLY),
 		None => copy::POINTER_REPLY.to_owned()
 	};
+	let content = match &body.repost_bot_id {
+		Some(_) => format!("<@{}> {reply}", body.author_id),
+		None => reply
+	};
+	let buttons = json!([{
+		"type": 1,
+		"components": [
+			deliveries::button(SECONDARY, copy::OPEN_A_TICKET, &open_id(id, &body.author_id)),
+			deliveries::button(SECONDARY, copy::NOT_A_QUESTION, &no_id(id, &body.author_id)),
+		],
+	}]);
 	Ok(Json(HitResult {
 		reply: Some(PointerReply {
 			pointer_id: id,
 			content,
-			components: json!([{
-				"type": 1,
-				"components": [
-					deliveries::button(SECONDARY, copy::OPEN_A_TICKET, &open_id(id, &body.author_id)),
-					deliveries::button(SECONDARY, copy::NOT_A_QUESTION, &no_id(id, &body.author_id)),
-				],
-			}]),
+			components: match &outage {
+				Some(outage) => outage.with_rows(buttons),
+				None => buttons
+			},
 			mention_user_id: body.author_id
 		}),
 		refused: None

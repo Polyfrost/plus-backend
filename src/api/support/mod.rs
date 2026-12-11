@@ -25,6 +25,7 @@ mod intake;
 mod issue_edits;
 mod issue_sync;
 mod kb;
+mod known;
 mod language;
 mod limits;
 mod link;
@@ -32,6 +33,7 @@ mod localized;
 mod logs;
 mod macros;
 mod messages;
+mod outage;
 mod outcomes;
 mod ownership;
 mod panel;
@@ -277,6 +279,7 @@ pub(in crate::api) fn router() -> ApiRouter<ApiState> {
 		.merge(requests::router())
 		.merge(test_builds::router())
 		.merge(outcomes::router())
+		.merge(known::router())
 }
 
 pub(in crate::api) fn public_router() -> ApiRouter<ApiState> {
