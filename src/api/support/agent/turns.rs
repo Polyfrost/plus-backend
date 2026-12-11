@@ -257,7 +257,8 @@ pub(super) struct TurnStarted {
 	key_ref: Option<String>,
 	models: Vec<&'static str>,
 	pacing_step: u8,
-	budget: TurnBudget
+	budget: TurnBudget,
+	link_approval_timeout_secs: u64
 }
 
 pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
@@ -266,22 +267,24 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Takes the ticket's turn lock and answers what the turn may use: `key_ref` \
 			 (the key pool entry to call with, null when no pool is set), `models` (no \
-			 `opus` from pacing step 1), `pacing_step` and the token and log byte \
-			 `budget` left. Starting a turn drops a reply still held for link approval \
-			 and supersedes a pending draft. One turn runs per ticket at a time: `409 \
-			 turn_running` while another holds the lock, which expires after \
-			 `support_agent.turn_lock_secs`. `503 agent_paused` at pacing's hard stop \
-			 or with the key pool exhausted: the ticket goes to a person, or a Solved \
-			 check resolves with the player's choice. `409 handed_off` when the backend \
-			 handed the ticket to a person instead (a cap, the budget, a request for a \
-			 person, human-only work, failed turns, a screening flag or cutoff). The \
-			 backend screens the ticket's player text first: when the classifier can't \
-			 answer, the attempt counts as a failed turn (not toward the circuit \
-			 breaker) and answers `503 screening_unavailable`. `429 hourly_cap` while \
-			 the hourly turn cap is reached, and for Discord-only contacts past its \
-			 linked-first share. `409 not_agent_owned`, `409 paused`, `409 closed`, \
-			 `409 greeting_hold` while a greeting-only ticket waits for the player's \
-			 next message, `403` when the ticket's mode is `off`."
+			 `opus` from pacing step 1), `pacing_step`, the token and log byte `budget` \
+			 left, and `link_approval_timeout_secs` for the prompt (from \
+			 `support_agent.link_approval_timeout_secs`). Starting a turn drops a reply \
+			 still held for link approval and supersedes a pending draft. One turn runs \
+			 per ticket at a time: `409 turn_running` while another holds the lock, \
+			 which expires after `support_agent.turn_lock_secs`. `503 agent_paused` at \
+			 pacing's hard stop or with the key pool exhausted: the ticket goes to a \
+			 person, or a Solved check resolves with the player's choice. `409 \
+			 handed_off` when the backend handed the ticket to a person instead (a cap, \
+			 the budget, a request for a person, human-only work, failed turns, a \
+			 screening flag or cutoff). The backend screens the ticket's player text \
+			 first: when the classifier can't answer, the attempt counts as a failed \
+			 turn (not toward the circuit breaker) and answers `503 \
+			 screening_unavailable`. `429 hourly_cap` while the hourly turn cap is \
+			 reached, and for Discord-only contacts past its linked-first share. `409 \
+			 not_agent_owned`, `409 paused`, `409 closed`, `409 greeting_hold` while a \
+			 greeting-only ticket waits for the player's next message, `403` when the \
+			 ticket's mode is `off`."
 		)
 		.tag("support-agent")
 }
@@ -1137,7 +1140,8 @@ pub(super) async fn start(
 				log_bytes: budget
 					.turn_log_bytes
 					.min(budget.ticket_log_bytes.saturating_sub(used_bytes))
-			}
+			},
+			link_approval_timeout_secs: agent.link_approval_timeout_secs
 		})
 	))
 }
