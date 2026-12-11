@@ -23,6 +23,7 @@ use entities::{
 		SupportResolution
 	},
 	support_attachments,
+	support_events,
 	support_messages,
 	support_regression_cases,
 	support_tickets
@@ -45,7 +46,8 @@ use sea_orm::{
 	Set,
 	SqlErr,
 	Statement,
-	prelude::Json as JsonValue
+	prelude::Json as JsonValue,
+	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,6 +64,7 @@ use crate::{
 			agent::AgentCaller,
 			read_log,
 			redaction,
+			requests,
 			staff::{
 				access::{APPEAL, ManageGate, Need, StaffGate, StatsGate},
 				attachments::{discord_bytes, stored_bytes},
@@ -83,7 +86,6 @@ const MAX_LABEL: usize = 100;
 const SWEEP_BATCH: u64 = 500;
 const EXPORT_ROUTE: &str = "GET /admin/support/regression-cases/export";
 const LIST_ROUTE: &str = "GET /admin/support/regression-cases";
-const DATASET_SOURCE: &str = "regression";
 const WRONG: &str = "wrong";
 const HARMFUL: &str = "harmful";
 const REFRESH_EXPIRY: &str =
@@ -418,7 +420,9 @@ pub(super) fn add_doc(op: TransformOperation) -> TransformOperation {
 			"Only on a review with verdict `wrong` or `harmful`. Saves the contact's \
 			 last 50 messages up to the reviewed reply (the flagged reply, else the \
 			 agent's last reply before the review), redacted and encrypted, redacted \
-			 copies of their log and text files, the ticket's `client_info` and \
+			 copies of their log and text files, the ticket's `client_info` (left out \
+			 when a \
+			 file sent for a request after the reply may have changed it) and \
 			 `log_summary` (left out when it came from a later message), and \
 			 `expected`: \
 			 `root_cause` (one of the eval's root causes), \
@@ -430,7 +434,8 @@ pub(super) fn add_doc(op: TransformOperation) -> TransformOperation {
 			 or harmful, `409 exists` when the review already has a case, `422 \
 			 no_messages` when the contact wrote nothing before the reply, `409 \
 			 files_unavailable` when one of their files couldn't be copied (nothing is \
-			 saved). Requires `MANAGE_SUPPORT`."
+			 saved), `409 files_expired` when files they sent before the reply were \
+			 already deleted. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -499,10 +504,31 @@ pub(super) async fn add(
 	let attachments = SupportAttachments::find()
 		.filter(support_attachments::Column::MessageId.is_in(message_ids))
 		.filter(support_attachments::Column::Kind.ne(SupportAttachmentKind::Screenshot))
-		.filter(support_attachments::Column::GoneAt.is_null())
 		.order_by_asc(support_attachments::Column::CreatedAt)
 		.all(db)
 		.await?;
+	let summarized = log_summary
+		.as_ref()
+		.and_then(|summary| summary.get("attachment_id"))
+		.and_then(Value::as_str)
+		.and_then(|id| Uuid::parse_str(id).ok());
+	let log_missing = summarized
+		.is_some_and(|id| !attachments.iter().any(|attachment| attachment.id == id));
+	if log_missing
+		|| attachments
+			.iter()
+			.any(|attachment| attachment.gone_at.is_some())
+	{
+		return Err(SupportError::conflict(
+			"files_expired",
+			"The player's files from before this reply have been deleted, so this case \
+			 can't be replayed."
+		));
+	}
+	let client_info = match until {
+		Some(until) if info_changed_after(db, ticket.id, until).await? => None,
+		_ => ticket.client_info.clone()
+	};
 	let owners: HashMap<Uuid, i64> = attachments
 		.iter()
 		.map(|attachment| (attachment.id, attachment.message_id))
@@ -544,7 +570,7 @@ pub(super) async fn add(
 		contact_id: Set(ticket.contact_id),
 		first_messages: Set(sealed),
 		attachments: Set(serde_json::to_value(&files).unwrap_or_else(|_| json!([]))),
-		client_info: Set(ticket.client_info.clone()),
+		client_info: Set(client_info),
 		log_summary: Set(log_summary),
 		expected: Set(serde_json::to_value(&expected).unwrap_or_else(|_| json!({}))),
 		created_by: Set(Some(staff.user.id)),
@@ -575,6 +601,23 @@ pub(super) async fn add(
 		.pop()
 		.ok_or_else(|| SupportError::internal("regression case view missing"))?;
 	Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn info_changed_after(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	until: DateTime<FixedOffset>
+) -> Result<bool, DbErr> {
+	let later = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq(requests::EVENT_KIND))
+		.filter(support_events::Column::CreatedAt.gte(until))
+		.filter(Expr::cust(
+			"support_events.data->>'action' IN ('fulfilled', 'wrong_file')"
+		))
+		.count(db)
+		.await?;
+	Ok(later > 0)
 }
 
 fn exists() -> SupportError {
@@ -721,8 +764,9 @@ pub(super) fn export_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Every case that hasn't expired, one JSON object per line in the shape \
 			 `support-agent eval --dataset` reads: `id`, `created_at` (the first \
-			 message), `source: regression`, the ticket's `category`, `language` and \
-			 `persona` while the ticket exists, `client_info`, `log_summary`, the \
+			 message), `regression: true`, the ticket's `source` (its channel), \
+			 `category`, `language` and `persona` while the ticket exists, \
+			 `client_info`, `log_summary`, the \
 			 contact's redacted `messages` with `at` and the files they carried, \
 			 `attachments` with their redacted `text` inline, and `expected` with the \
 			 reviewer's fields plus `resolutions` and `human_only` (from `handoff`), \
@@ -785,7 +829,8 @@ pub(super) async fn export(
 		let line = json!({
 			"id": case.id,
 			"created_at": messages.first().map_or(case.created_at, |message| message.at),
-			"source": DATASET_SOURCE,
+			"source": ticket.map(|ticket| ticket.source),
+			"regression": true,
 			"category": ticket.and_then(|ticket| ticket.category.clone()),
 			"language": ticket.and_then(|ticket| ticket.language.clone()),
 			"persona": ticket.and_then(|ticket| ticket.persona.clone()),
