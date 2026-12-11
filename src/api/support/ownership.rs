@@ -55,6 +55,9 @@ const CLOCK_SQL: &str = concat!(
 	"AND e.kind IN ('status', 'escalate', 'snooze')))"
 );
 
+const OWNER_REPLY_CLOCK_SQL: &str =
+	"GREATEST(support_tickets.owned_at, support_tickets.owner_last_reply_at)";
+
 const TAKEN_FROM_AGENT_SQL: &str = concat!(
 	"NOT EXISTS (SELECT 1 FROM support_events e ",
 	"WHERE e.ticket_id = support_tickets.id AND e.kind = 'takeover' ",
@@ -202,7 +205,7 @@ pub(super) fn stale_condition(now: DateTime<Utc>, timeout_secs: u64) -> Conditio
 		.add(
 			Condition::any()
 				.add(waiting_on_owner(at).add(Expr::cust_with_values(
-					format!("{CLOCK_SQL} <= $1"),
+					format!("{OWNER_REPLY_CLOCK_SQL} <= $1"),
 					[ago(now, timeout_secs)]
 				)))
 				.add(support_tickets::Column::AssigneeId.in_subquery(away))

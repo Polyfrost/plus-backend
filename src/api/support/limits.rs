@@ -365,7 +365,8 @@ pub(super) struct LimitsView {
 	pub(super) max_file_bytes: u64,
 	pub(super) daily_ticket_bytes: u64,
 	pub(super) blocked: bool,
-	pub(super) blocked_until: Option<DateTime<Utc>>
+	pub(super) blocked_until: Option<DateTime<Utc>>,
+	pub(super) privacy_contact: Option<String>
 }
 
 pub(super) async fn view(
@@ -425,7 +426,10 @@ pub(super) async fn view(
 		blocked_until: match block {
 			Some(Block::Until(until)) => Some(until),
 			_ => None
-		}
+		},
+		privacy_contact: Some(settings.privacy_contact.trim())
+			.filter(|contact| !contact.is_empty())
+			.map(str::to_owned)
 	})
 }
 

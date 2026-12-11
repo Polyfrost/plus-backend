@@ -166,7 +166,8 @@ pub(super) struct TicketReadQuery {
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct StaffTicketPage {
 	items: Vec<StaffTicketSummary>,
-	next: Option<String>
+	next: Option<String>,
+	incident_hidden: u64
 }
 
 pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -175,7 +176,9 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Newest ticket first, 50 per page; pass `next` back as `cursor`. \
 			 `ownership=up_for_grabs` lists the longest wait first instead, by \
-			 `up_for_grabs_since`. `sort=escalated`, only with `ownership=escalated`, \
+			 `up_for_grabs_since`, and leaves out tickets in an active incident or \
+			 waiting on an incident fix; `incident_hidden` counts the ones it left out \
+			 under the same filters (0 for other views). `sort=escalated`, only with `ownership=escalated`, \
 			 lists the oldest escalation first, by `escalated_at`. `sort=unread`, \
 			 only with `incident`, lists the tickets unread for you first, then \
 			 newest first. `status` takes one \
@@ -183,9 +186,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 Discord ID, a Minecraft UUID or a ticket number (`1234` or `#1234`). It \
 			 doesn't search message text. `build_project` lists the tickets a test \
 			 build for that project can go to: the project is on the ticket or on an \
-			 issue linked to it. `ownership=stale` lists assigned tickets that have \
-			 waited on their owner for the claim timeout (`support.claim_timeout_secs`, \
-			 36 hours by default), or whose owner is away. `SUPPORT_DEV` without \
+			 issue linked to it. `ownership=stale` lists assigned `open` tickets whose \
+			 owner hasn't replied since the assignment, or since their own last \
+			 reply, for the claim timeout (`support.claim_timeout_secs`, 36 hours by \
+			 default), and assigned tickets whose owner is away. `SUPPORT_DEV` without \
 			 `VIEW_SUPPORT` sees only tickets escalated to their projects or linked to \
 			 their projects' issues; `appeal` tickets need `VIEW_REPORTS`. `unread` is \
 			 set when the player wrote after you last opened the ticket. \
@@ -281,7 +285,8 @@ pub(super) async fn list(
 	let Some(scope) = staff.list_scope(&state.database).await? else {
 		return Ok(Json(StaffTicketPage {
 			items: Vec::new(),
-			next: None
+			next: None,
+			incident_hidden: 0
 		}));
 	};
 	let by_escalation = query.sort == Some(TicketSort::Escalated);
@@ -302,27 +307,11 @@ pub(super) async fn list(
 		None
 	};
 	let mut select = SupportTickets::find().filter(scope);
-	select = match key_sql {
-		Some(key) => select
-			.order_by(Expr::cust(key), Order::Asc)
-			.order_by_asc(support_tickets::Column::Number),
-		None if by_unread => select
-			.order_by(
-				Expr::cust_with_values(UNREAD_RANK_SQL, [staff.user.id]),
-				Order::Desc
-			)
-			.order_by_desc(support_tickets::Column::Number),
-		None => select.order_by_desc(support_tickets::Column::Number)
-	};
 	if let Some(raw) = query.status.as_deref() {
 		let statuses = parse_statuses(raw)?;
 		if !statuses.is_empty() {
 			select = select.filter(support_tickets::Column::Status.is_in(statuses));
 		}
-	}
-	if let Some(ownership) = query.ownership {
-		let timeout = state.settings.get().support.claim_timeout_secs;
-		select = select.filter(ownership_condition(ownership, staff.user.id, timeout));
 	}
 	if let Some(assignee) = query.assignee {
 		select = select.filter(support_tickets::Column::AssigneeId.eq(assignee));
@@ -402,6 +391,32 @@ pub(super) async fn list(
 		}
 		select = select.filter(matches);
 	}
+	let incident_hidden = if query.ownership == Some(Ownership::UpForGrabs) {
+		select
+			.clone()
+			.filter(support_tickets::Column::Assignment.is_null())
+			.filter(Expr::cust(format!("NOT ({INCIDENT_SHOWN_SQL})")))
+			.count(&state.database)
+			.await?
+	} else {
+		0
+	};
+	if let Some(ownership) = query.ownership {
+		let timeout = state.settings.get().support.claim_timeout_secs;
+		select = select.filter(ownership_condition(ownership, staff.user.id, timeout));
+	}
+	select = match key_sql {
+		Some(key) => select
+			.order_by(Expr::cust(key), Order::Asc)
+			.order_by_asc(support_tickets::Column::Number),
+		None if by_unread => select
+			.order_by(
+				Expr::cust_with_values(UNREAD_RANK_SQL, [staff.user.id]),
+				Order::Desc
+			)
+			.order_by_desc(support_tickets::Column::Number),
+		None => select.order_by_desc(support_tickets::Column::Number)
+	};
 	if let Some(cursor) = query.cursor.as_deref() {
 		if let Some(key) = key_sql {
 			let (at, number) = parse_wait_cursor(cursor)?;
@@ -458,7 +473,11 @@ pub(super) async fn list(
 		ids
 	)
 	.await;
-	Ok(Json(StaffTicketPage { items, next }))
+	Ok(Json(StaffTicketPage {
+		items,
+		next,
+		incident_hidden
+	}))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
