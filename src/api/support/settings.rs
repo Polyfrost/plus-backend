@@ -67,6 +67,7 @@ pub(crate) struct SupportSettings {
 	pub(crate) panel: SupportPanelSettings,
 	pub(crate) pointer: SupportPointerSettings,
 	pub(crate) cover_hours_utc: [u8; 2],
+	pub(crate) escalation: SupportEscalationSettings,
 	pub(crate) crash_packages: Vec<String>
 }
 
@@ -95,10 +96,25 @@ impl Default for SupportSettings {
 			panel: SupportPanelSettings::default(),
 			pointer: SupportPointerSettings::default(),
 			cover_hours_utc: [14, 3],
+			escalation: SupportEscalationSettings::default(),
 			crash_packages: DEFAULT_CRASH_PACKAGES
 				.iter()
 				.map(|&package| package.to_owned())
 				.collect()
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct SupportEscalationSettings {
+	pub(crate) next_after_hours: u32
+}
+
+impl Default for SupportEscalationSettings {
+	fn default() -> Self {
+		Self {
+			next_after_hours: 24
 		}
 	}
 }
@@ -1041,6 +1057,10 @@ impl SupportSettings {
 			(
 				(1..=720).contains(&self.pointer.cooldown_hours),
 				"support.pointer.cooldown_hours must be between 1 and 720"
+			),
+			(
+				(1..=720).contains(&self.escalation.next_after_hours),
+				"support.escalation.next_after_hours must be between 1 and 720"
 			),
 			(
 				self.crash_packages.len() <= MAX_CRASH_PACKAGES

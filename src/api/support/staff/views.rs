@@ -81,7 +81,7 @@ const ACTIVITY_SQL: &str = concat!(
 
 const ESCALATED_TO_SQL: &str = concat!(
 	"SELECT DISTINCT ON (ticket_id) ticket_id, ",
-	"CASE WHEN data->>'action' = 'escalate' ",
+	"CASE WHEN data->>'action' IN ('escalate', 'next', 'pass') ",
 	"THEN (data->>'notified_user_id')::int END AS notified ",
 	"FROM support_events WHERE kind = 'escalate' AND ticket_id = ANY($1) ",
 	"ORDER BY ticket_id, id DESC"

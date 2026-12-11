@@ -260,6 +260,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			get_with(agent_settings::history, agent_settings::history_doc)
 		)
 		.api_route(
+			"/admin/support/settings/waits",
+			get_with(agent_settings::waits, agent_settings::waits_doc)
+				.patch_with(agent_settings::patch_waits, agent_settings::patch_waits_doc)
+		)
+		.api_route(
 			"/admin/support/incidents/{id}/overflow/confirm",
 			post_with(
 				agent_settings::confirm_overflow,
@@ -293,6 +298,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/support/tickets/{id}/escalate",
 			post_with(escalation::escalate, escalation::escalate_doc)
 				.delete_with(escalation::clear, escalation::clear_doc)
+		)
+		.api_route(
+			"/admin/support/tickets/{id}/escalate/pass",
+			post_with(escalation::pass, escalation::pass_doc)
 		)
 		.api_route(
 			"/admin/support/projects",

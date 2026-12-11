@@ -235,7 +235,10 @@ struct AskedRow {
 }
 
 fn asked_of(data: &Value) -> Option<i32> {
-	if data.get("action").and_then(Value::as_str) != Some("escalate")
+	if !data
+		.get("action")
+		.and_then(Value::as_str)
+		.is_some_and(|action| ["escalate", "next", "pass"].contains(&action))
 		|| data.get("run_id").is_none_or(Value::is_null)
 	{
 		return None;

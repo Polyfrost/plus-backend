@@ -6,12 +6,14 @@ use axum::{
 	extract::{Path, State},
 	http::StatusCode
 };
+use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
 	prelude::*,
 	support_incidents,
 	support_issues,
 	support_projects,
 	support_release_watches,
+	support_staff_status,
 	support_test_builds,
 	support_tickets,
 	user,
@@ -101,7 +103,8 @@ struct RepoCount {
 pub(super) struct Maintainer {
 	id: i32,
 	name: Option<String>,
-	outside: bool
+	outside: bool,
+	away_until: Option<DateTime<FixedOffset>>
 }
 
 #[derive(
@@ -483,6 +486,14 @@ async fn views(
 		.collect();
 	let names = user_names(db, maintainer_ids.iter().copied()).await?;
 	let bits = staff_bits(db, &maintainer_ids).await?;
+	let away: HashMap<i32, DateTime<FixedOffset>> = SupportStaffStatus::find()
+		.filter(support_staff_status::Column::UserId.is_in(maintainer_ids.clone()))
+		.filter(support_staff_status::Column::AwayUntil.gt(Utc::now().fixed_offset()))
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|status| Some((status.user_id, status.away_until?)))
+		.collect();
 	let project_ids: Vec<Uuid> = projects.iter().map(|project| project.id).collect();
 	let recent: HashMap<Uuid, i64> = ProjectCount::find_by_statement(
 		Statement::from_sql_and_values(DbBackend::Postgres, RECENT_TICKETS_SQL, [
@@ -536,7 +547,8 @@ async fn views(
 				.map(|&id| Maintainer {
 					id,
 					name: names.get(&id).cloned(),
-					outside: bits.get(&id).copied().unwrap_or(0) & STAFF_BITS == 0
+					outside: bits.get(&id).copied().unwrap_or(0) & STAFF_BITS == 0,
+					away_until: away.get(&id).copied()
 				})
 				.collect(),
 			open_issues: open.get(&project.id).copied().unwrap_or(0),
@@ -580,13 +592,14 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			"Every project, archived ones included, by name. `maintainer_names` lines \
 			 up with `maintainer_ids` (null for an unknown user). `maintainers` has the \
 			 same people with `outside` set for anyone whose roles hold no support bit \
-			 other than `SUPPORT_DEV`. `open_issues` counts the project's open issues \
-			 that still exist on GitHub. `filed_today` counts issues the agent filed in \
-			 the project's repo since 00:00 UTC, against `daily_cap` (setting \
-			 `support.issues.daily_cap`). `github` says whether GitHub works: `ok` is \
-			 false while the app isn't configured or calls have failed for 10 minutes, \
-			 and `last_success_at` is the last call that worked. Requires \
-			 `VIEW_SUPPORT`, `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_SUPPORT_RULES`."
+			 other than `SUPPORT_DEV`, and `away_until` while they're away. \
+			 `open_issues` counts the project's open issues that still exist on GitHub. \
+			 `filed_today` counts issues the agent filed in the project's repo since \
+			 00:00 UTC, against `daily_cap` (setting `support.issues.daily_cap`). \
+			 `github` says whether GitHub works: `ok` is false while the app isn't \
+			 configured or calls have failed for 10 minutes, and `last_success_at` is \
+			 the last call that worked. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT`, \
+			 `SUPPORT_DEV` or `MANAGE_SUPPORT_RULES`."
 		)
 		.tag("support")
 }

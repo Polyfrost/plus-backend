@@ -35,7 +35,7 @@ use crate::api::{
 		SupportResult,
 		agent::fanout,
 		history::{self, Change, INCIDENT_OVERFLOW_KEY, ReasonQuery},
-		settings::SupportAgentSettings,
+		settings::{SupportAgentSettings, SupportSettings},
 		staff::{
 			access::{ManageGate, StaffGate},
 			views::user_names
@@ -287,4 +287,113 @@ pub(super) async fn confirm_overflow(
 		incident_id: path.id,
 		overflow_until: until
 	}))
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WaitQueue {
+	max_per_contact: u32
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WaitEscalation {
+	next_after_hours: u32
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct Waits {
+	queue: WaitQueue,
+	escalation: WaitEscalation,
+	escalation_overdue_secs: u64,
+	cover_hours_utc: [u8; 2]
+}
+
+impl Waits {
+	fn of(support: &SupportSettings) -> Self {
+		Self {
+			queue: WaitQueue {
+				max_per_contact: support.queue.max_per_contact
+			},
+			escalation: WaitEscalation {
+				next_after_hours: support.escalation.next_after_hours
+			},
+			escalation_overdue_secs: support.escalation_overdue_secs,
+			cover_hours_utc: support.cover_hours_utc
+		}
+	}
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WaitsPatch {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	queue: Option<WaitQueue>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	escalation: Option<WaitEscalation>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	escalation_overdue_secs: Option<u64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	cover_hours_utc: Option<[u8; 2]>
+}
+
+pub(super) fn waits_doc(op: TransformOperation) -> TransformOperation {
+	op.id("getSupportWaitSettings")
+		.summary("The support wait and queue settings")
+		.description(
+			"`support.queue.max_per_contact`, `support.escalation.next_after_hours`, \
+			 `support.escalation_overdue_secs` and `support.cover_hours_utc`, in the \
+			 same shape as under `support` in the server settings. Requires \
+			 `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
+		)
+		.tag("support")
+}
+
+pub(super) async fn waits(
+	State(state): State<ApiState>,
+	_staff: SettingsReadGate
+) -> Json<Waits> {
+	Json(Waits::of(&state.settings.get().support))
+}
+
+pub(super) fn patch_waits_doc(op: TransformOperation) -> TransformOperation {
+	op.id("updateSupportWaitSettings")
+		.summary("Change the support wait and queue settings")
+		.description(
+			"Takes any of `queue.max_per_contact`, `escalation.next_after_hours`, \
+			 `escalation_overdue_secs` and `cover_hours_utc`; any other field is \
+			 refused. Returns the settings now in force. Every changed key writes a \
+			 settings history row, with `reason` (at most 500 characters) when given. \
+			 Requires `MANAGE_SUPPORT`."
+		)
+		.tag("support")
+}
+
+pub(super) async fn patch_waits(
+	State(state): State<ApiState>,
+	StaffGate(staff): ManageGate,
+	Query(query): Query<ReasonQuery>,
+	Json(patch): Json<WaitsPatch>
+) -> SupportResult<Json<Waits>> {
+	let reason = query.cleaned()?;
+	let patch = serde_json::to_value(&patch)
+		.map_err(|error| SupportError::internal(error.to_string()))?;
+	let (before, after) = state.settings.update_with(
+		|value| {
+			if let Some(section) = value.get_mut("support") {
+				merge(section, patch);
+			}
+		},
+		|_, _| Ok::<_, SupportError>(())
+	)?;
+	tracing::info!(by = staff.user.id, "Changed the support wait settings");
+	history::record_or_log(
+		&state,
+		&before,
+		&after,
+		Some(staff.user.id),
+		history::with_reason(json!({ "via": "panel" }), reason)
+	)
+	.await;
+	Ok(Json(Waits::of(&after.support)))
 }
