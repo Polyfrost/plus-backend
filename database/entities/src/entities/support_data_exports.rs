@@ -17,7 +17,10 @@ pub struct Model {
 	pub created_at: DateTimeWithTimeZone,
 	pub ready_at: Option<DateTimeWithTimeZone>,
 	pub expires_at: Option<DateTimeWithTimeZone>,
-	pub downloaded_at: Option<DateTimeWithTimeZone>
+	pub downloaded_at: Option<DateTimeWithTimeZone>,
+	pub downloaded_by: Option<i32>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub failure_reason: Option<String>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -67,7 +67,7 @@ use crate::{
 			feed::OWNERSHIP_EVENTS,
 			persona,
 			read_log::{self, MAX_TICKETS},
-			staff::{access::StaffGate, needs_you::AdminGate},
+			staff::{access::StaffGate, needs_you::AdminGate, views::user_names},
 			sweepers::{purge, queue_purges}
 		}
 	},
@@ -85,8 +85,14 @@ const STALE_RUNNING_HOURS: i64 = 2;
 const MAX_REASON_CHARS: usize = 500;
 const SWEEP_LIMIT: u64 = 200;
 const EXPORT_ROUTE: &str = "POST /admin/support/contacts/{id}/export";
-const READY_TITLE: &str = "Data export ready";
-const FAILED_TITLE: &str = "Data export failed";
+const READY_TITLE: &str = "Export ready";
+const FAILED_TITLE: &str = "Export failed";
+const NOT_SET_UP: &str = "Message encryption isn't set up on the server.";
+const UNREADABLE_DATA: &str = "Couldn't read the contact's tickets and messages.";
+const UNREADABLE_FILES: &str = "Couldn't read the stored attachments.";
+const ZIP_FAILED: &str = "Couldn't build the zip.";
+const UPLOAD_FAILED: &str = "Couldn't save the zip.";
+const TIMED_OUT: &str = "It took too long and was stopped.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct ContactPath {
@@ -108,11 +114,18 @@ pub(super) struct ExportStarted {
 	export_id: Uuid
 }
 
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub(super) struct ExportUser {
+	id: i32,
+	username: Option<String>
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct ExportView {
 	id: Uuid,
 	contact_id: Uuid,
 	requested_by: Option<i32>,
+	requested_by_name: Option<String>,
 	reason: String,
 	status: String,
 	size_bytes: Option<i64>,
@@ -120,16 +133,19 @@ pub(super) struct ExportView {
 	ready_at: Option<DateTime<FixedOffset>>,
 	expires_at: Option<DateTime<FixedOffset>>,
 	downloaded_at: Option<DateTime<FixedOffset>>,
+	downloaded_by: Option<ExportUser>,
+	failure_reason: Option<String>,
 	url: Option<String>,
 	url_expires_at: Option<DateTime<FixedOffset>>
 }
 
 impl ExportView {
-	fn of(row: support_data_exports::Model) -> Self {
+	fn of(row: support_data_exports::Model, names: &HashMap<i32, String>) -> Self {
 		Self {
 			id: row.id,
 			contact_id: row.contact_id,
 			requested_by: row.requested_by,
+			requested_by_name: row.requested_by.and_then(|id| names.get(&id)).cloned(),
 			reason: row.reason,
 			status: row.status,
 			size_bytes: row.size_bytes,
@@ -137,6 +153,11 @@ impl ExportView {
 			ready_at: row.ready_at,
 			expires_at: row.expires_at,
 			downloaded_at: row.downloaded_at,
+			downloaded_by: row.downloaded_by.map(|id| ExportUser {
+				id,
+				username: names.get(&id).cloned()
+			}),
+			failure_reason: row.failure_reason,
 			url: None,
 			url_expires_at: None
 		}
@@ -174,7 +195,8 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			"`status` is `running`, `ready` or `failed`. Once ready, `url` is a \
 			 pre-signed download link that works for one hour. The file is deleted 7 \
 			 days after it's ready (`expires_at`) or when the contact is deleted. \
-			 `ADMINISTRATOR` only."
+			 `downloaded_by` is the admin who first made a link. A failed export has a \
+			 short `failure_reason`. `ADMINISTRATOR` only."
 		)
 		.tag("support")
 }
@@ -232,7 +254,9 @@ pub(super) async fn start(
 		created_at: Set(Utc::now().fixed_offset()),
 		ready_at: Set(None),
 		expires_at: Set(None),
-		downloaded_at: Set(None)
+		downloaded_at: Set(None),
+		downloaded_by: Set(None),
+		failure_reason: Set(None)
 	})
 	.exec_without_returning(db)
 	.await?;
@@ -268,9 +292,21 @@ pub(super) async fn start(
 	Ok((StatusCode::ACCEPTED, Json(ExportStarted { export_id: id })))
 }
 
+async fn names_of(
+	db: &impl ConnectionTrait,
+	rows: &[support_data_exports::Model]
+) -> SupportResult<HashMap<i32, String>> {
+	let ids: Vec<i32> = rows
+		.iter()
+		.flat_map(|row| [row.requested_by, row.downloaded_by])
+		.flatten()
+		.collect();
+	Ok(user_names(db, ids).await?)
+}
+
 pub(super) async fn get(
 	State(state): State<ApiState>,
-	StaffGate(_staff): AdminGate,
+	StaffGate(staff): AdminGate,
 	Path(path): Path<ExportPath>
 ) -> SupportResult<Json<ExportView>> {
 	let db = &state.database;
@@ -281,7 +317,8 @@ pub(super) async fn get(
 	let now = Utc::now().fixed_offset();
 	let live = row.status == READY && row.expires_at.is_some_and(|at| at > now);
 	let Some(key) = row.s3_key.clone().filter(|_| live) else {
-		return Ok(Json(ExportView::of(row)));
+		let names = names_of(db, slice::from_ref(&row)).await?;
+		return Ok(Json(ExportView::of(row, &names)));
 	};
 	let mut queries = HashMap::new();
 	queries.insert(
@@ -299,11 +336,13 @@ pub(super) async fn get(
 	let row = if row.downloaded_at.is_none() {
 		let mut active: support_data_exports::ActiveModel = row.into();
 		active.downloaded_at = Set(Some(now));
+		active.downloaded_by = Set(Some(staff.user.id));
 		active.update(db).await?
 	} else {
 		row
 	};
-	let mut view = ExportView::of(row);
+	let names = names_of(db, slice::from_ref(&row)).await?;
+	let mut view = ExportView::of(row, &names);
 	view.url = Some(url);
 	view.url_expires_at = Some(now + TimeDelta::seconds(i64::from(LINK_TTL_SECS)));
 	Ok(Json(view))
@@ -314,13 +353,16 @@ pub(super) async fn list(
 	StaffGate(_staff): AdminGate,
 	Path(path): Path<ContactPath>
 ) -> SupportResult<Json<ExportList>> {
-	let items = SupportDataExports::find()
+	let db = &state.database;
+	let rows = SupportDataExports::find()
 		.filter(support_data_exports::Column::ContactId.eq(path.id))
 		.order_by_desc(support_data_exports::Column::CreatedAt)
-		.all(&state.database)
-		.await?
+		.all(db)
+		.await?;
+	let names = names_of(db, &rows).await?;
+	let items = rows
 		.into_iter()
-		.map(ExportView::of)
+		.map(|row| ExportView::of(row, &names))
 		.collect();
 	Ok(Json(ExportList { items }))
 }
@@ -339,17 +381,16 @@ async fn run(state: ApiState, id: Uuid) {
 					user_id,
 					READY_TITLE,
 					format!(
-						"The support data export for {} is ready. Download it from \
-						 their ticket sidebar within 7 days.",
+						"{}'s data is ready to download from their contact sidebar.",
 						built.contact.display_name
 					),
 					target(built.newest_ticket)
 				);
 			},
 		Ok(None) => {}
-		Err(error) => {
+		Err(Failure { error, reason }) => {
 			tracing::warn!(%error, export = %id, "couldn't build a support data export");
-			fail(&state, id).await;
+			fail(&state, id, reason).await;
 		}
 	}
 }
@@ -361,10 +402,14 @@ fn target(ticket: Option<Uuid>) -> String {
 	}
 }
 
-async fn fail(state: &ApiState, id: Uuid) {
+async fn fail(state: &ApiState, id: Uuid, reason: &str) {
 	let db = &state.database;
 	let updated = SupportDataExports::update_many()
 		.col_expr(support_data_exports::Column::Status, Expr::value(FAILED))
+		.col_expr(
+			support_data_exports::Column::FailureReason,
+			Expr::value(reason.to_owned())
+		)
 		.filter(support_data_exports::Column::Id.eq(id))
 		.filter(support_data_exports::Column::Status.eq(RUNNING))
 		.exec(db)
@@ -384,8 +429,8 @@ async fn fail(state: &ApiState, id: Uuid) {
 			user_id,
 			FAILED_TITLE,
 			format!(
-				"The support data export for {} didn't finish. Start it again from \
-				 their ticket sidebar.",
+				"{}'s data export didn't finish. Start it again from their contact \
+				 sidebar.",
 				contact.display_name
 			),
 			"/support/feed".to_owned()
@@ -407,16 +452,42 @@ fn zipped(data: &Value, files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, ZipErr
 	Ok(writer.finish()?.into_inner())
 }
 
-async fn build(state: &ApiState, id: Uuid) -> SupportResult<Option<Built>> {
-	let cipher = state.support_runtime.cipher()?;
+struct Failure {
+	error: SupportError,
+	reason: &'static str
+}
+
+trait Because<T> {
+	fn because(self, reason: &'static str) -> Result<T, Failure>;
+}
+
+impl<T, E: Into<SupportError>> Because<T> for Result<T, E> {
+	fn because(self, reason: &'static str) -> Result<T, Failure> {
+		self.map_err(|error| Failure {
+			error: error.into(),
+			reason
+		})
+	}
+}
+
+async fn build(state: &ApiState, id: Uuid) -> Result<Option<Built>, Failure> {
+	let cipher = state.support_runtime.cipher().because(NOT_SET_UP)?;
 	let db = &state.database;
-	let Some(row) = SupportDataExports::find_by_id(id).one(db).await? else {
+	let Some(row) = SupportDataExports::find_by_id(id)
+		.one(db)
+		.await
+		.because(UNREADABLE_DATA)?
+	else {
 		return Ok(None);
 	};
-	let Some(contact) = SupportContacts::find_by_id(row.contact_id).one(db).await? else {
+	let Some(contact) = SupportContacts::find_by_id(row.contact_id)
+		.one(db)
+		.await
+		.because(UNREADABLE_DATA)?
+	else {
 		return Ok(None);
 	};
-	let gathered = gather(db, cipher, &contact).await?;
+	let gathered = gather(db, cipher, &contact).await.because(UNREADABLE_DATA)?;
 	let mut data = gathered.data;
 	let mut files = Vec::with_capacity(gathered.files.len());
 	let mut missing = Vec::new();
@@ -425,19 +496,22 @@ async fn build(state: &ApiState, id: Uuid) -> SupportResult<Option<Built>> {
 			Ok(response) if response.status_code() == 200 =>
 				files.push((name, response.to_vec())),
 			Ok(_) | Err(S3Error::HttpFailWithBody(404, _)) => missing.push(name),
-			Err(error) => return Err(error.into())
+			Err(error) => return Err(error).because(UNREADABLE_FILES)
 		}
 	}
 	data["files_missing"] = json!(missing);
 	let bytes = spawn_blocking(move || zipped(&data, files))
 		.await
-		.map_err(|error| SupportError::internal(error.to_string()))?
-		.map_err(|error| SupportError::internal(error.to_string()))?;
+		.map_err(|error| SupportError::internal(error.to_string()))
+		.because(ZIP_FAILED)?
+		.map_err(|error| SupportError::internal(error.to_string()))
+		.because(ZIP_FAILED)?;
 	let key = export_key(id);
 	state
 		.s3_bucket
 		.put_object_with_content_type(&key, &bytes, "application/zip")
-		.await?;
+		.await
+		.because(UPLOAD_FAILED)?;
 	let now = Utc::now().fixed_offset();
 	let updated = SupportDataExports::update_many()
 		.col_expr(support_data_exports::Column::Status, Expr::value(READY))
@@ -457,10 +531,13 @@ async fn build(state: &ApiState, id: Uuid) -> SupportResult<Option<Built>> {
 		.filter(support_data_exports::Column::Id.eq(id))
 		.filter(support_data_exports::Column::Status.eq(RUNNING))
 		.exec(db)
-		.await?;
+		.await
+		.because(UPLOAD_FAILED)?;
 	if updated.rows_affected == 0 {
-		queue_purges(db, slice::from_ref(&key)).await?;
-		purge(state, &[key]).await?;
+		queue_purges(db, slice::from_ref(&key))
+			.await
+			.because(UPLOAD_FAILED)?;
+		purge(state, &[key]).await.because(UPLOAD_FAILED)?;
 		return Ok(None);
 	}
 	Ok(Some(Built {
@@ -1025,6 +1102,10 @@ pub(in crate::api::support) async fn sweep(state: &ApiState) -> SupportResult<bo
 	let now = Utc::now().fixed_offset();
 	SupportDataExports::update_many()
 		.col_expr(support_data_exports::Column::Status, Expr::value(FAILED))
+		.col_expr(
+			support_data_exports::Column::FailureReason,
+			Expr::value(TIMED_OUT)
+		)
 		.filter(support_data_exports::Column::Status.eq(RUNNING))
 		.filter(
 			support_data_exports::Column::CreatedAt
