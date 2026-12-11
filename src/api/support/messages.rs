@@ -36,6 +36,7 @@ use crate::{
 		SupportResult,
 		copy,
 		kb,
+		outcomes,
 		persona,
 		realtime::{PlayerArticle, PlayerAttachment, SupportPacketMessage}
 	},
@@ -248,16 +249,17 @@ pub(super) async fn views(
 	rows: Vec<support_messages::Model>,
 	help_url: &str
 ) -> SupportResult<Vec<SupportPacketMessage>> {
-	let (merged_into, welcome) = if rows
+	let (merged_into, welcome, own_lines) = if rows
 		.iter()
 		.any(|row| row.author_kind == SupportAuthorKind::System)
 	{
 		(
 			merge_targets(db, ticket.id).await?,
-			welcome_id(db, ticket.id).await?
+			welcome_id(db, ticket.id).await?,
+			outcomes::own_lines(db, ticket.id).await?
 		)
 	} else {
-		(HashMap::new(), None)
+		(HashMap::new(), None, HashMap::new())
 	};
 	let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
 	let mut attachments: HashMap<i64, Vec<PlayerAttachment>> = HashMap::new();
@@ -334,6 +336,8 @@ pub(super) async fn views(
 			let content = if deleted {
 				(row.author_kind != SupportAuthorKind::Contact)
 					.then(|| copy::REMOVED_BY_TEAM.to_owned())
+			} else if let Some(own) = own_lines.get(&row.id) {
+				Some((*own).to_owned())
 			} else {
 				Some(cipher.decrypt(&row.content)?)
 			};

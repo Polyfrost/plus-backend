@@ -14,7 +14,8 @@ pub struct Model {
 	pub channel: SupportChannel,
 	pub created_at: DateTimeWithTimeZone,
 	pub updated_at: DateTimeWithTimeZone,
-	pub previous_outcome: Option<SupportTestBuildOutcome>
+	pub previous_outcome: Option<SupportTestBuildOutcome>,
+	pub follow_up_ticket_id: Option<Uuid>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

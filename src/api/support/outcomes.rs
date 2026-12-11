@@ -22,6 +22,7 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_contacts,
+	support_events,
 	support_messages,
 	support_test_build_asks,
 	support_test_build_installs,
@@ -47,7 +48,7 @@ use sea_orm::{
 	sea_query::{Expr, OnConflict}
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, from_value, json};
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
@@ -96,6 +97,9 @@ const QUESTION: &str = "Did the test build fix it?";
 const FIXED: &str = "Fixed";
 const STILL_BROKEN: &str = "Still broken";
 const NEW_PROBLEM: &str = "New problem";
+const YOU_SAID_FIXED: &str = "You said the test build fixed it";
+const YOU_SAID_STILL_BROKEN: &str = "You said the test build is still broken";
+const YOU_SAID_NEW_PROBLEM: &str = "You said the test build caused a new problem";
 const WHAT_HAPPENED: &str = "What happened?";
 const WHAT_IS_NEW: &str = "What's the new problem?";
 const OLDER_BUTTON: &str = "That button is from an older ticket.";
@@ -139,6 +143,34 @@ fn line_text(
 		"{player} says the test build {build_label}: {}",
 		label(outcome).to_lowercase()
 	)
+}
+
+fn own_line_text(outcome: SupportTestBuildOutcome) -> &'static str {
+	match outcome {
+		SupportTestBuildOutcome::Fixed => YOU_SAID_FIXED,
+		SupportTestBuildOutcome::StillBroken => YOU_SAID_STILL_BROKEN,
+		SupportTestBuildOutcome::NewProblem => YOU_SAID_NEW_PROBLEM
+	}
+}
+
+pub(super) async fn own_lines(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<HashMap<i64, &'static str>, DbErr> {
+	Ok(SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq(EVENT))
+		.filter(Expr::cust("support_events.data->>'action' = 'outcome'"))
+		.filter(Expr::cust("support_events.data->>'message_id' IS NOT NULL"))
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|event| {
+			let message_id = event.data.get("message_id")?.as_i64()?;
+			let outcome = from_value(event.data.get("outcome")?.clone()).ok()?;
+			Some((message_id, own_line_text(outcome)))
+		})
+		.collect())
 }
 
 fn thanks(uploader: &str, outcome: SupportTestBuildOutcome) -> String {
@@ -368,7 +400,8 @@ pub(super) struct Answered {
 	uploader: String,
 	outcome: SupportTestBuildOutcome,
 	released: Vec<support_messages::Model>,
-	follow_up: Option<FollowedUp>
+	follow_up: Option<FollowedUp>,
+	answered_follow_up: Option<Uuid>
 }
 
 struct FollowedUp {
@@ -380,7 +413,10 @@ impl Answered {
 	fn follow_up_ticket_id(&self) -> Option<Uuid> {
 		match self.follow_up.as_ref().map(|follow_up| &follow_up.landing) {
 			Some(Landing::FollowUp(follow_up)) => Some(follow_up.opening.ticket.id),
-			_ => None
+			Some(Landing::Added(added)) if added.ticket.id != self.ticket.id =>
+				Some(added.ticket.id),
+			Some(_) => None,
+			None => self.answered_follow_up
 		}
 	}
 
@@ -490,7 +526,8 @@ pub(super) async fn answer(
 	let previous = SupportTestBuildOutcomes::find_by_id((build.id, contact.id))
 		.one(db)
 		.await?;
-	if previous.as_ref().is_some_and(|row| row.outcome == outcome) {
+	if let Some(row) = previous.as_ref().filter(|row| row.outcome == outcome) {
+		let answered_follow_up = row.follow_up_ticket_id.filter(|_| reopens(outcome));
 		return Ok(Answered {
 			ticket,
 			build,
@@ -500,11 +537,13 @@ pub(super) async fn answer(
 			uploader,
 			outcome,
 			released: Vec::new(),
-			follow_up: None
+			follow_up: None,
+			answered_follow_up
 		});
 	}
 	let now = Utc::now().fixed_offset();
 	let previous_outcome = previous.as_ref().map(|row| row.outcome);
+	let earlier_follow_up = previous.as_ref().and_then(|row| row.follow_up_ticket_id);
 	match previous {
 		Some(row) => {
 			let mut active: support_test_build_outcomes::ActiveModel = row.into();
@@ -524,7 +563,8 @@ pub(super) async fn answer(
 				channel: Set(channel),
 				created_at: Set(now),
 				updated_at: Set(now),
-				previous_outcome: Set(None)
+				previous_outcome: Set(None),
+				follow_up_ticket_id: Set(None)
 			})
 			.exec_without_returning(db)
 			.await?;
@@ -538,6 +578,12 @@ pub(super) async fn answer(
 		.await?;
 	let followed_up = if reopens(outcome) && ticket.status == SupportTicketStatus::Closed
 	{
+		let target = match earlier_follow_up {
+			Some(id) => tickets::by_id(db, id)
+				.await?
+				.filter(|found| found.contact_id == contact.id),
+			None => None
+		};
 		Some(
 			follow_up(
 				db,
@@ -545,7 +591,7 @@ pub(super) async fn answer(
 				settings,
 				contact,
 				user.as_ref(),
-				ticket.clone(),
+				target.unwrap_or_else(|| ticket.clone()),
 				&text,
 				channel
 			)
@@ -554,6 +600,19 @@ pub(super) async fn answer(
 	} else {
 		None
 	};
+	if let Some(Landing::FollowUp(created)) =
+		followed_up.as_ref().map(|done| &done.landing)
+	{
+		SupportTestBuildOutcomes::update_many()
+			.col_expr(
+				support_test_build_outcomes::Column::FollowUpTicketId,
+				Expr::value(created.opening.ticket.id)
+			)
+			.filter(support_test_build_outcomes::Column::TestBuildId.eq(build.id))
+			.filter(support_test_build_outcomes::Column::ContactId.eq(contact.id))
+			.exec(db)
+			.await?;
+	}
 	let (line, line_ticket) = match followed_up.as_ref().map(|done| &done.landing) {
 		Some(Landing::Added(added)) => (added.message.clone(), added.ticket.id),
 		Some(Landing::FollowUp(follow_up)) =>
@@ -565,6 +624,7 @@ pub(super) async fn answer(
 	};
 	let mut data = json!({
 		"action": "outcome",
+		"message_id": line.id,
 		"test_build_id": build.id,
 		"label": build.label,
 		"outcome": outcome,
@@ -617,7 +677,8 @@ pub(super) async fn answer(
 		uploader,
 		outcome,
 		released,
-		follow_up: followed_up
+		follow_up: followed_up,
+		answered_follow_up: None
 	})
 }
 
@@ -710,7 +771,8 @@ fn outcome_doc(op: TransformOperation) -> TransformOperation {
 			 start a follow-up ticket, like any reply after `closed`, with the same \
 			 limits. Sending the same answer again changes nothing. Answers the build \
 			 in the test-builds shape, with `outcome` set, plus `follow_up_ticket_id`: \
-			 the follow-up ticket this answer started, else `null`. Only for builds on \
+			 the follow-up ticket this answer started or went into, else `null`. Sending \
+			 the same answer again returns the same follow-up. Only for builds on \
 			 the player's own tickets. `409 released` once the build's fix has shipped, \
 			 `409 bad` once it's marked bad."
 		)
