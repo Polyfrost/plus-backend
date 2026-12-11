@@ -58,6 +58,7 @@ use crate::{
 			held::{self, LINK_APPROVAL},
 			history::{self, ReasonQuery},
 			player::{announce_messages, announce_ticket},
+			read_log::{self, Reach},
 			staff::{
 				access::{ManageGate, StaffGate},
 				events::StaffEvent,
@@ -293,7 +294,7 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 
 pub(super) async fn list(
 	State(state): State<ApiState>,
-	_staff: ApprovalReadGate,
+	StaffGate(staff): ApprovalReadGate,
 	Query(query): Query<ApprovalsQuery>
 ) -> SupportResult<Json<Approvals>> {
 	let cipher = state.support_runtime.cipher()?;
@@ -329,7 +330,7 @@ pub(super) async fn list(
 	};
 	let ticket_ids: Vec<Uuid> = rows.iter().map(|row| row.ticket_id).collect();
 	let numbers: HashMap<Uuid, i64> = SupportTickets::find()
-		.filter(support_tickets::Column::Id.is_in(ticket_ids))
+		.filter(support_tickets::Column::Id.is_in(ticket_ids.clone()))
 		.all(db)
 		.await?
 		.into_iter()
@@ -378,6 +379,14 @@ pub(super) async fn list(
 			}
 		})
 		.collect();
+	read_log::panel_read(
+		db,
+		&staff,
+		"GET /admin/support/link-approvals",
+		Reach::Many,
+		ticket_ids
+	)
+	.await;
 	Ok(Json(Approvals {
 		total: items.len(),
 		items

@@ -104,7 +104,8 @@ const DROPPED_HEADERS: &[&str] = &[
 	"origin",
 	"upgrade",
 	"te",
-	"last-event-id"
+	"last-event-id",
+	"x-polyplus-act-as"
 ];
 
 type Dispatch = (HeaderName, HeaderValue);

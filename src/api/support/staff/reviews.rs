@@ -51,6 +51,7 @@ use crate::api::{
 		encrypted::open_sealed_or_plain,
 		events,
 		persona::{self, Arm},
+		read_log::{self, Reach},
 		reviews::{first_send_at, full_until},
 		rules::RuleMatch,
 		settings::AgentMode,
@@ -602,8 +603,18 @@ pub(super) async fn list(
 	let more = rows.len() > PAGE as usize;
 	rows.truncate(PAGE as usize);
 	let next_cursor = more.then(|| rows.last().map(|row| row.id)).flatten();
+	let ticket_ids: Vec<Uuid> = rows.iter().map(|row| row.ticket_id).collect();
+	let items = views(&state, rows).await?;
+	read_log::panel_read(
+		db,
+		&staff,
+		"GET /admin/support/reviews",
+		Reach::Many,
+		ticket_ids
+	)
+	.await;
 	Ok(Json(Reviews {
-		items: views(&state, rows).await?,
+		items,
 		total,
 		next_cursor,
 		sampling: sampling(&state).await?,
@@ -690,7 +701,7 @@ pub(super) fn gaps_doc(op: TransformOperation) -> TransformOperation {
 
 pub(super) async fn gaps(
 	State(state): State<ApiState>,
-	_staff: ReviewReadGate,
+	StaffGate(staff): ReviewReadGate,
 	Query(query): Query<GapsQuery>
 ) -> SupportResult<Json<KbGaps>> {
 	let cipher = state.support_runtime.cipher()?;
@@ -723,6 +734,14 @@ pub(super) async fn gaps(
 			created_at: row.created_at
 		});
 	}
+	read_log::panel_read(
+		db,
+		&staff,
+		"GET /admin/support/agent/kb-gaps",
+		Reach::Many,
+		items.iter().filter_map(|item| item.ticket_id)
+	)
+	.await;
 	Ok(Json(KbGaps {
 		items,
 		total,
