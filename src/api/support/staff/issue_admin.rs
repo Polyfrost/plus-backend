@@ -924,10 +924,8 @@ pub(in crate::api::support) async fn remote_target(
 	}
 	match github.issue(&state.client, repo, number).await {
 		Ok(IssueLookup::Found(remote)) => remote_of(&remote).ok_or_else(|| {
-			SupportError::BadGateway(
-				"GitHub sent an issue that couldn't be read".to_owned()
-			)
-			.into()
+			tracing::warn!(repo, number, "GitHub sent an issue that couldn't be read");
+			IssueError::GitHubDown
 		}),
 		Ok(IssueLookup::Gone) => Err(issue_gone().into()),
 		Ok(IssueLookup::Moved(_)) => Err(SupportError::conflict(
@@ -937,7 +935,7 @@ pub(in crate::api::support) async fn remote_target(
 		.into()),
 		Err(error) => {
 			tracing::warn!(%error, repo, number, "couldn't read a GitHub issue");
-			Err(SupportError::BadGateway("GitHub couldn't be reached".to_owned()).into())
+			Err(IssueError::GitHubDown)
 		}
 	}
 }
