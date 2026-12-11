@@ -1,0 +1,890 @@
+use aide::transform::TransformOperation;
+use axum::{
+	Json,
+	extract::{Path, State}
+};
+use chrono::{DateTime, FixedOffset, Utc};
+use entities::{
+	prelude::*,
+	sea_orm_active_enums::{
+		SupportAssignment,
+		SupportAuthorKind,
+		SupportIssueState,
+		SupportMessageDelivery,
+		SupportResolution,
+		SupportTicketStatus
+	},
+	support_events,
+	support_issues,
+	support_messages,
+	support_projects,
+	support_ticket_issues,
+	support_tickets
+};
+use schemars::JsonSchema;
+use sea_orm::{
+	ActiveModelTrait,
+	ColumnTrait,
+	ConnectionTrait,
+	EntityTrait,
+	PaginatorTrait,
+	QueryFilter,
+	QueryOrder,
+	Set,
+	TransactionTrait
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+	api::{
+		ApiState,
+		settings::Settings,
+		support::{
+			SupportError,
+			SupportResult,
+			agent::{
+				AgentCaller,
+				AgentTicketPath,
+				drafts::{self, Act},
+				fanout,
+				require_on,
+				triage::covered_since,
+				turns::{gathering_only, hold_turn}
+			},
+			contacts,
+			copy,
+			discord,
+			events,
+			held::LINK_APPROVAL,
+			macros::MacroActions,
+			messages,
+			persona,
+			player::{announce_messages, announce_ticket},
+			releases,
+			reviews,
+			snooze::{self, SnoozeRelease},
+			staff::tickets::{
+				clean_language,
+				clean_tags,
+				detail_for,
+				has_filed_issue,
+				validate_resolution
+			},
+			tickets
+		}
+	},
+	utils::encryption::MessageCipher
+};
+
+pub(super) const ACTION: &str = "update";
+const WORKAROUND: &str = "workaround";
+const MAX_NOTE_LINES: usize = 40;
+const BY_AGENT: &str = "agent";
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Fields {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	category: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	project_ids: Option<Vec<Uuid>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	tags: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	language: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	priority: Option<i16>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	status: Option<SupportTicketStatus>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	resolution: Option<SupportResolution>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	resolution_detail: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	agent_notes: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	snoozed_until: Option<DateTime<FixedOffset>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	snooze_release: Option<SnoozeRelease>
+}
+
+impl Fields {
+	fn notes_only(&self) -> bool {
+		self.category.is_none()
+			&& self.project_ids.is_none()
+			&& self.tags.is_none()
+			&& self.language.is_none()
+			&& self.priority.is_none()
+			&& self.status.is_none()
+			&& self.resolution.is_none()
+			&& self.resolution_detail.is_none()
+			&& self.snoozed_until.is_none()
+			&& self.snooze_release.is_none()
+	}
+
+	fn finishes_check(&self) -> bool {
+		self.category.is_none()
+			&& self.project_ids.is_none()
+			&& self.tags.is_none()
+			&& self.language.is_none()
+			&& self.priority.is_none()
+			&& !self.snoozing()
+			&& matches!(
+				self.status,
+				Some(SupportTicketStatus::Resolved | SupportTicketStatus::OnHold)
+			)
+	}
+
+	fn without_notes(&self) -> Self {
+		Self {
+			agent_notes: None,
+			..self.clone()
+		}
+	}
+
+	fn snoozing(&self) -> bool {
+		self.snoozed_until.is_some() || self.snooze_release.is_some()
+	}
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct AgentUpdate {
+	turn_id: Uuid,
+	#[serde(flatten)]
+	fields: Fields
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct Updated {
+	status: SupportTicketStatus,
+	drafted: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	waiting: Option<&'static str>
+}
+
+pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
+	op.id("updateSupportAgentTicket")
+		.summary("Change the ticket's fields as the agent")
+		.description(
+			"`priority` can only be raised. `status` is `pending`, `on_hold` or \
+			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, or puts \
+			 back a ticket the Solved check took off hold. `resolved` needs a \
+			 `resolution`: `fixed`, `answered`, `user_error`, `third_party_mod` (with \
+			 `resolution_detail`), `player_setup`, `self_resolved`, `bug_filed` (with a \
+			 filed linked issue), and `not_support`, `unsupported` or `wont_fix` only \
+			 after a reply that used a macro setting them (or `wont_fix` when a linked \
+			 issue closed as not planned). A ticket tagged `workaround` resolves only \
+			 as `bug_filed` (`422 workaround`). `self_resolved` needs a player message \
+			 this turn covers (`422 not_confirmed`). `agent_notes` is at most 40 lines. \
+			 While gathering info only `agent_notes` is allowed (`409 gathering_only`). \
+			 On a ticket a person owns, a Solved check may only resolve it or put it \
+			 back on hold, with `agent_notes` (`409 not_agent_owned` otherwise). In \
+			 shadow and draft modes the other fields wait with the turn's draft, and \
+			 `409 reply_first` until the turn has one. In `send` mode, when the turn's \
+			 reply is held for link approval, the other fields wait with it and apply \
+			 once it goes out (`waiting: link_approval`); they're dropped with it if it \
+			 never does, and if one stops passing these checks before then, only that \
+			 change is dropped. Once the turn's reply is dropped or discarded, the turn \
+			 can only change `agent_notes` (`409 reply_discarded`). `409 turn_stale` \
+			 when the turn no longer holds the ticket."
+		)
+		.tag("support-agent")
+}
+
+fn agent_resolution(resolution: SupportResolution) -> bool {
+	matches!(
+		resolution,
+		SupportResolution::Fixed
+			| SupportResolution::Answered
+			| SupportResolution::UserError
+			| SupportResolution::ThirdPartyMod
+			| SupportResolution::PlayerSetup
+			| SupportResolution::SelfResolved
+			| SupportResolution::BugFiled
+			| SupportResolution::NotSupport
+			| SupportResolution::Unsupported
+			| SupportResolution::WontFix
+	)
+}
+
+fn macro_only(resolution: SupportResolution) -> bool {
+	matches!(
+		resolution,
+		SupportResolution::NotSupport
+			| SupportResolution::Unsupported
+			| SupportResolution::WontFix
+	)
+}
+
+fn note_lines(notes: &str) -> usize { notes.lines().count() }
+
+fn check(settings: &Settings, fields: &mut Fields) -> SupportResult<()> {
+	if let Some(category) = &fields.category
+		&& !settings.support.categories.contains(category)
+	{
+		return Err(SupportError::invalid(format!(
+			"Unknown category {category}"
+		)));
+	}
+	if let Some(priority) = fields.priority
+		&& !(0..=1).contains(&priority)
+	{
+		return Err(SupportError::invalid("priority is 0 (normal) or 1 (high)"));
+	}
+	if let Some(tags) = fields.tags.take() {
+		fields.tags = Some(clean_tags(tags)?);
+	}
+	if let Some(language) = fields.language.take() {
+		fields.language = clean_language(Some(language))?;
+	}
+	if let Some(status) = fields.status
+		&& !matches!(
+			status,
+			SupportTicketStatus::Pending
+				| SupportTicketStatus::OnHold
+				| SupportTicketStatus::Resolved
+		) {
+		return Err(SupportError::invalid(
+			"status can only be pending, on_hold or resolved"
+		));
+	}
+	fields.resolution_detail = fields
+		.resolution_detail
+		.take()
+		.map(|detail| detail.trim().to_owned())
+		.filter(|detail| !detail.is_empty());
+	match (fields.status, fields.resolution) {
+		(Some(SupportTicketStatus::Resolved), None) =>
+			return Err(SupportError::invalid(
+				"resolution is required to resolve a ticket"
+			)),
+		(status, Some(_)) if status != Some(SupportTicketStatus::Resolved) =>
+			return Err(SupportError::invalid("A resolution needs status resolved")),
+		_ => {}
+	}
+	if let Some(resolution) = fields.resolution {
+		if !agent_resolution(resolution) {
+			return Err(SupportError::invalid("The agent can't use that resolution"));
+		}
+		validate_resolution(resolution, fields.resolution_detail.as_deref())?;
+	}
+	if let Some(notes) = &fields.agent_notes {
+		if note_lines(notes) > MAX_NOTE_LINES {
+			return Err(SupportError::unprocessable(
+				"too_long",
+				"agent_notes is at most 40 lines"
+			));
+		}
+		if notes.chars().count() > settings.support.limits.max_message_chars {
+			return Err(SupportError::unprocessable(
+				"too_long",
+				"agent_notes is too long"
+			));
+		}
+	}
+	if fields.snoozed_until.is_some() && fields.snooze_release.is_some() {
+		return Err(SupportError::invalid(
+			"Snooze until a time or until a release, not both"
+		));
+	}
+	if fields
+		.snoozed_until
+		.is_some_and(|until| until <= Utc::now())
+	{
+		return Err(SupportError::invalid("snoozed_until must be in the future"));
+	}
+	if fields.snoozing()
+		&& fields
+			.status
+			.is_some_and(|status| status != SupportTicketStatus::OnHold)
+	{
+		return Err(SupportError::invalid("A snoozed ticket stays on hold"));
+	}
+	Ok(())
+}
+
+async fn macro_allows(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	resolution: SupportResolution
+) -> SupportResult<bool> {
+	let last = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
+		.filter(support_messages::Column::ToAgent.eq(false))
+		.filter(
+			support_messages::Column::Internal
+				.eq(false)
+				.or(support_messages::Column::DraftState.is_not_null())
+		)
+		.order_by_desc(support_messages::Column::Id)
+		.one(db)
+		.await?;
+	let Some(macro_id) = last.and_then(|message| message.macro_id) else {
+		return Ok(false);
+	};
+	let Some(found) = SupportMacros::find_by_id(macro_id).one(db).await? else {
+		return Ok(false);
+	};
+	let actions: MacroActions = serde_json::from_value(found.actions).unwrap_or_default();
+	Ok(actions.resolution == Some(resolution))
+}
+
+async fn player_wrote(db: &impl ConnectionTrait, ticket_id: Uuid) -> SupportResult<bool> {
+	let mut select = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::Internal.eq(false))
+		.filter(support_messages::Column::DeletedAt.is_null());
+	if let Some(since) = covered_since(db, ticket_id).await? {
+		select = select.filter(support_messages::Column::CreatedAt.gt(since));
+	}
+	Ok(select.count(db).await? > 0)
+}
+
+async fn closed_not_planned(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> SupportResult<bool> {
+	let linked = SupportTicketIssues::find()
+		.inner_join(SupportIssues)
+		.filter(support_ticket_issues::Column::TicketId.eq(ticket_id))
+		.filter(support_issues::Column::State.eq(SupportIssueState::ClosedNotPlanned))
+		.count(db)
+		.await?;
+	Ok(linked > 0)
+}
+
+async fn solve_check_took_off_hold(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> SupportResult<bool> {
+	if ticket.solve_check.is_none() {
+		return Ok(false);
+	}
+	let last = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket.id))
+		.filter(support_events::Column::Kind.eq("status"))
+		.order_by_desc(support_events::Column::Id)
+		.one(db)
+		.await?;
+	Ok(last.is_some_and(|event| {
+		event.data.get("from").and_then(Value::as_str) == Some("on_hold")
+	}))
+}
+
+async fn check_against(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	fields: &Fields
+) -> SupportResult<()> {
+	if let Some(priority) = fields.priority
+		&& priority < ticket.priority
+	{
+		return Err(SupportError::invalid("The agent can only raise priority"));
+	}
+	if let Some(ids) = &fields.project_ids {
+		let found = SupportProjects::find()
+			.filter(support_projects::Column::Id.is_in(ids.clone()))
+			.count(db)
+			.await?;
+		if found != ids.len() as u64 {
+			return Err(SupportError::invalid("Unknown project in project_ids"));
+		}
+	}
+	let moving = fields.status.filter(|status| *status != ticket.status);
+	if moving.is_some() && ticket.status == SupportTicketStatus::Resolved {
+		return Err(SupportError::conflict(
+			"resolved",
+			"The agent can't reopen a resolved ticket"
+		));
+	}
+	if (fields.snoozing() || moving.is_some())
+		&& ticket.status == SupportTicketStatus::Closed
+	{
+		return Err(SupportError::conflict("closed", "This ticket is closed"));
+	}
+	if moving == Some(SupportTicketStatus::OnHold)
+		&& !fields.snoozing()
+		&& !solve_check_took_off_hold(db, ticket).await?
+	{
+		return Err(SupportError::invalid(
+			"on_hold needs a snooze, or a ticket the Solved check took off hold"
+		));
+	}
+	let workaround = fields
+		.tags
+		.as_ref()
+		.unwrap_or(&ticket.tags)
+		.iter()
+		.any(|tag| tag == WORKAROUND);
+	if workaround
+		&& fields
+			.resolution
+			.is_some_and(|resolution| resolution != SupportResolution::BugFiled)
+	{
+		return Err(SupportError::unprocessable(
+			"workaround",
+			"A workaround on our bug isn't a fix: resolve it as bug_filed once the \
+			 issue is filed"
+		));
+	}
+	match fields.resolution {
+		Some(SupportResolution::BugFiled) if !has_filed_issue(db, ticket.id).await? =>
+			Err(SupportError::unprocessable(
+				"no_issue",
+				"Link a filed issue before resolving as bug filed"
+			)),
+		Some(SupportResolution::WontFix)
+			if !macro_allows(db, ticket.id, SupportResolution::WontFix).await?
+				&& !closed_not_planned(db, ticket.id).await? =>
+			Err(SupportError::invalid(
+				"wont_fix needs a macro reply that sets it, or an issue closed as not \
+				 planned"
+			)),
+		Some(resolution)
+			if resolution != SupportResolution::WontFix
+				&& macro_only(resolution)
+				&& !macro_allows(db, ticket.id, resolution).await? =>
+			Err(SupportError::invalid(
+				"That resolution needs a macro reply that sets it"
+			)),
+		_ => Ok(())
+	}
+}
+
+pub(super) struct Applied {
+	pub(super) ticket: support_tickets::Model,
+	pub(super) lines: Vec<support_messages::Model>
+}
+
+async fn release_target(
+	db: &impl ConnectionTrait,
+	release: &SnoozeRelease
+) -> SupportResult<SnoozeRelease> {
+	let target = releases::target(
+		db,
+		release.project_id,
+		release.mod_id.clone(),
+		&release.version
+	)
+	.await?;
+	Ok(SnoozeRelease {
+		project_id: target.project.id,
+		mod_id: target.mod_id,
+		version: target.version
+	})
+}
+
+async fn move_status(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	to: SupportTicketStatus
+) -> SupportResult<support_tickets::Model> {
+	let from = ticket.status;
+	if from == to {
+		return Ok(ticket);
+	}
+	let mut active: support_tickets::ActiveModel = ticket.into();
+	active.status = Set(to);
+	active.updated_at = Set(Utc::now().fixed_offset());
+	active.pending_since = Set(None);
+	active.reminded_at = Set(None);
+	active.greeting_hold_at = Set(None);
+	let moved = active.update(db).await?;
+	events::write(
+		db,
+		moved.id,
+		None,
+		"status",
+		json!({ "from": from, "to": to, "reason": BY_AGENT })
+	)
+	.await?;
+	Ok(moved)
+}
+
+pub(super) async fn apply(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	ticket: support_tickets::Model,
+	mut fields: Fields,
+	run_id: Option<Uuid>
+) -> SupportResult<Applied> {
+	check(settings, &mut fields)?;
+	check_against(db, &ticket, &fields).await?;
+	if let Some(release) = fields.snooze_release.take() {
+		fields.snooze_release = Some(release_target(db, &release).await?);
+	}
+	let now = Utc::now().fixed_offset();
+	let mut active: support_tickets::ActiveModel = ticket.clone().into();
+	let mut changed = false;
+	let by = json!({ "by": BY_AGENT, "run_id": run_id });
+	let write = |kind: &'static str, from: Value, to: Value| {
+		let mut data = json!({ "from": from, "to": to });
+		if let (Some(data), Some(by)) = (data.as_object_mut(), by.as_object()) {
+			data.extend(by.clone());
+		}
+		(kind, data)
+	};
+	let mut pending_events = Vec::new();
+	if let Some(category) = fields
+		.category
+		.clone()
+		.filter(|category| ticket.category.as_ref() != Some(category))
+	{
+		pending_events.push(write("category", json!(ticket.category), json!(category)));
+		active.category = Set(Some(category));
+		changed = true;
+	}
+	if let Some(ids) = fields
+		.project_ids
+		.clone()
+		.filter(|ids| *ids != ticket.project_ids)
+	{
+		pending_events.push(write("project", json!(ticket.project_ids), json!(ids)));
+		active.project_ids = Set(ids);
+		changed = true;
+	}
+	if let Some(tags) = fields.tags.clone().filter(|tags| *tags != ticket.tags) {
+		pending_events.push(write("tag", json!(ticket.tags), json!(tags)));
+		active.tags = Set(tags);
+		changed = true;
+	}
+	if let Some(language) = fields
+		.language
+		.clone()
+		.filter(|language| ticket.language.as_ref() != Some(language))
+	{
+		pending_events.push(write("language", json!(ticket.language), json!(language)));
+		active.language = Set(Some(language));
+		changed = true;
+	}
+	if let Some(priority) = fields
+		.priority
+		.filter(|priority| *priority > ticket.priority)
+	{
+		pending_events.push(write("priority", json!(ticket.priority), json!(priority)));
+		active.priority = Set(priority);
+		changed = true;
+	}
+	if let Some(notes) = &fields.agent_notes {
+		active.agent_notes = Set(Some(cipher.encrypt(notes.trim())));
+		active.agent_notes_updated_at = Set(Some(now));
+		changed = true;
+	}
+	if fields.snoozing() {
+		let until = fields.snoozed_until;
+		let release = fields.snooze_release.as_ref();
+		events::write(db, ticket.id, None, snooze::EVENT_KIND, {
+			let mut data = snooze::set_event(until, release);
+			if let Some(data) = data.as_object_mut() {
+				data.insert("by".to_owned(), json!(BY_AGENT));
+			}
+			data
+		})
+		.await?;
+		active.snoozed_until = Set(until);
+		active.snooze_release = Set(release.map(SnoozeRelease::stored));
+		changed = true;
+	}
+	for (kind, data) in pending_events {
+		events::write(db, ticket.id, None, kind, data).await?;
+	}
+	let mut ticket = if changed {
+		active.updated_at = Set(now);
+		active.update(db).await?
+	} else {
+		ticket
+	};
+	let target = if fields.snoozing() {
+		Some(SupportTicketStatus::OnHold)
+	} else {
+		fields.status
+	};
+	let mut lines = Vec::new();
+	match target {
+		Some(SupportTicketStatus::Resolved) => {
+			let resolution = fields.resolution.ok_or_else(|| {
+				SupportError::invalid("resolution is required to resolve a ticket")
+			})?;
+			if ticket.status != SupportTicketStatus::Resolved {
+				ticket = tickets::resolve(
+					db,
+					ticket,
+					resolution,
+					detail_for(resolution, fields.resolution_detail.clone()),
+					None,
+					BY_AGENT
+				)
+				.await?;
+				reviews::sample_resolved(db, &ticket).await?;
+				let contact = contacts::by_id(db, ticket.contact_id)
+					.await?
+					.ok_or(SupportError::NotFound)?;
+				let in_game = copy::persona_solved(persona::name(&ticket));
+				let on_discord = if resolution == SupportResolution::BugFiled {
+					copy::BUG_FILED_SOLVED
+				} else {
+					copy::MARKED_SOLVED
+				};
+				lines.push(messages::system_line(db, cipher, ticket.id, &in_game).await?);
+				discord::solved_line(db, cipher, &contact, &ticket, on_discord, true)
+					.await?;
+			}
+		}
+		Some(to) => {
+			ticket = move_status(db, ticket, to).await?;
+		}
+		None => {}
+	}
+	Ok(Applied { ticket, lines })
+}
+
+pub(super) async fn apply_queued(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	ticket: support_tickets::Model,
+	fields: Fields,
+	run_id: Option<Uuid>
+) -> SupportResult<Applied> {
+	let kept = still_valid(db, settings, &ticket, &fields).await;
+	if kept == Fields::default() {
+		return Ok(Applied {
+			ticket,
+			lines: Vec::new()
+		});
+	}
+	apply(db, cipher, settings, ticket, kept, run_id).await
+}
+
+async fn passes(
+	db: &impl ConnectionTrait,
+	settings: &Settings,
+	ticket: &support_tickets::Model,
+	fields: &Fields
+) -> bool {
+	let mut checked = fields.clone();
+	if check(settings, &mut checked).is_err()
+		|| check_against(db, ticket, &checked).await.is_err()
+	{
+		return false;
+	}
+	match &checked.snooze_release {
+		Some(release) => release_target(db, release).await.is_ok(),
+		None => true
+	}
+}
+
+async fn still_valid(
+	db: &impl ConnectionTrait,
+	settings: &Settings,
+	ticket: &support_tickets::Model,
+	fields: &Fields
+) -> Fields {
+	let groups: [fn(&mut Fields, &Fields); 7] = [
+		|to, from| to.category = from.category.clone(),
+		|to, from| to.project_ids = from.project_ids.clone(),
+		|to, from| to.tags = from.tags.clone(),
+		|to, from| to.language = from.language.clone(),
+		|to, from| to.priority = from.priority,
+		|to, from| {
+			to.status = from.status;
+			to.resolution = from.resolution;
+			to.resolution_detail = from.resolution_detail.clone();
+			to.snoozed_until = from.snoozed_until;
+			to.snooze_release = from.snooze_release.clone();
+		},
+		|to, from| to.agent_notes = from.agent_notes.clone()
+	];
+	let mut kept = Fields::default();
+	for group in groups {
+		let mut candidate = kept.clone();
+		group(&mut candidate, fields);
+		if candidate != kept && passes(db, settings, ticket, &candidate).await {
+			kept = candidate;
+		}
+	}
+	kept
+}
+
+async fn held_reply(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	since: DateTime<FixedOffset>
+) -> SupportResult<Option<support_messages::Model>> {
+	Ok(SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
+		.filter(support_messages::Column::Delivery.eq(SupportMessageDelivery::Held))
+		.filter(support_messages::Column::DraftState.is_null())
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.filter(support_messages::Column::CreatedAt.gte(since))
+		.order_by_desc(support_messages::Column::Id)
+		.one(db)
+		.await?)
+}
+
+async fn reply_dropped(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	since: DateTime<FixedOffset>
+) -> SupportResult<bool> {
+	Ok(SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
+		.filter(support_messages::Column::ToAgent.eq(false))
+		.filter(support_messages::Column::Delivery.eq(SupportMessageDelivery::Dropped))
+		.filter(support_messages::Column::DraftState.is_null())
+		.filter(support_messages::Column::CreatedAt.gte(since))
+		.count(db)
+		.await?
+		> 0)
+}
+
+fn reply_discarded() -> SupportError {
+	SupportError::conflict(
+		"reply_discarded",
+		"This turn's reply was dropped, so only agent_notes can change now"
+	)
+}
+
+async fn wait_with(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	ticket: support_tickets::Model,
+	fields: &Fields,
+	message: &support_messages::Model,
+	run_id: Uuid
+) -> SupportResult<Applied> {
+	let mut later = fields.without_notes();
+	check_against(db, &ticket, &later).await?;
+	if let Some(release) = &later.snooze_release {
+		later.snooze_release = Some(release_target(db, release).await?);
+	}
+	let applied = if fields.agent_notes.is_some() {
+		let notes = Fields {
+			agent_notes: fields.agent_notes.clone(),
+			..Fields::default()
+		};
+		apply(db, cipher, settings, ticket, notes, Some(run_id)).await?
+	} else {
+		Applied {
+			ticket,
+			lines: Vec::new()
+		}
+	};
+	drafts::queue(db, message, json!({ "kind": ACTION, "fields": later })).await?;
+	Ok(applied)
+}
+
+pub(super) async fn put(
+	State(state): State<ApiState>,
+	caller: AgentCaller,
+	Path(path): Path<AgentTicketPath>,
+	Json(body): Json<AgentUpdate>
+) -> SupportResult<Json<Updated>> {
+	let cipher = state.support_runtime.cipher()?;
+	let settings = state.settings.get();
+	let mut fields = body.fields;
+	check(&settings, &mut fields)?;
+	let txn = state.database.begin().await?;
+	let held = hold_turn(&txn, &settings, path.id, body.turn_id).await?;
+	let ticket = held.ticket;
+	let checking = ticket.solve_check.is_some()
+		&& ticket.info_gathering_since.is_none()
+		&& fields.finishes_check();
+	if ticket.assignment != Some(SupportAssignment::Agent)
+		&& !fields.notes_only()
+		&& !checking
+	{
+		return Err(if ticket.info_gathering_since.is_some() {
+			gathering_only()
+		} else {
+			SupportError::conflict("not_agent_owned", "The agent doesn't own this ticket")
+		});
+	}
+	let mode = require_on(&settings, &ticket)?;
+	if fields.resolution == Some(SupportResolution::SelfResolved)
+		&& !player_wrote(&txn, ticket.id).await?
+	{
+		return Err(SupportError::unprocessable(
+			"not_confirmed",
+			"self_resolved needs the player to say the problem stopped. Ask for a new \
+			 log instead."
+		));
+	}
+	let category_before = ticket.category.clone();
+	let projects_before = ticket.project_ids.clone();
+	let mut drafted = false;
+	let mut waiting = None;
+	let applied = if fields.notes_only() {
+		apply(&txn, cipher, &settings, ticket, fields, Some(caller.run_id)).await?
+	} else {
+		match drafts::act(&txn, mode, &held.turn).await? {
+			Act::Now => match held_reply(&txn, ticket.id, held.turn.started_at).await? {
+				Some(reply) => {
+					waiting = Some(LINK_APPROVAL);
+					wait_with(
+						&txn,
+						cipher,
+						&settings,
+						ticket,
+						&fields,
+						&reply,
+						caller.run_id
+					)
+					.await?
+				}
+				None => {
+					if reply_dropped(&txn, ticket.id, held.turn.started_at).await? {
+						return Err(reply_discarded());
+					}
+					apply(&txn, cipher, &settings, ticket, fields, Some(caller.run_id))
+						.await?
+				}
+			},
+			Act::Draft(draft) => {
+				drafted = true;
+				wait_with(
+					&txn,
+					cipher,
+					&settings,
+					ticket,
+					&fields,
+					&draft,
+					caller.run_id
+				)
+				.await?
+			}
+		}
+	};
+	txn.commit().await?;
+	let ticket = applied.ticket;
+	let runtime = &state.support_runtime;
+	runtime.stream().wake();
+	runtime.staff_events().ticket_updated(&ticket);
+	runtime
+		.staff_events()
+		.messages(&ticket, applied.lines.iter());
+	if !applied.lines.is_empty()
+		&& let Some(contact) = contacts::by_id(&state.database, ticket.contact_id).await?
+		&& let Some(user_id) = contact.user_id
+		&& let Some(user) = User::find_by_id(user_id).one(&state.database).await?
+	{
+		announce_messages(&state, &user, &ticket, applied.lines).await;
+		announce_ticket(&state, &user, &ticket).await;
+	}
+	if ticket.category != category_before || ticket.project_ids != projects_before {
+		fanout::release_if_off(&state, ticket.id).await;
+	}
+	Ok(Json(Updated {
+		status: ticket.status,
+		drafted,
+		waiting
+	}))
+}

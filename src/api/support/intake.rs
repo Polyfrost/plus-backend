@@ -1,6 +1,7 @@
 use chrono::{DateTime, FixedOffset};
 use entities::{
 	sea_orm_active_enums::{
+		SupportAssignment,
 		SupportAuthorKind,
 		SupportChannel,
 		SupportChoiceOutcome,
@@ -18,6 +19,7 @@ use uuid::Uuid;
 
 use crate::{
 	api::support::{
+		agent::triage::{Triage, triage},
 		choices,
 		copy,
 		discord,
@@ -177,6 +179,8 @@ pub(super) async fn land(
 					.await?;
 			let next = match ticket.status {
 				SupportTicketStatus::OnHold if ticket.incident_id.is_some() => None,
+				SupportTicketStatus::Pending if acknowledges_agent(&ticket, &message) =>
+					None,
 				_ => Some(SupportTicketStatus::Open)
 			};
 			let ticket = snooze::end_on_reply(db, ticket).await?;
@@ -184,6 +188,16 @@ pub(super) async fn land(
 			finish(db, context, added(ticket, row)).await
 		}
 	}
+}
+
+fn acknowledges_agent(
+	ticket: &support_tickets::Model,
+	message: &ContactMessage<'_>
+) -> bool {
+	ticket.assignment == Some(SupportAssignment::Agent)
+		&& ticket.greeting_hold_at.is_none()
+		&& ticket.solve_check.is_none()
+		&& triage(message.content, message.attachments) == Triage::Ack
 }
 
 fn added(ticket: support_tickets::Model, message: support_messages::Model) -> Added {

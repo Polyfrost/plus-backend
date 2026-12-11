@@ -78,7 +78,7 @@ use crate::{
 			held,
 			incidents,
 			messages,
-			player::announce_solved,
+			player::{announce_solved, announce_ticket},
 			realtime,
 			screening::{self, SCREENED},
 			settings::SupportAgentSettings,
@@ -630,6 +630,63 @@ async fn data_loss_answered(
 	Ok(data_loss_state(db, ticket_id).await? == Some(true))
 }
 
+async fn back_to_pending(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	started_at: DateTime<FixedOffset>
+) -> Result<Option<support_tickets::Model>, DbErr> {
+	if ticket.status != SupportTicketStatus::Open
+		|| ticket.assignment != Some(SupportAssignment::Agent)
+		|| ticket.solve_check.is_some()
+	{
+		return Ok(None);
+	}
+	let last = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket.id))
+		.filter(support_events::Column::Kind.eq("status"))
+		.order_by_desc(support_events::Column::Id)
+		.one(db)
+		.await?;
+	let reopened_by_reply = last.is_some_and(|event| {
+		event.created_at <= started_at
+			&& event.data["reason"] == "contact_reply"
+			&& event.data["from"] == json!(SupportTicketStatus::Pending)
+			&& event.data["to"] == json!(SupportTicketStatus::Open)
+	});
+	if !reopened_by_reply {
+		return Ok(None);
+	}
+	let newer = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.filter(support_messages::Column::CreatedAt.gt(started_at))
+		.count(db)
+		.await?;
+	if newer > 0 {
+		return Ok(None);
+	}
+	let now = Utc::now().fixed_offset();
+	let mut active: support_tickets::ActiveModel = ticket.into();
+	active.status = Set(SupportTicketStatus::Pending);
+	active.pending_since = Set(Some(now));
+	active.updated_at = Set(now);
+	let moved = active.update(db).await?;
+	events::write(
+		db,
+		moved.id,
+		None,
+		"status",
+		json!({
+			"from": SupportTicketStatus::Open,
+			"to": SupportTicketStatus::Pending,
+			"reason": "ack"
+		})
+	)
+	.await?;
+	Ok(Some(moved))
+}
+
 pub(super) async fn data_loss_pending(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid
@@ -1076,7 +1133,8 @@ pub(super) fn end_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Releases the ticket's turn lock and records the outcome, the highest model \
 			 tier the turn used and the prompt version. `ack` marks the messages the \
-			 turn covered as handled. A turn that covered the player's answer to a \
+			 turn covered as handled, and moves a ticket those messages took from \
+			 `pending` to `open` back to `pending`. A turn that covered the player's answer to a \
 			 Solved check ends the check (`solve_check` clears) unless its outcome is \
 			 `error`. An `error` outcome, or a turn longer than the lock, counts as a \
 			 failed turn and is saved as `error`: the second failed turn in a row on a \
@@ -1174,12 +1232,27 @@ pub(super) async fn end(
 		} else {
 			None
 		};
+		let acked = if handed.is_none() && outcome == SupportTurnOutcome::Ack {
+			let ticket = lock_ticket(&txn, path.id).await?;
+			back_to_pending(&txn, ticket, started_at).await?
+		} else {
+			None
+		};
 		txn.commit().await?;
 		if let Some(ticket) = ended {
 			state.support_runtime.staff_events().ticket_updated(&ticket);
 		}
 		if let Some(outcome) = &handed {
 			handoff::after(&state, outcome).await;
+		}
+		if let Some(ticket) = &acked {
+			state.support_runtime.staff_events().ticket_updated(ticket);
+			let contact = contacts::by_id(&state.database, ticket.contact_id).await?;
+			if let Some(user_id) = contact.and_then(|contact| contact.user_id)
+				&& let Some(user) = User::find_by_id(user_id).one(&state.database).await?
+			{
+				announce_ticket(&state, &user, ticket).await;
+			}
 		}
 	}
 	if failed {
