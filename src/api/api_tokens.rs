@@ -13,6 +13,9 @@ use crate::{
 
 pub(in crate::api) const TOKEN_HEADER: &str = "X-Api-Token";
 pub(in crate::api) const OPENAPI_SECURITY_NAME: &str = "API Token";
+pub(in crate::api) const SCOPE_SUPPORT_BRIDGE: &str = "support_bridge";
+pub(in crate::api) const SCOPE_SUPPORT_AGENT: &str = "support_agent";
+pub(in crate::api) const SCOPES: &[&str] = &[SCOPE_SUPPORT_BRIDGE, SCOPE_SUPPORT_AGENT];
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const CACHE_CAPACITY: u64 = 1024;
@@ -26,6 +29,13 @@ pub(in crate::api) struct ResolvedToken {
 	pub(in crate::api) label: String,
 	pub(in crate::api) exempt_prefixes: Vec<String>,
 	pub(in crate::api) permissions: u64,
+	pub(in crate::api) scopes: Vec<String>,
+}
+
+impl ResolvedToken {
+	pub(in crate::api) fn has_scope(&self, scope: &str) -> bool {
+		self.scopes.iter().any(|held| held == scope)
+	}
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +122,7 @@ impl ApiTokens {
 					label: token.label,
 					exempt_prefixes: token.exempt_prefixes,
 					permissions: token.permissions as u64,
+					scopes: token.scopes,
 				});
 				self.resolved.insert(hash, resolved.clone()).await;
 				Some(resolved)
@@ -165,6 +176,7 @@ mod tests {
 					label: "busy".to_owned(),
 					exempt_prefixes: vec!["/asset/".to_owned()],
 					permissions: 0,
+					scopes: Vec::new(),
 				}),
 			)
 			.await;
