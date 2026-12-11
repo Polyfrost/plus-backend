@@ -39,6 +39,20 @@ pub(in crate::api) async fn fetch_profile_by_username(
 	.await
 }
 
+/// Looks up the account with a UUID, or `None` if no account has it.
+pub(in crate::api) async fn fetch_profile_by_uuid(
+	client: &Client,
+	uuid: Uuid,
+) -> reqwest::Result<Option<MojangProfile>> {
+	let uuid = uuid.as_simple();
+	fetch_profile(
+		client,
+		&uuid.to_string(),
+		&format!("https://sessionserver.mojang.com/session/minecraft/profile/{uuid}"),
+	)
+	.await
+}
+
 /// Asks the cached Mowojang mirror for `key` (a username or UUID) and falls back
 /// to Mojang's rate-limited `mojang_url` when the mirror gives no usable answer.
 async fn fetch_profile(
