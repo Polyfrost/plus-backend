@@ -148,8 +148,17 @@ pub(super) struct AnswerView {
 	contact_id: Uuid,
 	contact_name: Option<String>,
 	outcome: SupportTestBuildOutcome,
+	previous_outcome: Option<SupportTestBuildOutcome>,
 	channel: SupportChannel,
 	updated_at: DateTime<FixedOffset>
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AskChannel {
+	Discord,
+	Launcher,
+	Game
 }
 
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -194,6 +203,9 @@ pub(super) struct TestBuildView {
 	created_at: DateTime<FixedOffset>,
 	expires_at: DateTime<FixedOffset>,
 	sent_at: Option<DateTime<FixedOffset>>,
+	ask_channel: Option<AskChannel>,
+	asks_at: Option<DateTime<FixedOffset>>,
+	asked_at: Option<DateTime<FixedOffset>>,
 	installs: Vec<InstallView>,
 	answers: Vec<AnswerView>,
 	results: BuildResults
@@ -244,7 +256,14 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 is when the fix version was last set. `answers` holds each player's \
 			 answer to \"Did the test build fix it?\", newest first, and `results` \
 			 counts them, with `no_answer` for players who downloaded or installed \
-			 the build, haven't removed it and haven't answered."
+			 the build, haven't removed it and haven't answered. `previous_outcome` is the answer a player changed \
+			 from, null if they never changed it. `ask_channel` is where the ticket's \
+			 player is asked: `discord` (the bot asks 24 hours after the first \
+			 download), `launcher` or `game` (the build's card). `asks_at` is when \
+			 Discord will ask, null once asked or when it won't. `asked_at` is when \
+			 Discord asked or the answer came in. For `launcher` and `game` it's when \
+			 the card started asking, at the first install report or page download, \
+			 and null before that."
 		)
 		.tag("support")
 }
@@ -400,6 +419,7 @@ async fn views(
 	let uploaders =
 		user_names(db, builds.iter().filter_map(|build| build.uploaded_by)).await?;
 	let answer_rows = outcomes::rows_of(db, &build_ids).await?;
+	let asks = outcomes::asks_of(db, &build_ids).await?;
 	let rows = SupportTestBuildInstalls::find()
 		.filter(support_test_build_installs::Column::TestBuildId.is_in(build_ids))
 		.order_by_desc(support_test_build_installs::Column::UpdatedAt)
@@ -430,6 +450,13 @@ async fn views(
 	let mut installs: HashMap<Uuid, Vec<InstallView>> = HashMap::new();
 	let mut holders: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
 	let mut seen: HashSet<(Uuid, Uuid, Option<String>)> = HashSet::new();
+	let mut reached_at: HashMap<Uuid, DateTime<FixedOffset>> = HashMap::new();
+	for row in &rows {
+		reached_at
+			.entry(row.test_build_id)
+			.and_modify(|at| *at = (*at).min(row.updated_at))
+			.or_insert(row.updated_at);
+	}
 	for row in rows {
 		if !seen.insert((row.test_build_id, row.contact_id, row.instance_id.clone())) {
 			continue;
@@ -462,6 +489,7 @@ async fn views(
 				contact_name: contact_names.get(&row.contact_id).cloned(),
 				contact_id: row.contact_id,
 				outcome: row.outcome,
+				previous_outcome: row.previous_outcome,
 				channel: row.channel,
 				updated_at: row.updated_at
 			});
@@ -471,6 +499,37 @@ async fn views(
 		.map(|build| {
 			let ticket = tickets.get(&build.ticket_id);
 			let player = ticket.and_then(|ticket| players.get(&ticket.contact_id));
+			let ask_channel = ticket.filter(|_| build.sent_at.is_some()).map(|ticket| {
+				if ticket.slot.is_some()
+					&& player.is_some_and(|contact| contact.discord_user_id.is_some())
+				{
+					AskChannel::Discord
+				} else if ticket.source == SupportChannel::Ingame {
+					AskChannel::Game
+				} else {
+					AskChannel::Launcher
+				}
+			});
+			let ask = asks.get(&build.id);
+			let player_answered = player.is_some_and(|contact| {
+				answers.get(&build.id).is_some_and(|rows| {
+					rows.iter().any(|answer| answer.contact_id == contact.id)
+				})
+			});
+			let (asks_at, asked_at) = match ask_channel {
+				Some(AskChannel::Discord) => (
+					ask.filter(|ask| {
+						ask.asked_at.is_none()
+							&& !build.bad
+							&& build.released_at.is_none()
+							&& !player_answered
+					})
+					.map(|ask| ask.first_downloaded_at + outcomes::ASK_AFTER),
+					ask.and_then(|ask| ask.asked_at)
+				),
+				Some(_) => (None, reached_at.get(&build.id).copied()),
+				None => (None, None)
+			};
 			let last_word = match (build.sent_at, last_messages.get(&build.ticket_id)) {
 				(Some(sent), Some(row)) if row.created_at >= sent =>
 					cipher.decrypt(&row.content).ok().map(|text| LastWord {
@@ -519,7 +578,10 @@ async fn views(
 				released_at: build.released_at,
 				created_at: build.created_at,
 				expires_at: build.expires_at,
-				sent_at: build.sent_at
+				sent_at: build.sent_at,
+				ask_channel,
+				asks_at,
+				asked_at
 			}
 		})
 		.collect())

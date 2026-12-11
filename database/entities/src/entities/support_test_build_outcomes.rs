@@ -13,7 +13,8 @@ pub struct Model {
 	pub outcome: SupportTestBuildOutcome,
 	pub channel: SupportChannel,
 	pub created_at: DateTimeWithTimeZone,
-	pub updated_at: DateTimeWithTimeZone
+	pub updated_at: DateTimeWithTimeZone,
+	pub previous_outcome: Option<SupportTestBuildOutcome>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

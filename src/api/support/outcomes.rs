@@ -89,7 +89,7 @@ use crate::{
 
 const BUTTON_PREFIX: &str = "tbo";
 const WAKE_REASON: &str = "test_build_outcome";
-const ASK_AFTER: TimeDelta = TimeDelta::hours(24);
+pub(super) const ASK_AFTER: TimeDelta = TimeDelta::hours(24);
 const ASK_EVERY: Duration = Duration::from_secs(5 * 60);
 const ASK_BATCH: u64 = 100;
 const QUESTION: &str = "Did the test build fix it?";
@@ -238,6 +238,22 @@ pub(super) async fn rows_of(
 		.order_by_desc(support_test_build_outcomes::Column::UpdatedAt)
 		.all(db)
 		.await
+}
+
+pub(super) async fn asks_of(
+	db: &impl ConnectionTrait,
+	build_ids: &[Uuid]
+) -> Result<HashMap<Uuid, support_test_build_asks::Model>, DbErr> {
+	if build_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	Ok(SupportTestBuildAsks::find()
+		.filter(support_test_build_asks::Column::TestBuildId.is_in(build_ids.to_vec()))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|row| (row.test_build_id, row))
+		.collect())
 }
 
 pub(super) async fn move_contact(
@@ -470,6 +486,7 @@ pub(super) async fn answer(
 	match previous {
 		Some(row) => {
 			let mut active: support_test_build_outcomes::ActiveModel = row.into();
+			active.previous_outcome = Set(previous_outcome);
 			active.outcome = Set(outcome);
 			active.channel = Set(channel);
 			active.ticket_id = Set(ticket.id);
@@ -484,7 +501,8 @@ pub(super) async fn answer(
 				outcome: Set(outcome),
 				channel: Set(channel),
 				created_at: Set(now),
-				updated_at: Set(now)
+				updated_at: Set(now),
+				previous_outcome: Set(None)
 			})
 			.exec_without_returning(db)
 			.await?;
