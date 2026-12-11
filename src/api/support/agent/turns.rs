@@ -922,7 +922,8 @@ async fn screening_failed(
 		failed: Set(true),
 		replied: Set(false),
 		screening_error: Set(true),
-		canary_id: Set(None)
+		canary_id: Set(None),
+		main_model: Set(None)
 	})
 	.exec_without_returning(&txn)
 	.await?;
@@ -1102,7 +1103,8 @@ pub(super) async fn start(
 		failed: Set(false),
 		replied: Set(false),
 		screening_error: Set(false),
-		canary_id: Set(assigned.canary_id)
+		canary_id: Set(assigned.canary_id),
+		main_model: Set(None)
 	})
 	.exec_without_returning(&txn)
 	.await?;
@@ -1163,6 +1165,8 @@ pub(super) async fn start(
 pub(super) struct EndTurn {
 	outcome: SupportTurnOutcome,
 	model: Option<String>,
+	#[serde(default)]
+	main_model: Option<String>,
 	prompt_version: Option<String>,
 	#[serde(default)]
 	screening_error: bool
@@ -1173,7 +1177,10 @@ pub(super) fn end_doc(op: TransformOperation) -> TransformOperation {
 		.summary("End a turn")
 		.description(
 			"Releases the ticket's turn lock and records the outcome, the highest model \
-			 tier the turn used and the prompt version. `ack` marks the messages the \
+			 tier the turn used, `main_model` (the model that actually ran the turn, \
+			 optional) and the prompt version. A canary turn counts toward the \
+			 canary's numbers only when `main_model` matches the canary's model, or \
+			 when it's left out. `ack` marks the messages the \
 			 turn covered as handled, and moves a ticket those messages took from \
 			 `pending` to `open` back to `pending`. A turn that covered the player's answer to a \
 			 Solved check ends the check (`solve_check` clears) unless its outcome is \
@@ -1208,6 +1215,7 @@ pub(super) async fn end(
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	let model = label(body.model)?;
+	let main_model = label(body.main_model)?;
 	let prompt_version = label(body.prompt_version)?;
 	let now = Utc::now().fixed_offset();
 	let txn = state.database.begin().await?;
@@ -1236,6 +1244,7 @@ pub(super) async fn end(
 	active.ended_at = Set(Some(now));
 	active.outcome = Set(Some(outcome));
 	active.model = Set(model);
+	active.main_model = Set(main_model);
 	active.prompt_version = Set(prompt_version);
 	active.failed = Set(failed);
 	active.screening_error = Set(screening_error);

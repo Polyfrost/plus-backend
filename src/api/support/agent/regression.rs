@@ -816,6 +816,16 @@ pub(super) async fn export(
 		.into_response())
 }
 
+pub(super) async fn current_ids(db: &impl ConnectionTrait) -> Result<Vec<Uuid>, DbErr> {
+	SupportRegressionCases::find()
+		.select_only()
+		.column(support_regression_cases::Column::Id)
+		.filter(unexpired())
+		.into_tuple()
+		.all(db)
+		.await
+}
+
 pub(in crate::api) fn opened(
 	cipher: &MessageCipher,
 	case: &support_regression_cases::Model

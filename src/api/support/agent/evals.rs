@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+	collections::{BTreeMap, HashSet},
+	sync::Arc
+};
 
 use aide::{
 	generate::GenContext,
@@ -41,6 +44,7 @@ const MAX_URL: usize = 2_000;
 const MAX_MODELS: usize = 10;
 const MAX_ROWS: usize = 500;
 const MAX_CRITERIA: usize = 20;
+const MAX_CASE_IDS: usize = 10_000;
 
 pub(in crate::api) struct EvalCaller {
 	run_id: Uuid,
@@ -106,6 +110,10 @@ struct Details {
 	#[serde(default)]
 	models: Vec<String>,
 	#[serde(default)]
+	main_model: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	baseline_model: Option<String>,
+	#[serde(default)]
 	dataset_tickets: Option<u32>,
 	#[serde(default)]
 	graded: Option<u32>,
@@ -126,7 +134,9 @@ struct Details {
 	#[serde(default)]
 	by_tier: Vec<TierScore>,
 	#[serde(default)]
-	criteria: BTreeMap<String, Option<f64>>
+	criteria: BTreeMap<String, Option<f64>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	regression_case_ids: Option<Vec<Uuid>>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -135,6 +145,8 @@ pub(super) struct EvalRunBody {
 	prompt_version: String,
 	#[serde(default)]
 	models: Vec<String>,
+	main_model: Option<String>,
+	baseline_model: Option<String>,
 	ran_by: Option<String>,
 	dataset_tickets: Option<u32>,
 	tickets: u32,
@@ -155,7 +167,9 @@ pub(super) struct EvalRunBody {
 	#[serde(default)]
 	by_tier: Vec<TierScore>,
 	#[serde(default)]
-	criteria: BTreeMap<String, Option<f64>>
+	criteria: BTreeMap<String, Option<f64>>,
+	#[serde(default)]
+	regression_case_ids: Option<Vec<Uuid>>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -171,9 +185,16 @@ pub(super) fn record_doc(op: TransformOperation) -> TransformOperation {
 			"Stores the summary of one replay eval run: `pre_launch` for the run before \
 			 launch, `regression` for a run that gates a prompt, model, tool or \
 			 guardrail change. `passed` is false when the run scored lower than \
-			 `baseline_version`. Scores and shares are 0 to 1. Works while the agent is \
-			 off, so the eval can run before launch. The latest runs show in the \
-			 rollout view."
+			 `baseline_version`. `main_model` is the model the replay ran as its main \
+			 model; a canary only counts runs whose `main_model` matches its model. \
+			 `baseline_model` is the main model the `baseline_version` run used; a \
+			 canary only counts runs whose `baseline_model` matches the live model \
+			 (Sonnet when none is set). \
+			 `regression_case_ids` lists the regression set cases the run replayed (the \
+			 `id`s from the export); a canary only counts a run that replayed every \
+			 current case. \
+			 Scores and shares are 0 to 1. Works while the agent is off, so the eval \
+			 can run before launch. The latest runs show in the rollout view."
 		)
 		.tag("support-agent")
 }
@@ -220,6 +241,12 @@ fn validate(body: &EvalRunBody) -> SupportResult<()> {
 	for model in &body.models {
 		short_text("models", model, MAX_TEXT)?;
 	}
+	if let Some(model) = &body.main_model {
+		short_text("main_model", model, MAX_TEXT)?;
+	}
+	if let Some(model) = &body.baseline_model {
+		short_text("baseline_model", model, MAX_TEXT)?;
+	}
 	if let Some(url) = &body.results_url
 		&& (url.chars().count() > MAX_URL
 			|| !(url.starts_with("https://") || url.starts_with("http://")))
@@ -246,6 +273,15 @@ fn validate(body: &EvalRunBody) -> SupportResult<()> {
 		short_text("by_tier.model", &row.model, MAX_TEXT)?;
 		short_text("by_tier.category", &row.category, MAX_TEXT)?;
 		share("by_tier.correct", row.correct)?;
+	}
+	if body
+		.regression_case_ids
+		.as_ref()
+		.is_some_and(|ids| ids.len() > MAX_CASE_IDS)
+	{
+		return Err(SupportError::invalid(
+			"regression_case_ids has at most 10,000 entries"
+		));
 	}
 	if body.criteria.len() > MAX_CRITERIA {
 		return Err(SupportError::invalid("criteria has at most 20 entries"));
@@ -275,6 +311,8 @@ pub(super) async fn record(
 			.iter()
 			.map(|model| model.trim().to_owned())
 			.collect(),
+		main_model: trimmed(body.main_model),
+		baseline_model: trimmed(body.baseline_model),
 		dataset_tickets: body.dataset_tickets,
 		graded: body.graded,
 		correct: body.correct,
@@ -285,7 +323,8 @@ pub(super) async fn record(
 		cost_per_resolution_usd: body.cost_per_resolution_usd,
 		by_category: body.by_category,
 		by_tier: body.by_tier,
-		criteria: body.criteria
+		criteria: body.criteria,
+		regression_case_ids: body.regression_case_ids
 	};
 	let summary = serde_json::to_value(&details)
 		.map_err(|error| SupportError::internal(error.to_string()))?;
@@ -371,6 +410,15 @@ pub(in crate::api) struct RegressionRuns {
 
 fn details(run: &support_eval_runs::Model) -> Details {
 	serde_json::from_value(run.summary.clone()).unwrap_or_default()
+}
+
+pub(super) fn missing_cases(run: &support_eval_runs::Model, current: &[Uuid]) -> usize {
+	let replayed: HashSet<Uuid> = details(run)
+		.regression_case_ids
+		.unwrap_or_default()
+		.into_iter()
+		.collect();
+	current.iter().filter(|id| !replayed.contains(id)).count()
 }
 
 fn pre_launch(run: support_eval_runs::Model) -> PreLaunchEval {

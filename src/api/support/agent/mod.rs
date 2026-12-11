@@ -346,6 +346,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				.delete_with(canary::delete, canary::delete_doc)
 		)
 		.api_route(
+			"/admin/support/agent/canary/options",
+			get_with(canary::options, canary::options_doc)
+		)
+		.api_route(
 			"/admin/support/agent/canary/promote",
 			post_with(canary::promote, canary::promote_doc)
 		)
