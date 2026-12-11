@@ -166,6 +166,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			get_with(crashes::list, crashes::list_doc)
 		)
 		.api_route(
+			"/admin/support/crashes/{fingerprint}",
+			get_with(crashes::get, crashes::get_doc)
+		)
+		.api_route(
 			"/admin/support/crashes/{fingerprint}/link",
 			post_with(crashes::link, crashes::link_doc)
 		)
