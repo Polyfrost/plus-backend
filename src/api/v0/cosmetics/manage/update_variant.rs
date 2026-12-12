@@ -99,6 +99,8 @@ struct UpdateVariantRequest {
 		deserialize_with = "serde_with::rust::double_option::deserialize"
 	)]
 	variant_key: Option<Option<String>>,
+	/// When set, whether the player's aura colour tints this variant.
+	tintable: Option<bool>,
 	/// When set, replaces the body slots this variant may be equipped in.
 	/// Players equipping it in a removed slot are unequipped.
 	slots: Option<Vec<BodySlot>>,
@@ -290,6 +292,9 @@ async fn update(
 	if let Some(variant_key) = body.variant_key {
 		active.variant_key = Set(variant_key);
 	}
+	if let Some(tintable) = body.tintable {
+		active.tintable = Set(tintable);
+	}
 	if active.is_changed() {
 		active.update(&txn).await?;
 	}
@@ -321,6 +326,7 @@ mod tests {
 			model_variant: None,
 			variant_order: Some(2),
 			variant_key: key.map(|key| key.map(str::to_owned)),
+			tintable: None,
 			slots: None,
 		};
 		assert!(changes_set_matching(Some(4), &request(Some(Some("red")))));

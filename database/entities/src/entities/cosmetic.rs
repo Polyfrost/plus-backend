@@ -33,6 +33,7 @@ pub struct Model {
 	pub preview_asset_id: Option<i32>,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub variant_key: Option<String>,
+	pub tintable: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

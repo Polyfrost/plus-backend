@@ -123,6 +123,9 @@ pub(super) struct VariantInfo {
 	cover_url: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	variant_key: Option<String>,
+	/// Whether the player's aura colour tints this variant. False for art
+	/// whose own colours must show as drawn.
+	tintable: bool,
 	#[serde(flatten)]
 	cached_info: CachedAssetInfo,
 }
@@ -174,6 +177,7 @@ impl VariantInfo {
 			url: CachedAssetInfo::asset_url(asset, public_url),
 			cover_url: CachedAssetInfo::asset_url(cover_asset, public_url),
 			variant_key: value.variant_key.clone(),
+			tintable: value.tintable,
 			cached_info,
 		})
 	}
@@ -633,13 +637,14 @@ pub(crate) mod tests {
 			cover_asset_id: None,
 			preview_asset_id: None,
 			variant_key: None,
+			tintable: true,
 		}
 	}
 
 	fn row(id: i32, r#type: CosmeticType, group_id: Option<i32>, slot: BodySlot) -> (cosmetic::Model, Vec<BodySlot>, VariantInfo) {
 		let cached_info = CachedAssetInfo { hash: CachedAssetInfo::DEFAULT_HASH.to_string() };
 		let (name, allowed_slots) = (format!("Variant {id}"), vec![slot.clone()]);
-		let variant = VariantInfo { id, name, model: None, allowed_slots, url: None, cover_url: None, variant_key: None, cached_info };
+		let variant = VariantInfo { id, name, model: None, allowed_slots, url: None, cover_url: None, variant_key: None, tintable: true, cached_info };
 		(cosmetic::Model { group_id, ..cosmetic(id, r#type) }, vec![slot], variant)
 	}
 
