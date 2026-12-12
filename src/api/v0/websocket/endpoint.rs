@@ -34,6 +34,7 @@ use crate::api::{
 		PlayerRuntimeState, PlaytimeSession, RealtimeConnection, RealtimeState,
 		Supersession, effective_status, holds_game_connection, shows_badge,
 	},
+	support::{OpenedConnection, on_connection_closed, on_connection_opened},
 	v0::{
 		account::{AuthenticatedPlayer, ClientKind, TokenAccess},
 		bonuses::{self, Discovery, refresh_bonuses, rescan_bonuses},
@@ -257,7 +258,9 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 						 request-response model, but that may not always be true. \
 						 Pass `?act_as=<uuid>` to receive the packets of a player who \
 						 delegated their chats to you, without appearing as them. Needs a \
-						 dashboard session holding `ACT_AS_DELEGATE`.",
+						 dashboard session holding `ACT_AS_DELEGATE`. OneClient passes \
+						 `?client=launcher` on a player token; only those connections \
+						 count as the launcher for support packets.",
 					)
 					.tag("misc")
 					.response_with::<{ StatusCode::SWITCHING_PROTOCOLS.as_u16() }, (), _>(
@@ -606,6 +609,7 @@ async fn register_connection(
 	player: &entities::user::Model,
 	kind: ClientKind,
 	access: TokenAccess,
+	declared_launcher: bool,
 	tx: mpsc::UnboundedSender<ClientBoundPacket>,
 ) -> Result<ConnectionId, WebsocketError> {
 	let player_id = player.id;
@@ -679,6 +683,16 @@ async fn register_connection(
 	if is_first_connection {
 		crate::api::v1::party::on_player_online(state, owner).await;
 	}
+
+	on_connection_opened(state, OpenedConnection {
+		owner,
+		connection_id,
+		kind,
+		access,
+		declared_launcher,
+		first_game_connection: is_first_game_connection,
+	})
+	.await;
 
 	Ok(connection_id)
 }
@@ -853,6 +867,7 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 		departed,
 	)
 	.await;
+	on_connection_closed(state, connection_id, connection.owner, game_ended).await;
 
 	if !owner_still_connected {
 		let status_override = state
@@ -2603,6 +2618,7 @@ struct EndpointQuery {
 	/// Listen as a player who delegated their chats to the caller. Browsers
 	/// can't set `x-polyplus-act-as` on a websocket, so it goes here instead.
 	act_as: Option<Uuid>,
+	client: Option<String>,
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -2621,13 +2637,14 @@ async fn endpoint(
 		};
 	}
 
+	let declared_launcher = query.client.as_deref().is_some_and(|client| client.trim().eq_ignore_ascii_case("launcher"));
 	// Special Chat staff only watch for new messages; they send over HTTP.
 	let listen_only = access == TokenAccess::SpecialChat;
 	// Browsers send their token as the `bearer` subprotocol, and drop the
 	// connection unless the server picks it back.
 	limit_socket(ws).protocols(["bearer"]).on_upgrade(async move |mut socket| {
 		let (tx, mut rx) = mpsc::unbounded_channel();
-		let connection_id = match register_connection(&state, &player, kind, access, tx).await {
+		let connection_id = match register_connection(&state, &player, kind, access, declared_launcher, tx).await {
 			Ok(connection_id) => connection_id,
 			Err(error) => {
 				let _ = send_packet(&mut socket, error_packet(error, None)).await;

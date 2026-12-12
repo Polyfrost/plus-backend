@@ -50,6 +50,13 @@ pub(crate) mod perm {
 	/// Wearing any cosmetic, hidden ones included, without owning it. Never implied by
 	/// `ADMINISTRATOR`.
 	pub(crate) const EQUIP_ANY_COSMETIC: u64 = 1 << 16;
+	pub(crate) const VIEW_SUPPORT: u64 = 1 << 17;
+	pub(crate) const MANAGE_SUPPORT: u64 = 1 << 18;
+	pub(crate) const MANAGE_SUPPORT_RULES: u64 = 1 << 19;
+	pub(crate) const ASSIGN_SUPPORT: u64 = 1 << 20;
+	pub(crate) const SUPPORT_DEV: u64 = 1 << 21;
+	pub(crate) const SUPPORT_AGENT: u64 = 1 << 22;
+	pub(crate) const VIEW_REPORTS: u64 = 1 << 24;
 
 	/// Everything that works from the catalogue, which may therefore read it.
 	pub(crate) const CATALOG_READERS: u64 = MANAGE_STORE
@@ -220,7 +227,7 @@ fn denied(caller: &Caller) -> Response {
 
 /// Who is calling and every flag they hold. `required` only decides whether
 /// an API token may be used at all.
-async fn authenticate(
+pub(in crate::api) async fn authenticate(
 	parts: &mut Parts,
 	state: &ApiState,
 	required: u64,
@@ -289,6 +296,7 @@ impl<const P: u64> OperationInput for RequirePlayer<P> {
 		operation: &mut aide::openapi::Operation,
 	) {
 		Require::<P>::operation_input(ctx, operation);
+		operation.extensions.insert("x-player-only".into(), true.into());
 	}
 }
 

@@ -11,11 +11,11 @@ use axum::{
 	http::StatusCode,
 };
 use chrono::{DateTime, FixedOffset, Utc};
-use entities::sea_orm_active_enums::{GroupKind, SessionInviteStatus};
+use entities::sea_orm_active_enums::SessionInviteStatus;
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-	QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter,
+	QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -62,11 +62,6 @@ async fn require_not_blocked_by_members(
 	group: &entities::groups::Model,
 	player_id: i32,
 ) -> Result<(), GroupError> {
-	// Blocking the Support account must not lock a player out of support.
-	if group.kind == GroupKind::Support {
-		return Ok(());
-	}
-
 	let others = member_ids(state, group.id)
 		.await?
 		.into_iter()
@@ -276,16 +271,6 @@ pub(crate) async fn deliver(
 
 	let group_id = group.id;
 	let txn = state.database.begin().await?;
-	// The support bridge polls with an id cursor, so support message ids must
-	// become visible in id order or the cursor skips the late one.
-	// ponytail: one global lock for all support sends; shard it if support volume grows.
-	if group.kind == GroupKind::Support {
-		txn.execute(Statement::from_string(
-			txn.get_database_backend(),
-			"SELECT pg_advisory_xact_lock(hashtext('support_messages'))",
-		))
-		.await?;
-	}
 	let message = GroupMessages::insert(group_messages::ActiveModel {
 		group_id: Set(group_id),
 		sender_id: Set(sender.id),
@@ -400,10 +385,6 @@ async fn load_own_message(
 
 	if message.sender_id != sender_id {
 		return Err(GroupError::MessageForbidden);
-	}
-	// The support bridge only relays new messages, so changes would never reach staff.
-	if load_group(state, group_id).await?.kind == GroupKind::Support {
-		return Err(GroupError::SupportMessagesFinal);
 	}
 
 	Ok(message)

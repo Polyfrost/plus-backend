@@ -2,7 +2,7 @@ mod create;
 mod members;
 pub(crate) mod messages;
 
-pub(crate) use create::{GroupSummary, get_or_create_dm_group, summarize};
+pub(crate) use create::get_or_create_dm_group;
 
 use std::time::Duration;
 
@@ -190,10 +190,6 @@ pub enum GroupError {
 		"Party chat members follow the party, leave or kick through the party instead"
 	)]
 	PartyManaged,
-	#[error("The Support chat cannot be renamed, left or have members changed")]
-	SupportManaged,
-	#[error("Messages in the Support chat cannot be edited or deleted")]
-	SupportMessagesFinal,
 	#[error("That group is full")]
 	GroupFull,
 	#[error("That player is already a member of this group")]
@@ -234,8 +230,6 @@ impl IntoResponse for GroupError {
 				| Self::DmImmutable
 				| Self::SpecialChatImmutable
 				| Self::PartyManaged
-				| Self::SupportManaged
-				| Self::SupportMessagesFinal
 				| Self::GroupFull
 				| Self::AlreadyMember
 				| Self::NotSpecialChatGroup
@@ -334,9 +328,8 @@ pub(super) async fn member_ids(
 pub(super) fn member_cap(kind: &GroupKind) -> usize {
 	match kind {
 		GroupKind::Dm => MAX_DM_MEMBERS,
-		GroupKind::Group => MAX_GROUP_MEMBERS,
+		GroupKind::Group | GroupKind::Support => MAX_GROUP_MEMBERS,
 		GroupKind::Party => MAX_PARTY_GROUP_MEMBERS,
-		GroupKind::Support => MAX_GROUP_MEMBERS,
 	}
 }
 

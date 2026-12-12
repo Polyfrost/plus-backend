@@ -17,7 +17,6 @@ mod roles;
 mod settings;
 mod special_chat;
 mod store;
-mod support;
 mod subscriptions;
 mod tokens;
 
@@ -52,7 +51,6 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(dashboard::router())
 		.merge(special_chat::router())
 		.merge(store::router())
-		.merge(support::router())
 		.merge(subscriptions::router())
 		.merge(player_cosmetics::router())
 		.merge(pricing::router())
