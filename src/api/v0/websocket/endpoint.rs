@@ -58,6 +58,19 @@ use crate::api::{
 const MAX_PLAYERS_PER_REQUEST: usize = 64;
 const MAX_PLAYER_SUBSCRIPTIONS: usize = 512;
 const REAL_PLAYER_UUID_VERSION: usize = 4;
+const SOCKET_BUFFER_SIZE: usize = 8 * 1024;
+const MAX_SOCKET_WRITE_BUFFER: usize = 1024 * 1024;
+const MAX_SOCKET_MESSAGE: usize = 64 * 1024;
+
+/// tungstenite allocates the read buffer up front and fills it from the
+/// socket, so its 128 KiB default costs that much per connection.
+fn limit_socket(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+	ws.read_buffer_size(SOCKET_BUFFER_SIZE)
+		.write_buffer_size(SOCKET_BUFFER_SIZE)
+		.max_write_buffer_size(MAX_SOCKET_WRITE_BUFFER)
+		.max_message_size(MAX_SOCKET_MESSAGE)
+		.max_frame_size(MAX_SOCKET_MESSAGE)
+}
 
 fn enforce_max_players_per_request(players: &[Uuid]) -> Result<(), WebsocketError> {
 	if players.len() > MAX_PLAYERS_PER_REQUEST {
@@ -1356,7 +1369,7 @@ async fn send_to_connections_of(
 
 /// Takes revoked cosmetics off whoever has them equipped, both in the live
 /// state watchers see and in the database.
-pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Vec<i32>>) {
+pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Vec<i32>>) -> bool {
 	use entities::{player_equipped_cosmetic, prelude::*, user};
 	use sea_orm::Condition;
 
@@ -1419,6 +1432,7 @@ pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Ve
 		)
 	}
 	.await;
+	let saved = persisted.is_ok();
 	match persisted {
 		Ok(rows) => cleared.extend(rows),
 		Err(error) => warn!("Unable to unequip revoked cosmetics: {error}"),
@@ -1436,6 +1450,7 @@ pub(crate) async fn unequip_revoked(state: &ApiState, revoked: &HashMap<Uuid, Ve
 	drop(updates);
 
 	refresh_bonuses(state, revoked.keys().copied()).await;
+	saved
 }
 
 pub(crate) async fn change_allowed_slots<T, E>(
@@ -2610,7 +2625,7 @@ async fn endpoint(
 	let listen_only = access == TokenAccess::SpecialChat;
 	// Browsers send their token as the `bearer` subprotocol, and drop the
 	// connection unless the server picks it back.
-	ws.protocols(["bearer"]).on_upgrade(async move |mut socket| {
+	limit_socket(ws).protocols(["bearer"]).on_upgrade(async move |mut socket| {
 		let (tx, mut rx) = mpsc::unbounded_channel();
 		let connection_id = match register_connection(&state, &player, kind, access, tx).await {
 			Ok(connection_id) => connection_id,
@@ -2671,7 +2686,8 @@ async fn endpoint(
 
 /// Forwards `owner`'s packets and ignores anything sent; the delegate acts over HTTP.
 fn listen_as_delegate(state: ApiState, owner: Uuid, ws: WebSocketUpgrade) -> Response<Body> {
-	ws.protocols(["bearer"])
+	limit_socket(ws)
+		.protocols(["bearer"])
 		.on_upgrade(async move |mut socket| {
 			let (tx, mut rx) = mpsc::unbounded_channel();
 			let id = Uuid::new_v4();

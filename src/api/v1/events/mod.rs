@@ -1,9 +1,21 @@
 mod daily;
+mod gift_code_export;
+mod gift_code_groups;
+mod gift_code_redeem;
+mod gift_code_revoke;
+mod gift_codes;
 mod kinds;
 mod requirements;
 mod rewards;
 
-use std::collections::{HashMap, HashSet};
+pub(in crate::api) use gift_code_export::SKIPPED_HEADER as GIFT_CODES_SKIPPED_HEADER;
+pub(in crate::api) use gift_code_groups::resume_gift_code_generation;
+pub(in crate::api) use gift_code_revoke::spawn_revoke_sweeper as spawn_gift_code_revoke_sweeper;
+
+use std::{
+	collections::{HashMap, HashSet},
+	time::Duration,
+};
 
 use aide::{
 	OperationIo,
@@ -20,7 +32,7 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use entities::{event, event_claim, prelude::*};
+use entities::{event, event_claim, prelude::*, sea_orm_active_enums::TransactionProvider};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
@@ -65,6 +77,26 @@ pub enum EventError {
 	RequirementsNotMet,
 	#[error("Events can only be used in-game")]
 	NotInGame,
+	#[error("No gift code matches that")]
+	UnknownCode,
+	#[error("Another gift code already uses that code")]
+	CodeTaken,
+	#[error("That gift code has been fully redeemed")]
+	UsedUp,
+	#[error("No gift code group with that id exists")]
+	GroupNotFound,
+	#[error("Couldn't find enough unused codes, try a longer code length")]
+	OutOfCodes,
+	#[error("Use at least {0} random characters for this many codes")]
+	CodeTooShort(usize),
+	#[error("You already redeemed a code from this promotion")]
+	GroupLimit,
+	#[error("This group's codes are still being made. Export it once they're all ready")]
+	StillGenerating,
+	#[error("Rewards from these codes are still being taken back. Try again in a few minutes")]
+	StillRevoking,
+	#[error("Too many attempts, try again later")]
+	RateLimited(Duration),
 	#[error("Stored event is malformed: {0}")]
 	Malformed(#[from] JsonError),
 	#[error(transparent)]
@@ -80,12 +112,24 @@ impl IntoResponse for EventError {
 		let status = match self {
 			Self::Grant(error) => return error.into_response(),
 			Self::Coupon(error) => return error.into_response(),
-			Self::NotFound | Self::NoSlot => StatusCode::NOT_FOUND,
-			Self::Invalid(_) | Self::NotYetAvailable | Self::RequirementsNotMet => {
+			Self::NotFound | Self::NoSlot | Self::UnknownCode | Self::GroupNotFound => {
+				StatusCode::NOT_FOUND
+			}
+			Self::Invalid(_)
+			| Self::CodeTooShort(_)
+			| Self::NotYetAvailable
+			| Self::RequirementsNotMet => {
 				StatusCode::BAD_REQUEST
 			}
-			Self::Expired => StatusCode::GONE,
-			Self::AlreadyClaimed | Self::SlugTaken => StatusCode::CONFLICT,
+			Self::Expired | Self::UsedUp => StatusCode::GONE,
+			Self::AlreadyClaimed
+			| Self::SlugTaken
+			| Self::CodeTaken
+			| Self::OutOfCodes
+			| Self::GroupLimit
+			| Self::StillGenerating
+			| Self::StillRevoking => StatusCode::CONFLICT,
+			Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
 			Self::NotInGame => StatusCode::FORBIDDEN,
 			Self::Malformed(_) | Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 		};
@@ -171,6 +215,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/admin/events/{id}/claims", get_with(self::claims, self::claims_doc))
 		.api_route("/events", get_with(self::active, self::active_doc))
 		.api_route("/events/{id}/claim/{slot}", post_with(self::claim, self::claim_doc))
+		.merge(gift_codes::router())
+		.merge(gift_code_groups::router())
+		.merge(gift_code_export::router())
+		.merge(gift_code_redeem::router())
+		.merge(gift_code_revoke::router())
 }
 
 fn list_doc(op: TransformOperation) -> TransformOperation {
@@ -363,6 +412,7 @@ async fn active(
 		.map(|claim| Ok(((claim.event_id, claim.slot), from_value(claim.granted)?)))
 		.collect::<Result<_, EventError>>()?;
 
+	let mut lifetime = HashMap::new();
 	let mut views = Vec::with_capacity(events.len());
 	for event in events {
 		let config: EventConfig = from_value(event.config)?;
@@ -377,8 +427,14 @@ async fn active(
 			let window = (status == SlotStatus::Claimable).then_some((slot.opens_at, now));
 			slots.push(SlotView {
 				reward: (status != SlotStatus::Upcoming).then(|| slot.reward.clone()),
-				requirements: progress(&state.database, player.id, slot.requirements, window)
-					.await?,
+				requirements: progress(
+					&state.database,
+					player.id,
+					slot.requirements,
+					window,
+					&mut lifetime,
+				)
+				.await?,
 				slot: slot.key,
 				opens_at: slot.opens_at,
 				closes_at: slot.closes_at,
@@ -429,14 +485,15 @@ async fn claim(
 		SlotStatus::Claimable | SlotStatus::Claimed => {}
 	}
 	let window = Some((slot.opens_at, now));
-	let progress = progress(&state.database, player.id, slot.requirements, window).await?;
+	let progress =
+		progress(&state.database, player.id, slot.requirements, window, &mut HashMap::new()).await?;
 	if !progress.iter().all(|requirement| requirement.met) {
 		return Err(EventError::RequirementsNotMet);
 	}
 
 	let txn = state.database.begin().await?;
 	let metadata = json!({ "reason": "event", "event_id": id, "slot": key });
-	let granted = grant(&txn, &player, slot.reward, metadata).await?;
+	let granted = grant(&txn, &player, slot.reward, TransactionProvider::Event, metadata).await?;
 	EventClaim::insert(event_claim::ActiveModel {
 		event_id: Set(id),
 		user_id: Set(player.id),
@@ -466,6 +523,21 @@ fn view(event: event::Model) -> Result<EventView, EventError> {
 		ends_at: event.ends_at,
 		config: from_value(event.config)?,
 	})
+}
+
+/// Each slot that ever opens, by key, with its window cut to the event's.
+pub(super) fn slot_windows(
+	event: &event::Model,
+) -> Result<Vec<(String, DateTimeWithTimeZone, DateTimeWithTimeZone)>, JsonError> {
+	let config: EventConfig = from_value(event.config.clone())?;
+	Ok(config
+		.kind
+		.slots()
+		.into_iter()
+		.map(|slot| slot.within(event.starts_at, event.ends_at))
+		.filter(|slot| slot.ever_opens())
+		.map(|slot| (slot.key, slot.opens_at, slot.closes_at))
+		.collect())
 }
 
 fn slug_conflict(error: DbErr) -> EventError {

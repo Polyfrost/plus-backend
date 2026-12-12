@@ -179,6 +179,8 @@ pub enum GroupKind {
 	Group,
 	#[sea_orm(string_value = "party")]
 	Party,
+	#[sea_orm(string_value = "support")]
+	Support,
 }
 #[derive(
 	Debug,
@@ -279,6 +281,10 @@ pub enum TransactionProvider {
 	Paynow,
 	#[sea_orm(string_value = "polyfrost")]
 	Polyfrost,
+	#[sea_orm(string_value = "event")]
+	Event,
+	#[sea_orm(string_value = "gift_code")]
+	GiftCode,
 }
 #[derive(
 	Debug,

@@ -7,7 +7,7 @@ mod perf_regression;
 mod persistence;
 mod realtime;
 
-use std::{collections::HashSet, net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::IpAddr, ops::Deref, sync::Arc, time::Duration};
 
 use entities::prelude::*;
 use migrations::{Migrator, MigratorTrait};
@@ -24,7 +24,7 @@ use tracing::{info, warn};
 pub(in crate::api) use self::{
 	analytics_rollup::{ANALYTICS_DAILY_JOB, SESSION_LENGTH_BUCKETS},
 	instrumentation::Instrumentation,
-	perf_daily::ALL_VERSIONS,
+	perf_daily::{ALL_VERSIONS, UNCAPPED},
 	perf_regression::RETENTION_DAYS,
 	persistence::{
 		EquipmentPersistence, ParticleColorPersistence, PersistQueue, Supersession,
@@ -56,7 +56,8 @@ use crate::{
 	},
 	commands::ServeArgs,
 	paynow::PayNowClient,
-	utils::debounce::Debouncer,
+	store::pricing::RegionCache,
+	utils::{debounce::Debouncer, pending_codes::PendingCodes},
 };
 
 /// How long to wait for a free database connection before giving up.
@@ -97,6 +98,8 @@ const PLAY_RESPONSE_WINDOW: Duration = Duration::from_secs(60);
 const PLAY_RESPONSES_PER_WINDOW: u32 = 30;
 const HOSTED_JOIN_WINDOW: Duration = Duration::from_secs(60);
 const HOSTED_JOINS_PER_WINDOW: u32 = 10;
+const GIFT_CODE_WINDOW: Duration = Duration::from_secs(15 * 60);
+const GIFT_CODES_PER_WINDOW: u32 = 10;
 const SHARED_EMOTE_WINDOW: Duration = Duration::from_secs(60);
 const SHARED_EMOTES_PER_WINDOW: u32 = 20;
 const PING_WINDOW: Duration = Duration::from_secs(4);
@@ -115,7 +118,18 @@ const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = "PolyPlus Backend";
 
 #[derive(Debug, Clone)]
-pub(super) struct ApiState {
+pub(super) struct ApiState(Arc<ApiStateInner>);
+
+impl Deref for ApiState {
+	type Target = ApiStateInner;
+
+	fn deref(&self) -> &ApiStateInner {
+		&self.0
+	}
+}
+
+#[derive(Debug)]
+pub(super) struct ApiStateInner {
 	pub(super) paynow: PayNowApiState,
 	pub(super) database: DatabaseConnection,
 	pub(super) client: Client,
@@ -141,11 +155,12 @@ pub(super) struct ApiState {
 	pub(super) status_limit: RateLimiter<i32>,
 	pub(super) oidc_issuer: String,
 	pub(super) oidc_signing_key: Arc<OidcSigningKey>,
-	pub(super) oidc_codes: Cache<String, AuthorizationCode>,
+	pub(super) oidc_codes: PendingCodes<AuthorizationCode>,
 	pub(super) special_chat_targets: Vec<Uuid>,
 	pub(super) special_chat_auto_reply: Option<String>,
+	pub(super) support: Option<SupportConfig>,
 	pub(super) discord: Option<DiscordOAuth>,
-	pub(super) link_states: Cache<String, i32>,
+	pub(super) link_states: PendingCodes<i32>,
 	pub(super) link_failures: Cache<String, (i32, LinkFailure)>,
 	pub(super) oneclient_sync: Option<SyncStorage>,
 	pub(super) settings: SharedSettings,
@@ -161,6 +176,7 @@ pub(super) struct ApiState {
 	pub(super) play_together_limit: RateLimiter<i32>,
 	pub(super) play_response_limit: RateLimiter<i32>,
 	pub(super) hosted_join_limit: RateLimiter<i32>,
+	pub(super) gift_code_limit: RateLimiter<i32>,
 	pub(super) shared_emote_limit: RateLimiter<i32>,
 	pub(super) ping_limit: RateLimiter<i32>,
 	pub(super) ping_clear_limit: RateLimiter<i32>,
@@ -171,6 +187,21 @@ pub(super) struct ApiState {
 	pub(super) bonus_catalog: BonusCatalog,
 	pub(super) bonus_preview_limit: RateLimiter<i32>,
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
+	pub(super) pricing_regions: RegionCache,
+}
+
+#[derive(Clone)]
+pub(super) struct SupportConfig {
+	pub(super) account_uuid: Uuid,
+	pub(super) bridge_token: String,
+}
+
+impl std::fmt::Debug for SupportConfig {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("SupportConfig")
+			.field("account_uuid", &self.account_uuid)
+			.finish_non_exhaustive()
+	}
 }
 
 #[derive(Clone)]
@@ -223,7 +254,7 @@ impl ApiState {
 			perf_regression::spawn_profile_prune(database.clone(), storage.clone());
 		}
 
-		ApiState {
+		ApiState(Arc::new(ApiStateInner {
 			paynow: PayNowApiState::new(args),
 			client: build_http_client(),
 			asset_client: build_asset_client(),
@@ -278,9 +309,13 @@ impl ApiState {
 			oidc_codes: oidc::new_authorization_code_cache(),
 			special_chat_targets: args.special_chat_targets.clone(),
 			special_chat_auto_reply: args.special_chat_auto_reply.clone(),
+			support: args
+				.support_account_uuid
+				.zip(args.support_bridge_token.clone().filter(|token| !token.is_empty()))
+				.map(|(account_uuid, bridge_token)| SupportConfig { account_uuid, bridge_token }),
 			discord: DiscordOAuth::from_args(args),
 			link_states: links::new_link_state_cache(),
-			link_failures: links::new_link_state_cache(),
+			link_failures: links::new_link_failure_cache(),
 			oneclient_sync,
 			settings,
 			instrumentation,
@@ -331,6 +366,11 @@ impl ApiState {
 				HOSTED_JOINS_PER_WINDOW,
 				HOSTED_JOIN_WINDOW,
 			),
+			gift_code_limit: lockouts.limiter(
+				"gift_codes",
+				GIFT_CODES_PER_WINDOW,
+				GIFT_CODE_WINDOW,
+			),
 			shared_emote_limit: lockouts.limiter(
 				"shared_emotes",
 				SHARED_EMOTES_PER_WINDOW,
@@ -364,11 +404,12 @@ impl ApiState {
 				BONUS_PREVIEW_WINDOW,
 			),
 			color_slot_scans: Cache::builder().max_capacity(COLOR_SLOT_SCANS).build(),
+			pricing_regions: RegionCache::new(),
 			s3_public_url: args.s3_public_url.trim_end_matches('/').into(),
 			s3_bucket,
 			database,
 			catalog_updates,
-		}
+		}))
 	}
 
 	pub(super) async fn refresh_asset_cache(
@@ -419,6 +460,8 @@ async fn connect_database(database_url: &str) -> DatabaseConnection {
 
 		opts.acquire_timeout(DATABASE_ACQUIRE_TIMEOUT);
 		opts.max_connections(DATABASE_MAX_CONNECTIONS);
+		// sqlx already pings every connection as it returns to the pool.
+		opts.test_before_acquire(false);
 		opts.sqlx_logging(false);
 
 		opts
