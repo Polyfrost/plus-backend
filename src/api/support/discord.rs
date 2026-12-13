@@ -53,7 +53,7 @@ use crate::{
 		persona,
 		requests,
 		settings::{AgentMode, SupportSettings},
-		staff::replies::MESSAGE_DELETED
+		staff::replies::{MESSAGE_DELETED, PART}
 	},
 	utils::encryption::MessageCipher
 };
@@ -520,7 +520,11 @@ pub(super) async fn resend_missed(
 				message_id: row.message_id,
 				content: &content,
 				components,
-				extra: json!({ "resend": true, "via_slot": via_slot })
+				extra: json!({
+					"resend": true,
+					"via_slot": via_slot,
+					PART: row.payload.get(PART),
+				})
 			})
 			.await?;
 			let mut active: support_deliveries::ActiveModel = row.into();

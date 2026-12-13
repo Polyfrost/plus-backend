@@ -58,6 +58,7 @@ use crate::{
 			player::{SupportPlayer, announce_messages, announce_ticket},
 			releases::{self, fix_sent_filter, lock_ticket},
 			rules::{self, Facts, Mods, RuleMatch},
+			snooze,
 			solve_check,
 			staff::views::open_json,
 			tickets::{self, Release}
@@ -344,8 +345,7 @@ pub(in crate::api) async fn detach(
 	};
 	let previous = ticket.status;
 	let reopen = previous == SupportTicketStatus::OnHold
-		&& ticket.snoozed_until.is_none()
-		&& ticket.snooze_release.is_none();
+		&& !snooze::still_waiting(db, &ticket).await?;
 	let now = Utc::now().fixed_offset();
 	let unowned = ticket.assignment.is_none();
 	let person_owned = matches!(

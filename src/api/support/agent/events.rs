@@ -224,9 +224,12 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `info_gathering_since` set, `whisper` for whispers on agent-owned tickets, \
 			 `solve_check` with the player's `choice` when a player presses Solved and \
 			 the check starts, on any ticket, `wake` with `reason` (`hand_back`, \
-			 `category_pick`, `snooze_end`, `release`, `resume` or `discarded`) when \
-			 the agent gets a ticket, a snooze or staff pause ends, or staff discard \
-			 the agent's draft or held reply, and `incident_updated` with \
+			 `category_pick`, `snooze_end`, `release`, `resume`, `discarded`, \
+			 `test_build_outcome` or `audit`) when the agent gets a ticket, a snooze or \
+			 staff pause ends, staff discard the agent's draft or held reply, a test \
+			 build result reopens the ticket, or a quiet ticket the agent owns is due \
+			 its re-read (`audit`, once per `support_agent.audit_wake_hours` after two \
+			 hours with no message and no turn), and `incident_updated` with \
 			 `incident_id` and `action` (`join`, `detach`, `fixed`, `fix_sent`, \
 			 `update`) for agent-owned tickets in an incident, and `audit` with \
 			 `event_id` and `kind` when the daily audit finds a problem on an \

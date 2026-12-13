@@ -28,6 +28,7 @@ use crate::{
 		ApiState,
 		support::{
 			SupportResult,
+			agent::tracked,
 			contacts,
 			copy,
 			events,
@@ -142,6 +143,65 @@ pub(super) async fn end(
 		reopened: reopen,
 		wake
 	})
+}
+
+pub(super) async fn end_tracked(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket: support_tickets::Model,
+	key: &str,
+	reason: &'static str
+) -> Result<Ended, DbErr> {
+	let previous = ticket.status;
+	let reopen = previous == SupportTicketStatus::OnHold && ticket.incident_id.is_none();
+	let wake =
+		(ticket.assignment == Some(SupportAssignment::Agent)).then_some(WAKE_RELEASE);
+	let mut active: support_tickets::ActiveModel = ticket.into();
+	active.updated_at = Set(Utc::now().fixed_offset());
+	if reopen {
+		active.status = Set(SupportTicketStatus::Open);
+		active.pending_since = Set(None);
+		active.reminded_at = Set(None);
+		active.greeting_hold_at = Set(None);
+	}
+	let updated = active.update(db).await?;
+	let mut data = json!({ "action": "ended", "reason": reason, "key": key });
+	if let Some(wake) = wake {
+		data["wake"] = wake.into();
+	}
+	events::write(db, updated.id, None, EVENT_KIND, data).await?;
+	if reopen {
+		events::write(
+			db,
+			updated.id,
+			None,
+			"status",
+			json!({ "from": previous, "to": SupportTicketStatus::Open, "reason": "snooze_end", "key": key })
+		)
+		.await?;
+	}
+	let note = messages::system_note(
+		db,
+		cipher,
+		updated.id,
+		&copy::tracked_release_reached(key, reopen)
+	)
+	.await?;
+	Ok(Ended {
+		ticket: updated,
+		note,
+		reopened: reopen,
+		wake
+	})
+}
+
+pub(super) async fn still_waiting(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<bool, DbErr> {
+	Ok(ticket.snoozed_until.is_some()
+		|| ticket.snooze_release.is_some()
+		|| tracked::unfinished(db, ticket.id).await?.release_wait)
 }
 
 pub(super) async fn end_on_reply(

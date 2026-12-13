@@ -1,0 +1,1500 @@
+use std::collections::{HashMap, HashSet};
+
+use aide::transform::TransformOperation;
+use axum::{Json, extract::State};
+use chrono::{DateTime, FixedOffset, Utc};
+use entities::sea_orm_active_enums::{
+	SupportAssignment,
+	SupportIssueState,
+	SupportResolution
+};
+use schemars::JsonSchema;
+use sea_orm::{
+	ActiveEnum,
+	ConnectionTrait,
+	DbBackend,
+	DbErr,
+	FromQueryResult,
+	Statement,
+	TransactionTrait
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_value, json};
+use uuid::Uuid;
+
+use crate::{
+	api::{
+		ApiState,
+		support::{
+			SupportError,
+			SupportResult,
+			agent::{
+				AgentCaller,
+				turns::{gathering_only, hold_turn},
+				update::{check_issue_resolution, release_target}
+			},
+			events,
+			guardrails::{self, Problem},
+			redaction,
+			settings::SupportAgentSettings,
+			snooze::SnoozeRelease,
+			staff::tickets::{
+				check_staff_resolution,
+				detail_for,
+				has_filed_issue,
+				validate_resolution
+			}
+		}
+	},
+	utils::encryption::MessageCipher
+};
+
+const MAX_KEY_CHARS: usize = 80;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_PER_TICKET: usize = 20;
+const EVENT_KIND: &str = "tracked_issue";
+const SELECT: &str =
+	"SELECT t.id, t.key, t.title, t.state, t.resolution::text AS resolution, \
+	 t.resolution_detail, t.issue_id, t.snooze_release, t.created_at, t.updated_at, \
+	 t.done_at, i.repo, i.number, i.url, i.state::text AS issue_state FROM \
+	 support_tracked_issues t LEFT JOIN support_ticket_issues l ON l.ticket_id = \
+	 t.ticket_id AND l.issue_id = t.issue_id LEFT JOIN support_issues i ON i.id = \
+	 l.issue_id AND i.gone_at IS NULL WHERE t.ticket_id = $1 ORDER BY t.id";
+const UPSERT: &str =
+	"INSERT INTO support_tracked_issues (ticket_id, key, title, state, resolution, \
+	 resolution_detail, issue_id, snooze_release, done_at) VALUES ($1, $2, $3, $4, \
+	 CAST($5 AS support_resolution), $6, $7, $8, $9) ON CONFLICT (ticket_id, key) DO \
+	 UPDATE SET title = COALESCE(EXCLUDED.title, support_tracked_issues.title), state = \
+	 EXCLUDED.state, resolution = EXCLUDED.resolution, resolution_detail = \
+	 EXCLUDED.resolution_detail, issue_id = EXCLUDED.issue_id, snooze_release = \
+	 EXCLUDED.snooze_release, done_at = EXCLUDED.done_at, updated_at = now()";
+const ATTACH: &str = "INSERT INTO support_tracked_issues (ticket_id, key, issue_id) \
+                      SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM \
+                      support_tracked_issues WHERE ticket_id = $1 AND key = $2) OR \
+                      (SELECT count(*) FROM support_tracked_issues WHERE ticket_id = \
+                      $1) < $4 ON CONFLICT (ticket_id, key) DO UPDATE SET issue_id = \
+                      EXCLUDED.issue_id, updated_at = now()";
+const UNFINISHED: &str = "SELECT key, state, snooze_release IS NOT NULL AS release FROM \
+                          support_tracked_issues WHERE ticket_id = $1 AND state <> \
+                          'done' ORDER BY id";
+const LINKED: &str = "SELECT i.id FROM support_ticket_issues l JOIN support_issues i ON \
+                      i.id = l.issue_id WHERE l.ticket_id = $1 AND lower(i.repo) = \
+                      lower($2) AND i.number = $3";
+const RELEASE_WAITS: &str =
+	"SELECT t.id, t.ticket_id, t.snooze_release FROM support_tracked_issues t JOIN \
+	 support_tickets k ON k.id = t.ticket_id WHERE t.state = 'waiting_release' AND \
+	 t.snooze_release->>'project_id' = $1 AND k.status NOT IN ('resolved', 'closed')";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::api) enum TrackedState {
+	Open,
+	WaitingPlayer,
+	WaitingRelease,
+	Done
+}
+
+impl TrackedState {
+	fn as_str(self) -> &'static str {
+		match self {
+			Self::Open => "open",
+			Self::WaitingPlayer => "waiting_player",
+			Self::WaitingRelease => "waiting_release",
+			Self::Done => "done"
+		}
+	}
+
+	fn parse(text: &str) -> Self {
+		match text {
+			"waiting_player" => Self::WaitingPlayer,
+			"waiting_release" => Self::WaitingRelease,
+			"done" => Self::Done,
+			_ => Self::Open
+		}
+	}
+}
+
+#[derive(Debug, FromQueryResult)]
+struct Row {
+	id: i64,
+	key: String,
+	title: Option<String>,
+	state: String,
+	resolution: Option<SupportResolution>,
+	resolution_detail: Option<String>,
+	issue_id: Option<Uuid>,
+	snooze_release: Option<Value>,
+	created_at: DateTime<FixedOffset>,
+	updated_at: DateTime<FixedOffset>,
+	done_at: Option<DateTime<FixedOffset>>,
+	repo: Option<String>,
+	number: Option<i32>,
+	url: Option<String>,
+	issue_state: Option<String>
+}
+
+impl Row {
+	fn state(&self) -> TrackedState { TrackedState::parse(&self.state) }
+
+	fn release(&self) -> Option<SnoozeRelease> {
+		self.snooze_release
+			.clone()
+			.and_then(|value| from_value(value).ok())
+	}
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(in crate::api) struct TrackedLink {
+	issue_id: Uuid,
+	repo: String,
+	number: Option<i32>,
+	url: Option<String>,
+	state: Option<SupportIssueState>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(in crate::api) struct TrackedIssue {
+	key: String,
+	title: Option<String>,
+	state: TrackedState,
+	resolution: Option<SupportResolution>,
+	resolution_detail: Option<String>,
+	issue: Option<TrackedLink>,
+	snooze_release: Option<SnoozeRelease>,
+	created_at: DateTime<FixedOffset>,
+	updated_at: DateTime<FixedOffset>,
+	done_at: Option<DateTime<FixedOffset>>
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api) struct IssueRef {
+	repo: String,
+	number: i32
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(in crate::api) struct TrackedFields {
+	title: Option<String>,
+	state: Option<TrackedState>,
+	resolution: Option<SupportResolution>,
+	resolution_detail: Option<String>,
+	snooze_release: Option<SnoozeRelease>,
+	issue_ref: Option<IssueRef>
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct TrackedChange {
+	key: String,
+	#[serde(flatten)]
+	fields: TrackedFields
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TrackedUpsert {
+	ticket_id: Uuid,
+	turn_id: Uuid,
+	issues: Vec<TrackedChange>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(in crate::api) struct TrackedList {
+	pub(in crate::api) tracked_issues: Vec<TrackedIssue>
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::api) enum Actor {
+	Agent(Uuid),
+	Staff(i32)
+}
+
+impl Actor {
+	fn user(self) -> Option<i32> {
+		match self {
+			Self::Agent(_) => None,
+			Self::Staff(id) => Some(id)
+		}
+	}
+
+	fn stamp(self, mut data: Value) -> Value {
+		match self {
+			Self::Agent(run_id) => {
+				data["by"] = json!("agent");
+				data["run_id"] = json!(run_id);
+			}
+			Self::Staff(_) => data["by"] = json!("staff")
+		}
+		data
+	}
+}
+
+pub(in crate::api) struct Cleaned<'a> {
+	key: String,
+	title: Option<String>,
+	detail: Option<String>,
+	fields: &'a TrackedFields
+}
+
+#[derive(Debug, FromQueryResult)]
+struct Unfinished {
+	key: String,
+	state: String,
+	release: bool
+}
+
+pub(in crate::api) struct Open {
+	pub(in crate::api) open: Vec<String>,
+	pub(in crate::api) not_done: Vec<String>,
+	pub(in crate::api) release_wait: bool
+}
+
+#[derive(Debug, FromQueryResult)]
+struct IdRow {
+	id: Uuid
+}
+
+#[derive(Debug, FromQueryResult)]
+struct WaitRow {
+	id: i64,
+	ticket_id: Uuid,
+	snooze_release: Value
+}
+
+pub(in crate::api) fn clean_key(raw: &str) -> SupportResult<String> {
+	let key = raw
+		.split_whitespace()
+		.collect::<Vec<_>>()
+		.join("-")
+		.to_lowercase();
+	if key.is_empty() {
+		return Err(SupportError::invalid("key can't be empty"));
+	}
+	if key.chars().count() > MAX_KEY_CHARS {
+		return Err(SupportError::unprocessable(
+			"too_long",
+			"key can be at most 80 characters"
+		));
+	}
+	if !key
+		.chars()
+		.all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+	{
+		return Err(SupportError::invalid(
+			"key is a short slug of letters, digits, '-', '_' and '.'"
+		));
+	}
+	Ok(key)
+}
+
+fn clean_text(raw: Option<&str>, name: &str) -> SupportResult<Option<String>> {
+	let Some(raw) = raw else {
+		return Ok(None);
+	};
+	let text = redaction::redact(raw.trim()).trim().to_owned();
+	if text.chars().count() > MAX_TITLE_CHARS {
+		return Err(SupportError::unprocessable(
+			"too_long",
+			format!("{name} can be at most 200 characters")
+		));
+	}
+	Ok(Some(text).filter(|text| !text.is_empty()))
+}
+
+pub(in crate::api) fn clean<'a>(
+	key: &str,
+	fields: &'a TrackedFields,
+	agent: Option<&SupportAgentSettings>
+) -> SupportResult<Cleaned<'a>> {
+	let key = clean_key(key)?;
+	let title = clean_text(fields.title.as_deref(), "title")?;
+	let detail = clean_text(fields.resolution_detail.as_deref(), "resolution_detail")?;
+	if let Some(agent) = agent {
+		if let Some(resolution) = fields.resolution {
+			check_issue_resolution(resolution)?;
+		}
+		for text in title.iter().chain(&detail) {
+			match guardrails::check_agent_text(text, agent) {
+				Ok(()) | Err(Problem::Money) => {}
+				Err(problem) =>
+					return Err(SupportError::unprocessable(
+						problem.code(),
+						"Tracked issues can't hold mentions, invites or requests for \
+						 secrets"
+					)),
+			}
+		}
+	}
+	Ok(Cleaned {
+		key,
+		title,
+		detail,
+		fields
+	})
+}
+
+async fn rows(db: &impl ConnectionTrait, ticket_id: Uuid) -> Result<Vec<Row>, DbErr> {
+	Row::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		SELECT,
+		[ticket_id.into()]
+	))
+	.all(db)
+	.await
+}
+
+fn view(cipher: &MessageCipher, row: Row) -> SupportResult<TrackedIssue> {
+	let issue = match (row.issue_id, row.repo) {
+		(Some(issue_id), Some(repo)) => Some(TrackedLink {
+			issue_id,
+			repo,
+			number: row.number,
+			url: row.url,
+			state: row.issue_state.as_deref().and_then(|state| {
+				SupportIssueState::try_from_value(&state.to_owned()).ok()
+			})
+		}),
+		_ => None
+	};
+	Ok(TrackedIssue {
+		title: row
+			.title
+			.as_deref()
+			.map(|title| cipher.decrypt(title))
+			.transpose()?,
+		key: row.key,
+		state: TrackedState::parse(&row.state),
+		resolution: row.resolution,
+		resolution_detail: row.resolution_detail,
+		issue,
+		snooze_release: row.snooze_release.and_then(|value| from_value(value).ok()),
+		created_at: row.created_at,
+		updated_at: row.updated_at,
+		done_at: row.done_at
+	})
+}
+
+pub(in crate::api) async fn of_ticket(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket_id: Uuid
+) -> SupportResult<Vec<TrackedIssue>> {
+	rows(db, ticket_id)
+		.await?
+		.into_iter()
+		.map(|row| view(cipher, row))
+		.collect()
+}
+
+pub(in crate::api) async fn unfinished(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<Open, DbErr> {
+	let found = Unfinished::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		UNFINISHED,
+		[ticket_id.into()]
+	))
+	.all(db)
+	.await?;
+	Ok(Open {
+		open: found
+			.iter()
+			.filter(|row| TrackedState::parse(&row.state) == TrackedState::Open)
+			.map(|row| row.key.clone())
+			.collect(),
+		release_wait: found.iter().any(|row| row.release),
+		not_done: found.into_iter().map(|row| row.key).collect()
+	})
+}
+
+pub(in crate::api) async fn attach(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	key: &str,
+	issue_id: Uuid
+) -> SupportResult<()> {
+	let attached = db
+		.execute(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			ATTACH,
+			[
+				ticket_id.into(),
+				key.into(),
+				issue_id.into(),
+				(MAX_PER_TICKET as i64).into()
+			]
+		))
+		.await?
+		.rows_affected();
+	if attached == 0 {
+		return Err(too_many());
+	}
+	Ok(())
+}
+
+fn too_many() -> SupportError {
+	SupportError::unprocessable("too_many", "A ticket tracks at most 20 issues")
+}
+
+pub(in crate::api) async fn release_waits(
+	db: &impl ConnectionTrait,
+	project_id: Uuid
+) -> Result<Vec<(i64, Uuid, SnoozeRelease)>, DbErr> {
+	Ok(WaitRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		RELEASE_WAITS,
+		[project_id.to_string().into()]
+	))
+	.all(db)
+	.await?
+	.into_iter()
+	.filter_map(|row| {
+		from_value(row.snooze_release)
+			.ok()
+			.map(|release| (row.id, row.ticket_id, release))
+	})
+	.collect())
+}
+
+#[derive(Debug, FromQueryResult)]
+struct Locked {
+	key: String,
+	snooze_release: Option<Value>
+}
+
+pub(in crate::api) async fn reopen_on_release(
+	db: &impl ConnectionTrait,
+	id: i64,
+	ticket_id: Uuid,
+	expected: &SnoozeRelease
+) -> Result<Option<String>, DbErr> {
+	let Some(locked) = Locked::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"SELECT key, snooze_release FROM support_tracked_issues WHERE id = $1 AND \
+		 ticket_id = $2 AND state = 'waiting_release' FOR UPDATE",
+		[id.into(), ticket_id.into()]
+	))
+	.one(db)
+	.await?
+	else {
+		return Ok(None);
+	};
+	let current: Option<SnoozeRelease> = locked
+		.snooze_release
+		.and_then(|value| from_value(value).ok());
+	if current.as_ref() != Some(expected) {
+		return Ok(None);
+	}
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"UPDATE support_tracked_issues SET state = 'open', snooze_release = NULL, \
+		 updated_at = now() WHERE id = $1",
+		[id.into()]
+	))
+	.await?;
+	Ok(Some(locked.key))
+}
+
+async fn linked_issue(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	issue: &IssueRef
+) -> SupportResult<Uuid> {
+	IdRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		LINKED,
+		[
+			ticket_id.into(),
+			issue.repo.trim().into(),
+			issue.number.into()
+		]
+	))
+	.one(db)
+	.await?
+	.map(|row| row.id)
+	.ok_or_else(|| {
+		SupportError::unprocessable(
+			"not_linked",
+			format!(
+				"{}#{} isn't linked to this ticket. Link it to the ticket first",
+				issue.repo, issue.number
+			)
+		)
+	})
+}
+
+struct Merged {
+	key: String,
+	title: Option<String>,
+	state: TrackedState,
+	resolution: Option<SupportResolution>,
+	resolution_detail: Option<String>,
+	issue_id: Option<Uuid>,
+	snooze_release: Option<SnoozeRelease>,
+	done_at: Option<DateTime<FixedOffset>>
+}
+
+fn merge(existing: Option<&Row>, change: Cleaned<'_>) -> SupportResult<Merged> {
+	let Cleaned {
+		key,
+		title,
+		detail,
+		fields
+	} = change;
+	let before = existing.map_or(TrackedState::Open, Row::state);
+	let state = fields.state.unwrap_or(
+		if fields.snooze_release.is_some() {
+			TrackedState::WaitingRelease
+		} else {
+			before
+		}
+	);
+	if (fields.resolution.is_some() || detail.is_some()) && state != TrackedState::Done {
+		return Err(SupportError::invalid(format!(
+			"{key}: a resolution needs state done"
+		)));
+	}
+	if fields.snooze_release.is_some() && state != TrackedState::WaitingRelease {
+		return Err(SupportError::invalid(format!(
+			"{key}: snooze_release needs state waiting_release"
+		)));
+	}
+	let (resolution, resolution_detail) = match state {
+		TrackedState::Done => {
+			let resolution = fields
+				.resolution
+				.or(existing.and_then(|row| row.resolution))
+				.ok_or_else(|| {
+					SupportError::invalid(format!("{key}: done needs a resolution"))
+				})?;
+			let detail = detail.or_else(|| {
+				existing
+					.filter(|row| row.resolution == Some(resolution))
+					.and_then(|row| row.resolution_detail.clone())
+			});
+			validate_resolution(resolution, detail.as_deref())?;
+			(Some(resolution), detail_for(resolution, detail))
+		}
+		_ => (None, None)
+	};
+	let snooze_release = match state {
+		TrackedState::WaitingRelease => fields
+			.snooze_release
+			.clone()
+			.or_else(|| existing.and_then(Row::release)),
+		_ => None
+	};
+	let done_at = match state {
+		TrackedState::Done => existing
+			.and_then(|row| row.done_at)
+			.filter(|_| before == TrackedState::Done)
+			.or_else(|| Some(Utc::now().fixed_offset())),
+		_ => None
+	};
+	Ok(Merged {
+		issue_id: existing.and_then(|row| row.issue_id),
+		title,
+		key,
+		state,
+		resolution,
+		resolution_detail,
+		snooze_release,
+		done_at
+	})
+}
+
+async fn store(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket_id: Uuid,
+	merged: &Merged
+) -> Result<(), DbErr> {
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		UPSERT,
+		[
+			ticket_id.into(),
+			merged.key.clone().into(),
+			merged
+				.title
+				.as_deref()
+				.map(|title| cipher.encrypt(title))
+				.into(),
+			merged.state.as_str().into(),
+			merged
+				.resolution
+				.map(|resolution| resolution.to_value())
+				.into(),
+			merged.resolution_detail.clone().into(),
+			merged.issue_id.into(),
+			merged
+				.snooze_release
+				.as_ref()
+				.map(SnoozeRelease::stored)
+				.into(),
+			merged.done_at.into()
+		]
+	))
+	.await?;
+	Ok(())
+}
+
+pub(in crate::api) async fn write(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket_id: Uuid,
+	changes: Vec<Cleaned<'_>>,
+	actor: Actor
+) -> SupportResult<Vec<TrackedIssue>> {
+	let mut keys = HashSet::new();
+	for change in &changes {
+		if !keys.insert(change.key.clone()) {
+			return Err(SupportError::invalid(format!(
+				"{} is listed twice",
+				change.key
+			)));
+		}
+	}
+	let existing: HashMap<String, Row> = rows(db, ticket_id)
+		.await?
+		.into_iter()
+		.map(|row| (row.key.clone(), row))
+		.collect();
+	let added = keys
+		.iter()
+		.filter(|key| !existing.contains_key(*key))
+		.count();
+	if existing.len() + added > MAX_PER_TICKET {
+		return Err(too_many());
+	}
+	for change in changes {
+		let before = existing.get(&change.key);
+		let issue_ref = change.fields.issue_ref.as_ref();
+		let mut merged = merge(before, change)?;
+		if let Actor::Staff(_) = actor
+			&& let Some(resolution) = merged.resolution
+		{
+			check_staff_resolution(resolution, before.and_then(|row| row.resolution))?;
+			if resolution == SupportResolution::BugFiled
+				&& !has_filed_issue(db, ticket_id).await?
+			{
+				return Err(SupportError::unprocessable(
+					"no_issue",
+					"bug_filed needs a filed issue linked to the ticket"
+				));
+			}
+		}
+		if let Some(release) = merged.snooze_release.take() {
+			merged.snooze_release = Some(release_target(db, &release).await?);
+		}
+		if let Some(issue) = issue_ref {
+			merged.issue_id = Some(linked_issue(db, ticket_id, issue).await?);
+		}
+		store(db, cipher, ticket_id, &merged).await?;
+		events::write(
+			db,
+			ticket_id,
+			actor.user(),
+			EVENT_KIND,
+			actor.stamp(json!({
+				"key": merged.key,
+				"state": merged.state,
+				"resolution": merged.resolution,
+			}))
+		)
+		.await?;
+	}
+	of_ticket(db, cipher, ticket_id).await
+}
+
+pub(in crate::api) async fn remove(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	key: &str,
+	actor: Actor
+) -> SupportResult<()> {
+	let removed = db
+		.execute(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"DELETE FROM support_tracked_issues WHERE ticket_id = $1 AND key = $2",
+			[ticket_id.into(), key.into()]
+		))
+		.await?
+		.rows_affected();
+	if removed == 0 {
+		return Err(SupportError::NotFound);
+	}
+	events::write(
+		db,
+		ticket_id,
+		actor.user(),
+		EVENT_KIND,
+		actor.stamp(json!({ "action": "deleted", "key": key }))
+	)
+	.await?;
+	Ok(())
+}
+
+fn rank(state: TrackedState) -> u8 {
+	match state {
+		TrackedState::Open => 0,
+		TrackedState::WaitingPlayer | TrackedState::WaitingRelease => 1,
+		TrackedState::Done => 2
+	}
+}
+
+fn joined_title(into: Option<String>, from: Option<String>) -> Option<String> {
+	match (into, from) {
+		(Some(into), Some(from)) if into != from => Some(
+			format!("{into}; {from}")
+				.chars()
+				.take(MAX_TITLE_CHARS)
+				.collect()
+		),
+		(into, from) => into.or(from)
+	}
+}
+
+fn combined(cipher: &MessageCipher, into: &Row, from: &Row) -> SupportResult<Merged> {
+	let open = |row: &Row| {
+		row.title
+			.as_deref()
+			.map(|title| cipher.decrypt(title))
+			.transpose()
+	};
+	let kept = if rank(from.state()) < rank(into.state()) {
+		from
+	} else {
+		into
+	};
+	let state = kept.state();
+	Ok(Merged {
+		key: into.key.clone(),
+		title: joined_title(open(into)?, open(from)?),
+		state,
+		resolution: kept.resolution,
+		resolution_detail: kept.resolution_detail.clone(),
+		issue_id: into.issue_id.or(from.issue_id),
+		snooze_release: (state == TrackedState::WaitingRelease)
+			.then(|| into.release().or_else(|| from.release()))
+			.flatten(),
+		done_at: kept.done_at
+	})
+}
+
+pub(in crate::api) async fn move_on_merge(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	from: Uuid,
+	into: Uuid,
+	actor: i32
+) -> SupportResult<()> {
+	let moving = rows(db, from).await?;
+	if moving.is_empty() {
+		return Ok(());
+	}
+	let existing: HashMap<String, Row> = rows(db, into)
+		.await?
+		.into_iter()
+		.map(|row| (row.key.clone(), row))
+		.collect();
+	let keys: Vec<String> = moving.iter().map(|row| row.key.clone()).collect();
+	for row in moving {
+		match existing.get(&row.key) {
+			Some(kept) => {
+				store(db, cipher, into, &combined(cipher, kept, &row)?).await?;
+				db.execute(Statement::from_sql_and_values(
+					DbBackend::Postgres,
+					"DELETE FROM support_tracked_issues WHERE id = $1",
+					[row.id.into()]
+				))
+				.await?;
+			}
+			None => {
+				db.execute(Statement::from_sql_and_values(
+					DbBackend::Postgres,
+					"UPDATE support_tracked_issues SET ticket_id = $1, updated_at = \
+					 now() WHERE id = $2",
+					[into.into(), row.id.into()]
+				))
+				.await?;
+			}
+		}
+	}
+	events::write(
+		db,
+		into,
+		Some(actor),
+		EVENT_KIND,
+		json!({ "action": "merged_from", "ticket_id": from, "keys": keys })
+	)
+	.await?;
+	events::write(
+		db,
+		from,
+		Some(actor),
+		EVENT_KIND,
+		json!({ "action": "merged_into", "ticket_id": into, "keys": keys })
+	)
+	.await?;
+	Ok(())
+}
+
+pub(in crate::api) async fn keep_on_split(
+	db: &impl ConnectionTrait,
+	original: Uuid,
+	split: Uuid,
+	actor: i32
+) -> Result<(), DbErr> {
+	let keys: Vec<String> = rows(db, original)
+		.await?
+		.into_iter()
+		.map(|row| row.key)
+		.collect();
+	if keys.is_empty() {
+		return Ok(());
+	}
+	events::write(
+		db,
+		original,
+		Some(actor),
+		EVENT_KIND,
+		json!({ "action": "split_kept", "ticket_id": split, "keys": keys })
+	)
+	.await?;
+	Ok(())
+}
+
+pub(super) fn upsert_doc(op: TransformOperation) -> TransformOperation {
+	op.id("supportAgentIssues")
+		.summary("Track the separate problems in a ticket")
+		.description(
+			"Creates or updates the ticket's tracked issues by `key` (a short slug, \
+			 lowercased, spaces become `-`, letters, digits, `-`, `_` and `.`, up to 80 \
+			 characters) and answers the ticket's full list. Use one per separate \
+			 problem the player raised. Fields left out keep their value; a new key \
+			 starts `open`. `state` is `open` (your move), `waiting_player`, \
+			 `waiting_release` or `done`. `done` needs a `resolution` (the ticket \
+			 resolutions the agent may use; `bug_filed` is refused like on the ticket) \
+			 and `resolution_detail` with `third_party_mod`. `snooze_release` \
+			 (`{project_id, mod_id?, version}`) implies `waiting_release`; when that \
+			 version reaches the player the issue goes back to `open`, the ticket \
+			 reopens from `on_hold` and you're woken with `release`. `issue_ref` \
+			 (`{repo, number}`) attaches a GitHub issue already linked to the ticket \
+			 (`422 not_linked`). `title` and `resolution_detail` are redacted, at most \
+			 200 characters each. The ticket can't be resolved while any tracked issue \
+			 isn't `done`, nor put `on_hold` while one is `open`. At most 20 per ticket \
+			 (`422 too_many`). Same ownership rules as the ticket update: `409 \
+			 gathering_only`, `409 not_agent_owned`, `409 turn_stale`."
+		)
+		.tag("support-agent")
+}
+
+pub(super) async fn upsert(
+	State(state): State<ApiState>,
+	caller: AgentCaller,
+	Json(body): Json<TrackedUpsert>
+) -> SupportResult<Json<TrackedList>> {
+	let cipher = state.support_runtime.cipher()?;
+	let settings = state.settings.get();
+	if body.issues.is_empty() {
+		return Err(SupportError::invalid("issues can't be empty"));
+	}
+	let changes = body
+		.issues
+		.iter()
+		.map(|change| clean(&change.key, &change.fields, Some(&settings.support_agent)))
+		.collect::<SupportResult<Vec<_>>>()?;
+	let txn = state.database.begin().await?;
+	let ticket = hold_turn(&txn, &settings, body.ticket_id, body.turn_id)
+		.await?
+		.ticket;
+	let checking = ticket.solve_check.is_some() && ticket.info_gathering_since.is_none();
+	if ticket.assignment != Some(SupportAssignment::Agent) && !checking {
+		return Err(if ticket.info_gathering_since.is_some() {
+			gathering_only()
+		} else {
+			SupportError::conflict("not_agent_owned", "The agent doesn't own this ticket")
+		});
+	}
+	let tracked_issues = write(
+		&txn,
+		cipher,
+		ticket.id,
+		changes,
+		Actor::Agent(caller.run_id)
+	)
+	.await?;
+	txn.commit().await?;
+	state.support_runtime.staff_events().ticket_updated(&ticket);
+	Ok(Json(TrackedList { tracked_issues }))
+}
+
+#[cfg(test)]
+mod tests {
+	use entities::{
+		prelude::*,
+		sea_orm_active_enums::{SupportResolution, SupportTicketStatus}
+	};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ConnectionTrait,
+		Database,
+		DatabaseConnection,
+		DbBackend,
+		EntityTrait,
+		FromQueryResult,
+		Statement
+	};
+	use tokio::sync::OnceCell;
+	use uuid::Uuid;
+
+	use super::{
+		Actor,
+		TrackedFields,
+		TrackedState,
+		clean,
+		clean_key,
+		keep_on_split,
+		merge,
+		move_on_merge,
+		of_ticket,
+		release_waits,
+		remove,
+		reopen_on_release,
+		unfinished,
+		write
+	};
+	use crate::{
+		api::support::{
+			SupportError,
+			incidents,
+			snooze::{self, SnoozeRelease}
+		},
+		utils::encryption::MessageCipher
+	};
+
+	fn fields(state: Option<TrackedState>) -> TrackedFields {
+		TrackedFields {
+			state,
+			..TrackedFields::default()
+		}
+	}
+
+	fn done(resolution: SupportResolution) -> TrackedFields {
+		TrackedFields {
+			resolution: Some(resolution),
+			..fields(Some(TrackedState::Done))
+		}
+	}
+
+	fn release(project_id: Uuid) -> SnoozeRelease {
+		SnoozeRelease {
+			project_id,
+			mod_id: None,
+			version: "1.2.0".to_owned()
+		}
+	}
+
+	fn cipher() -> MessageCipher {
+		MessageCipher::from_config("a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "a")
+			.expect("test step")
+			.expect("test step")
+	}
+
+	fn code(error: SupportError) -> &'static str {
+		match error {
+			SupportError::Unprocessable { code, .. }
+			| SupportError::Conflict { code, .. } => code,
+			SupportError::Invalid(_) => "invalid",
+			SupportError::NotFound => "not_found",
+			_ => "other"
+		}
+	}
+
+	async fn scratch() -> Option<DatabaseConnection> {
+		let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
+		static MIGRATED: OnceCell<()> = OnceCell::const_new();
+		let db = Database::connect(url).await.expect("test step");
+		MIGRATED
+			.get_or_init(|| async { Migrator::up(&db, None).await.expect("test step") })
+			.await;
+		Some(db)
+	}
+
+	async fn project(db: &DatabaseConnection) -> Uuid {
+		let id = Uuid::new_v4();
+		run(
+			db,
+			&format!(
+				"INSERT INTO support_projects (id, slug, name) VALUES ('{id}', '{id}', \
+				 'Test')"
+			)
+		)
+		.await;
+		id
+	}
+
+	async fn run(db: &DatabaseConnection, sql: &str) {
+		db.execute_unprepared(sql).await.expect("test step");
+	}
+
+	async fn contact(db: &DatabaseConnection) -> Uuid {
+		let id = Uuid::new_v4();
+		run(
+			db,
+			&format!(
+				"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+				 '{id}')"
+			)
+		)
+		.await;
+		id
+	}
+
+	async fn ticket(
+		db: &DatabaseConnection,
+		contact: Uuid,
+		incident: Option<Uuid>
+	) -> Uuid {
+		let id = Uuid::new_v4();
+		let incident = incident.map_or("NULL".to_owned(), |id| format!("'{id}'"));
+		run(
+			db,
+			&format!(
+				"INSERT INTO support_tickets (id, contact_id, source, status, \
+				 assignment, incident_id) VALUES ('{id}', '{contact}', 'discord', \
+				 'on_hold', 'agent', {incident})"
+			)
+		)
+		.await;
+		id
+	}
+
+	async fn staff(db: &DatabaseConnection) -> i32 {
+		#[derive(FromQueryResult)]
+		struct Id {
+			id: i32
+		}
+		Id::find_by_statement(Statement::from_string(
+			DbBackend::Postgres,
+			format!(
+				"INSERT INTO \"user\" (minecraft_uuid) VALUES ('{}') RETURNING id",
+				Uuid::new_v4()
+			)
+		))
+		.one(db)
+		.await
+		.expect("test step")
+		.expect("test step")
+		.id
+	}
+
+	async fn status(db: &DatabaseConnection, id: Uuid) -> SupportTicketStatus {
+		SupportTickets::find_by_id(id)
+			.one(db)
+			.await
+			.expect("test step")
+			.expect("test step")
+			.status
+	}
+
+	#[derive(Debug, FromQueryResult)]
+	struct EventRow {
+		actor_user_id: Option<i32>,
+		data: serde_json::Value
+	}
+
+	async fn tracked_events(db: &DatabaseConnection, ticket_id: Uuid) -> Vec<EventRow> {
+		EventRow::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"SELECT actor_user_id, data FROM support_events WHERE ticket_id = $1 AND \
+			 kind = 'tracked_issue' ORDER BY id",
+			[ticket_id.into()]
+		))
+		.all(db)
+		.await
+		.expect("test step")
+	}
+
+	#[test]
+	fn keys_are_normalised_slugs() {
+		assert_eq!(
+			clean_key("  Crash On Launch ").ok().as_deref(),
+			Some("crash-on-launch")
+		);
+		assert_eq!(
+			clean_key("HUD.scale_bug").ok().as_deref(),
+			Some("hud.scale_bug")
+		);
+		assert!(clean_key("   ").is_err());
+		assert!(clean_key("a/b#1").is_err());
+		assert!(clean_key(&"x".repeat(81)).is_err());
+		assert!(clean_key(&"x".repeat(80)).is_ok());
+	}
+
+	#[test]
+	fn done_needs_a_resolution_and_a_release_implies_waiting() {
+		let merged = |fields: &TrackedFields| {
+			merge(None, clean("crash", fields, None).expect("test step"))
+		};
+		assert!(merged(&fields(Some(TrackedState::Done))).is_err());
+		let fixed = merged(&done(SupportResolution::Fixed)).expect("test step");
+		assert!(fixed.done_at.is_some());
+		assert!(merged(&done(SupportResolution::ThirdPartyMod)).is_err());
+		let named = TrackedFields {
+			resolution_detail: Some(" Sodium ".to_owned()),
+			..done(SupportResolution::ThirdPartyMod)
+		};
+		assert_eq!(
+			merged(&named)
+				.expect("test step")
+				.resolution_detail
+				.as_deref(),
+			Some("Sodium")
+		);
+		let early = TrackedFields {
+			resolution: Some(SupportResolution::Fixed),
+			..fields(None)
+		};
+		assert!(merged(&early).is_err());
+		let waiting = TrackedFields {
+			snooze_release: Some(release(Uuid::nil())),
+			..fields(None)
+		};
+		let waiting = merged(&waiting).expect("test step");
+		assert_eq!(waiting.state, TrackedState::WaitingRelease);
+		assert!(waiting.snooze_release.is_some());
+		assert_eq!(
+			merged(&fields(None)).expect("test step").state,
+			TrackedState::Open
+		);
+	}
+
+	// The tests below run against a scratch database when SUPPORT_TEST_DATABASE_URL
+	// is set.
+	#[tokio::test]
+	async fn a_reached_release_reopens_only_that_issue() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let project = Uuid::new_v4();
+		let contact = contact(&db).await;
+		let ticket_id = ticket(&db, contact, None).await;
+		let release = release(project);
+		run(
+			&db,
+			&format!(
+				"INSERT INTO support_tracked_issues (ticket_id, key, state, \
+				 snooze_release) VALUES ('{ticket_id}', 'crash', 'waiting_release', \
+				 '{}'), ('{ticket_id}', 'hud', 'waiting_player', NULL); INSERT INTO \
+				 support_tracked_issues (ticket_id, key, title, state, resolution, \
+				 done_at) VALUES ('{ticket_id}', 'old', '{}', 'done', 'fixed', now())",
+				release.stored(),
+				cipher.encrypt("Old crash")
+			)
+		)
+		.await;
+
+		let waits = release_waits(&db, project).await.expect("test step");
+		assert_eq!(waits.len(), 1);
+		let (id, _, waited) = &waits[0];
+		assert_eq!(waited, &release);
+		let other = SnoozeRelease {
+			version: "9.9.9".to_owned(),
+			..release.clone()
+		};
+		assert_eq!(
+			reopen_on_release(&db, *id, ticket_id, &other)
+				.await
+				.expect("test step"),
+			None
+		);
+		let key = reopen_on_release(&db, *id, ticket_id, &release)
+			.await
+			.expect("test step")
+			.expect("test step");
+		assert_eq!(key, "crash");
+		let ticket = SupportTickets::find_by_id(ticket_id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let ended =
+			snooze::end_tracked(&db, &cipher, ticket, &key, snooze::ENDED_BY_RELEASE)
+				.await
+				.expect("test step");
+		assert_eq!(ended.ticket.status, SupportTicketStatus::Open);
+		assert!(ended.reopened);
+		assert_eq!(ended.wake, Some(snooze::WAKE_RELEASE));
+		let left = unfinished(&db, ticket_id).await.expect("test step");
+		assert_eq!(left.open, ["crash"]);
+		assert_eq!(left.not_done, ["crash", "hud"]);
+		assert!(!left.release_wait);
+		let listed = of_ticket(&db, &cipher, ticket_id).await.expect("test step");
+		assert_eq!(listed.len(), 3);
+		assert_eq!(listed[2].title.as_deref(), Some("Old crash"));
+		assert_eq!(listed[2].resolution, Some(SupportResolution::Fixed));
+		assert_eq!(listed[0].state, TrackedState::Open);
+		assert_eq!(
+			reopen_on_release(&db, *id, ticket_id, &release)
+				.await
+				.expect("test step"),
+			None
+		);
+		run(
+			&db,
+			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn staff_edit_and_delete_tracked_issues() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let contact = contact(&db).await;
+		let ticket_id = ticket(&db, contact, None).await;
+		let staff = staff(&db).await;
+		let actor = Actor::Staff(staff);
+		let edit = |key: &'static str, fields: TrackedFields| {
+			let db = &db;
+			let cipher = &cipher;
+			async move {
+				let change = clean(key, &fields, None)?;
+				write(db, cipher, ticket_id, vec![change], actor).await
+			}
+		};
+
+		let titled = TrackedFields {
+			title: Some("Crash on launch".to_owned()),
+			..fields(None)
+		};
+		edit("Crash", titled).await.expect("test step");
+		let list = edit("crash", done(SupportResolution::Fixed))
+			.await
+			.expect("test step");
+		assert_eq!(list.len(), 1);
+		assert_eq!(list[0].state, TrackedState::Done);
+		assert_eq!(list[0].title.as_deref(), Some("Crash on launch"));
+		assert_eq!(
+			code(
+				edit("hud", done(SupportResolution::KnownIssue))
+					.await
+					.expect_err("refused")
+			),
+			"invalid"
+		);
+		assert_eq!(
+			code(
+				edit("hud", done(SupportResolution::BugFiled))
+					.await
+					.expect_err("refused")
+			),
+			"no_issue"
+		);
+		let named = TrackedFields {
+			resolution_detail: Some("Sodium".to_owned()),
+			..done(SupportResolution::ThirdPartyMod)
+		};
+		let list = edit("hud", named).await.expect("test step");
+		assert_eq!(list[1].resolution_detail.as_deref(), Some("Sodium"));
+		let events = tracked_events(&db, ticket_id).await;
+		assert_eq!(events.len(), 3);
+		assert!(
+			events
+				.iter()
+				.all(|event| event.actor_user_id == Some(staff))
+		);
+		assert_eq!(events[0].data["by"], "staff");
+
+		remove(&db, ticket_id, "hud", actor)
+			.await
+			.expect("test step");
+		assert_eq!(
+			code(
+				remove(&db, ticket_id, "hud", actor)
+					.await
+					.expect_err("gone")
+			),
+			"not_found"
+		);
+		assert_eq!(
+			of_ticket(&db, &cipher, ticket_id)
+				.await
+				.expect("test step")
+				.len(),
+			1
+		);
+		run(
+			&db,
+			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
+		)
+		.await;
+		run(&db, &format!("DELETE FROM \"user\" WHERE id = {staff}")).await;
+	}
+
+	#[tokio::test]
+	async fn merge_keeps_the_target_row_and_the_less_finished_state() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let project = project(&db).await;
+		let contact = contact(&db).await;
+		let from = ticket(&db, contact, None).await;
+		let into = ticket(&db, contact, None).await;
+		let agent = Actor::Agent(Uuid::new_v4());
+		let set = |ticket_id: Uuid, key: &'static str, fields: TrackedFields| {
+			let db = &db;
+			let cipher = &cipher;
+			async move {
+				let change = clean(key, &fields, None).expect("test step");
+				write(db, cipher, ticket_id, vec![change], agent)
+					.await
+					.expect("test step");
+			}
+		};
+		set(from, "crash", TrackedFields {
+			title: Some("Crash on launch".to_owned()),
+			..fields(None)
+		})
+		.await;
+		set(from, "hud", TrackedFields {
+			snooze_release: Some(release(project)),
+			..fields(None)
+		})
+		.await;
+		set(from, "audio", done(SupportResolution::Answered)).await;
+		set(into, "crash", TrackedFields {
+			title: Some("Crashes in menu".to_owned()),
+			..done(SupportResolution::Fixed)
+		})
+		.await;
+		set(into, "audio", fields(Some(TrackedState::WaitingPlayer))).await;
+
+		let staff = staff(&db).await;
+		move_on_merge(&db, &cipher, from, into, staff)
+			.await
+			.expect("test step");
+		assert!(
+			of_ticket(&db, &cipher, from)
+				.await
+				.expect("test step")
+				.is_empty()
+		);
+		let merged = of_ticket(&db, &cipher, into).await.expect("test step");
+		let by_key = |key: &str| {
+			merged
+				.iter()
+				.find(|issue| issue.key == key)
+				.expect("test step")
+		};
+		assert_eq!(merged.len(), 3);
+		let crash = by_key("crash");
+		assert_eq!(crash.state, TrackedState::Open);
+		assert_eq!(crash.resolution, None);
+		assert!(crash.done_at.is_none());
+		assert_eq!(
+			crash.title.as_deref(),
+			Some("Crashes in menu; Crash on launch")
+		);
+		assert_eq!(by_key("audio").state, TrackedState::WaitingPlayer);
+		let hud = by_key("hud");
+		assert_eq!(hud.state, TrackedState::WaitingRelease);
+		assert_eq!(hud.snooze_release, Some(release(project)));
+
+		let moved = tracked_events(&db, into).await;
+		assert_eq!(
+			moved.last().expect("test step").data["action"],
+			"merged_from"
+		);
+		assert_eq!(
+			tracked_events(&db, from)
+				.await
+				.last()
+				.expect("test step")
+				.data["action"],
+			"merged_into"
+		);
+
+		keep_on_split(&db, into, from, staff)
+			.await
+			.expect("test step");
+		assert_eq!(
+			of_ticket(&db, &cipher, into)
+				.await
+				.expect("test step")
+				.len(),
+			3
+		);
+		let kept = tracked_events(&db, into).await;
+		assert_eq!(kept.last().expect("test step").data["action"], "split_kept");
+		run(
+			&db,
+			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
+		)
+		.await;
+		run(&db, &format!("DELETE FROM \"user\" WHERE id = {staff}")).await;
+	}
+
+	#[tokio::test]
+	async fn detach_keeps_a_ticket_waiting_on_a_tracked_release_on_hold() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let contact = contact(&db).await;
+		let incident = Uuid::new_v4();
+		run(
+			&db,
+			&format!(
+				"INSERT INTO support_incidents (id, title, public_message) VALUES \
+				 ('{incident}', 'Outage', 'Known')"
+			)
+		)
+		.await;
+		let waiting = ticket(&db, contact, Some(incident)).await;
+		let plain = ticket(&db, contact, Some(incident)).await;
+		let change = TrackedFields {
+			snooze_release: Some(release(project(&db).await)),
+			..fields(None)
+		};
+		write(
+			&db,
+			&cipher,
+			waiting,
+			vec![clean("hud", &change, None).expect("test step")],
+			Actor::Agent(Uuid::new_v4())
+		)
+		.await
+		.expect("test step");
+
+		for id in [waiting, plain] {
+			let ticket = SupportTickets::find_by_id(id)
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			incidents::detach(&db, ticket, None, "staff")
+				.await
+				.expect("test step");
+		}
+		assert_eq!(status(&db, waiting).await, SupportTicketStatus::OnHold);
+		assert_eq!(status(&db, plain).await, SupportTicketStatus::Open);
+		run(
+			&db,
+			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
+		)
+		.await;
+		run(
+			&db,
+			&format!("DELETE FROM support_incidents WHERE id = '{incident}'")
+		)
+		.await;
+	}
+}

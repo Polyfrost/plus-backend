@@ -282,8 +282,11 @@ impl Default for SupportQueueSettings {
 #[serde(default)]
 pub(crate) struct SupportClockSettings {
 	pub(crate) pending_reminder_secs: u64,
-	pub(crate) pending_resolve_secs: u64,
-	pub(crate) pending_hard_limit_secs: u64,
+	/// `null` turns off resolving a ticket as `no_reply` when the player goes
+	/// quiet.
+	pub(crate) pending_resolve_secs: Option<u64>,
+	/// `null` turns off the hard limit after our last reply.
+	pub(crate) pending_hard_limit_secs: Option<u64>,
 	pub(crate) resolved_close_secs: u64,
 	pub(crate) greeting_only_secs: u64,
 	pub(crate) choice_timeout_secs: u64,
@@ -293,9 +296,9 @@ pub(crate) struct SupportClockSettings {
 impl Default for SupportClockSettings {
 	fn default() -> Self {
 		Self {
-			pending_reminder_secs: 24 * HOUR,
-			pending_resolve_secs: 36 * HOUR,
-			pending_hard_limit_secs: 14 * DAY,
+			pending_reminder_secs: 3 * DAY,
+			pending_resolve_secs: None,
+			pending_hard_limit_secs: None,
 			resolved_close_secs: 7 * DAY,
 			greeting_only_secs: 12 * HOUR,
 			choice_timeout_secs: 24 * HOUR,
@@ -415,6 +418,9 @@ pub(crate) struct SupportAgentSettings {
 	pub(crate) pacing: AgentPacing,
 	pub(crate) quiet_window_secs: u64,
 	pub(crate) watchdog_minutes: u64,
+	/// How often the agent re-reads each quiet ticket it owns, waking with
+	/// reason `audit`. `0` turns it off.
+	pub(crate) audit_wake_hours: u32,
 	pub(crate) turn_lock_secs: u64,
 	pub(crate) pause_minutes: u64,
 	pub(crate) error_trip: u32,
@@ -468,8 +474,10 @@ impl AgentCanary {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub(crate) struct AgentCaps {
-	pub(crate) replies_per_ticket: u32,
-	pub(crate) ownership_days: u32,
+	/// `null` lets the agent reply on a ticket any number of times.
+	pub(crate) replies_per_ticket: Option<u32>,
+	/// `null` lets the agent own a ticket for any length of time.
+	pub(crate) ownership_days: Option<u32>,
 	pub(crate) turns_per_contact_per_day: u32,
 	pub(crate) turns_per_hour: u32,
 	pub(crate) linked_first_percent: u32
@@ -478,8 +486,8 @@ pub(crate) struct AgentCaps {
 impl Default for AgentCaps {
 	fn default() -> Self {
 		Self {
-			replies_per_ticket: 10,
-			ownership_days: 5,
+			replies_per_ticket: None,
+			ownership_days: None,
 			turns_per_contact_per_day: 20,
 			turns_per_hour: 200,
 			linked_first_percent: 80
@@ -581,6 +589,7 @@ impl Default for SupportAgentSettings {
 			pacing: AgentPacing::default(),
 			quiet_window_secs: 3 * MINUTE,
 			watchdog_minutes: 10,
+			audit_wake_hours: 24,
 			turn_lock_secs: 5 * MINUTE,
 			pause_minutes: 30,
 			error_trip: 5,
@@ -805,8 +814,8 @@ impl SupportAgentSettings {
 				"support_agent.human_only_categories must be category names"
 			),
 			(
-				caps.replies_per_ticket > 0
-					&& caps.ownership_days > 0
+				caps.replies_per_ticket != Some(0)
+					&& caps.ownership_days != Some(0)
 					&& caps.turns_per_contact_per_day > 0
 					&& caps.turns_per_hour > 0,
 				"support_agent.caps must be positive"
@@ -841,6 +850,10 @@ impl SupportAgentSettings {
 			(
 				durations.iter().all(|&secs| secs > 0 && secs <= MAX_SECS),
 				"support_agent durations must be positive and at most 10 years"
+			),
+			(
+				self.audit_wake_hours <= 720,
+				"support_agent.audit_wake_hours must be at most 720"
 			),
 			(
 				self.error_trip > 0,
@@ -978,20 +991,20 @@ impl SupportSettings {
 		let limits = &self.limits;
 		let clocks = &self.clocks;
 		let durations = [
-			limits.cooldown_secs,
-			limits.discord_reply_interval_secs,
-			self.queue.edit_window_secs,
-			clocks.pending_reminder_secs,
+			Some(limits.cooldown_secs),
+			Some(limits.discord_reply_interval_secs),
+			Some(self.queue.edit_window_secs),
+			Some(clocks.pending_reminder_secs),
 			clocks.pending_resolve_secs,
 			clocks.pending_hard_limit_secs,
-			clocks.resolved_close_secs,
-			clocks.greeting_only_secs,
-			clocks.choice_timeout_secs,
-			clocks.idempotency_secs,
-			self.retention.unused_upload_secs,
-			self.claim_timeout_secs,
-			self.release_warning_secs,
-			self.escalation_overdue_secs
+			Some(clocks.resolved_close_secs),
+			Some(clocks.greeting_only_secs),
+			Some(clocks.choice_timeout_secs),
+			Some(clocks.idempotency_secs),
+			Some(self.retention.unused_upload_secs),
+			Some(self.claim_timeout_secs),
+			Some(self.release_warning_secs),
+			Some(self.escalation_overdue_secs)
 		];
 		let rules = [
 			(
@@ -1039,13 +1052,24 @@ impl SupportSettings {
 				"support.queue.max_per_contact must be between 1 and 1000"
 			),
 			(
-				clocks.pending_reminder_secs < clocks.pending_resolve_secs
-					&& clocks.pending_resolve_secs <= clocks.pending_hard_limit_secs,
-				"support.clocks: the reminder must come before the no_reply close, \
-				 which can't pass the hard limit"
+				clocks
+					.pending_resolve_secs
+					.is_none_or(|resolve| clocks.pending_reminder_secs < resolve)
+					&& clocks
+						.pending_hard_limit_secs
+						.is_none_or(|limit| clocks.pending_reminder_secs < limit)
+					&& clocks
+						.pending_resolve_secs
+						.zip(clocks.pending_hard_limit_secs)
+						.is_none_or(|(resolve, limit)| resolve <= limit),
+				"support.clocks: the reminder must come before the no_reply close and \
+				 the hard limit, and the no_reply close can't pass the hard limit"
 			),
 			(
-				durations.iter().all(|&secs| secs > 0 && secs <= MAX_SECS),
+				durations
+					.iter()
+					.flatten()
+					.all(|&secs| secs > 0 && secs <= MAX_SECS),
 				"support durations must be positive and at most 10 years"
 			),
 			(
@@ -1226,7 +1250,25 @@ mod tests {
 		settings.limits.open_tickets = 4;
 		assert!(settings.validate().is_err());
 		settings.limits.open_tickets = 3;
-		settings.clocks.pending_reminder_secs = settings.clocks.pending_resolve_secs;
+		assert!(settings.validate().is_ok());
+	}
+
+	#[test]
+	fn no_reply_clocks_are_off_by_default_and_ordered_when_on() {
+		let mut settings = SupportSettings::default();
+		assert_eq!(settings.clocks.pending_resolve_secs, None);
+		assert_eq!(settings.clocks.pending_hard_limit_secs, None);
+		let reminder = settings.clocks.pending_reminder_secs;
+		settings.clocks.pending_resolve_secs = Some(reminder);
+		assert!(settings.validate().is_err());
+		settings.clocks.pending_resolve_secs = Some(reminder + 1);
+		assert!(settings.validate().is_ok());
+		settings.clocks.pending_hard_limit_secs = Some(reminder);
+		assert!(settings.validate().is_err());
+		settings.clocks.pending_resolve_secs = None;
+		settings.clocks.pending_hard_limit_secs = Some(reminder + 1);
+		assert!(settings.validate().is_ok());
+		settings.clocks.pending_hard_limit_secs = Some(0);
 		assert!(settings.validate().is_err());
 	}
 
@@ -1266,6 +1308,22 @@ mod tests {
 		assert!(agent.enabled);
 		assert!(!agent.any_on());
 		assert_eq!(agent.effective_mode(Some("crash"), &[]), AgentMode::Off);
+	}
+
+	#[test]
+	fn reply_and_ownership_caps_are_off_by_default_and_never_zero() {
+		let mut agent = SupportAgentSettings::default();
+		assert_eq!(agent.caps.replies_per_ticket, None);
+		assert_eq!(agent.caps.ownership_days, None);
+		agent.caps.replies_per_ticket = Some(0);
+		assert!(agent.validate().is_err());
+		agent.caps.replies_per_ticket = Some(10);
+		agent.caps.ownership_days = Some(5);
+		assert!(agent.validate().is_ok());
+		agent.audit_wake_hours = 0;
+		assert!(agent.validate().is_ok());
+		agent.audit_wake_hours = 721;
+		assert!(agent.validate().is_err());
 	}
 
 	#[test]

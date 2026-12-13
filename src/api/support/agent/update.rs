@@ -50,6 +50,7 @@ use crate::{
 				drafts::{self, Act},
 				fanout,
 				require_on,
+				tracked,
 				triage::covered_since,
 				turns::{gathering_only, hold_turn}
 			},
@@ -69,7 +70,6 @@ use crate::{
 				clean_language,
 				clean_tags,
 				detail_for,
-				has_filed_issue,
 				validate_resolution
 			},
 			tickets
@@ -169,26 +169,32 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Change the ticket's fields as the agent")
 		.description(
 			"`priority` can only be raised. `status` is `pending`, `on_hold` or \
-			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, or puts \
-			 back a ticket the Solved check took off hold. `resolved` needs a \
-			 `resolution`: `fixed`, `answered`, `user_error`, `third_party_mod` (with \
-			 `resolution_detail`), `player_setup`, `self_resolved`, `bug_filed` (with a \
-			 filed linked issue), and `not_support`, `unsupported` or `wont_fix` only \
-			 after a reply that used a macro setting them (or `wont_fix` when a linked \
-			 issue closed as not planned). A ticket tagged `workaround` resolves only \
-			 as `bug_filed` (`422 workaround`). `self_resolved` needs a player message \
-			 this turn covers (`422 not_confirmed`). `agent_notes` is at most 40 lines. \
-			 While gathering info only `agent_notes` is allowed (`409 gathering_only`). \
-			 On a ticket a person owns, a Solved check may only resolve it or put it \
-			 back on hold, with `agent_notes` (`409 not_agent_owned` otherwise). In \
-			 shadow and draft modes the other fields wait with the turn's draft, and \
-			 `409 reply_first` until the turn has one. In `send` mode, when the turn's \
-			 reply is held for link approval, the other fields wait with it and apply \
-			 once it goes out (`waiting: link_approval`); they're dropped with it if it \
-			 never does, and if one stops passing these checks before then, only that \
-			 change is dropped. Once the turn's reply is dropped or discarded, the turn \
-			 can only change `agent_notes` (`409 reply_discarded`). `409 turn_stale` \
-			 when the turn no longer holds the ticket."
+			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, a tracked \
+			 issue waiting on a release, or puts back a ticket the Solved check took \
+			 off hold. With tracked issues (`support_agent_issues`), `resolved` needs \
+			 every one `done` and `on_hold` needs none `open` (`422 issues_open` names \
+			 them). `resolved` needs a `resolution`: `fixed`, `answered`, `user_error`, \
+			 `third_party_mod` (with `resolution_detail`), `player_setup`, \
+			 `self_resolved`, and `not_support`, `unsupported` or `wont_fix` only after \
+			 a reply that used a macro setting them (or `wont_fix` when a linked issue \
+			 closed as not planned). A filed bug isn't a fix: `bug_filed` is refused \
+			 (`422 bug_filed`); put the ticket `on_hold` with `snooze_release` for the \
+			 fixed release instead, which reopens it when that release ships. A ticket \
+			 tagged `workaround` can't be resolved (`422 workaround`); drop the tag \
+			 only once the real fix reached the player. `self_resolved` needs a player \
+			 message this turn covers (`422 not_confirmed`). `agent_notes` is at most \
+			 40 lines. While gathering info only `agent_notes` is allowed (`409 \
+			 gathering_only`). On a ticket a person owns, a Solved check may only \
+			 resolve it or put it back on hold, with `agent_notes` (`409 \
+			 not_agent_owned` otherwise). In shadow and draft modes the other fields \
+			 wait with the turn's draft, and `409 reply_first` until the turn has one. \
+			 In `send` mode, when the turn's reply is held for link approval, the other \
+			 fields wait with it and apply once it goes out (`waiting: link_approval`); \
+			 they're dropped with it if it never does, and if one stops passing these \
+			 checks before then, only that change is dropped. Once the turn's reply is \
+			 dropped or discarded, the turn can only change `agent_notes` (`409 \
+			 reply_discarded`). `409 turn_stale` when the turn no longer holds the \
+			 ticket."
 		)
 		.tag("support-agent")
 }
@@ -202,7 +208,6 @@ fn agent_resolution(resolution: SupportResolution) -> bool {
 			| SupportResolution::ThirdPartyMod
 			| SupportResolution::PlayerSetup
 			| SupportResolution::SelfResolved
-			| SupportResolution::BugFiled
 			| SupportResolution::NotSupport
 			| SupportResolution::Unsupported
 			| SupportResolution::WontFix
@@ -216,6 +221,22 @@ fn macro_only(resolution: SupportResolution) -> bool {
 			| SupportResolution::Unsupported
 			| SupportResolution::WontFix
 	)
+}
+
+pub(super) fn check_issue_resolution(resolution: SupportResolution) -> SupportResult<()> {
+	if resolution == SupportResolution::BugFiled {
+		return Err(SupportError::unprocessable(
+			"bug_filed",
+			"A filed bug isn't a fix, so the agent can't resolve as bug_filed. Set \
+			 status on_hold with snooze_release for the release that fixes it; the \
+			 ticket reopens and wakes you when that release reaches the player. Add a \
+			 release watch too if the player should hear when it ships"
+		));
+	}
+	if !agent_resolution(resolution) {
+		return Err(SupportError::invalid("The agent can't use that resolution"));
+	}
+	Ok(())
 }
 
 fn note_lines(notes: &str) -> usize { notes.lines().count() }
@@ -265,9 +286,7 @@ fn check(settings: &Settings, fields: &mut Fields) -> SupportResult<()> {
 		_ => {}
 	}
 	if let Some(resolution) = fields.resolution {
-		if !agent_resolution(resolution) {
-			return Err(SupportError::invalid("The agent can't use that resolution"));
-		}
+		check_issue_resolution(resolution)?;
 		validate_resolution(resolution, fields.resolution_detail.as_deref())?;
 	}
 	if let Some(notes) = &fields.agent_notes {
@@ -378,6 +397,34 @@ async fn solve_check_took_off_hold(
 	}))
 }
 
+fn tracked_gate(
+	moving: Option<SupportTicketStatus>,
+	holding: bool,
+	tracked: &tracked::Open
+) -> SupportResult<()> {
+	if moving == Some(SupportTicketStatus::Resolved) && !tracked.not_done.is_empty() {
+		return Err(SupportError::unprocessable(
+			"issues_open",
+			format!(
+				"Tracked issues aren't done: {}. Mark each done with a resolution \
+				 (support_agent_issues) before resolving the ticket",
+				tracked.not_done.join(", ")
+			)
+		));
+	}
+	if holding && !tracked.open.is_empty() {
+		return Err(SupportError::unprocessable(
+			"issues_open",
+			format!(
+				"Tracked issues are still open: {}. Answer those first, or set them \
+				 waiting_player or waiting_release, before putting the ticket on hold",
+				tracked.open.join(", ")
+			)
+		));
+	}
+	Ok(())
+}
+
 async fn check_against(
 	db: &impl ConnectionTrait,
 	ticket: &support_tickets::Model,
@@ -409,8 +456,15 @@ async fn check_against(
 	{
 		return Err(SupportError::conflict("closed", "This ticket is closed"));
 	}
+	let tracked = tracked::unfinished(db, ticket.id).await?;
+	tracked_gate(
+		moving,
+		fields.snoozing() || moving == Some(SupportTicketStatus::OnHold),
+		&tracked
+	)?;
 	if moving == Some(SupportTicketStatus::OnHold)
 		&& !fields.snoozing()
+		&& !tracked.release_wait
 		&& !solve_check_took_off_hold(db, ticket).await?
 	{
 		return Err(SupportError::invalid(
@@ -423,23 +477,15 @@ async fn check_against(
 		.unwrap_or(&ticket.tags)
 		.iter()
 		.any(|tag| tag == WORKAROUND);
-	if workaround
-		&& fields
-			.resolution
-			.is_some_and(|resolution| resolution != SupportResolution::BugFiled)
-	{
+	if workaround && fields.resolution.is_some() {
 		return Err(SupportError::unprocessable(
 			"workaround",
-			"A workaround on our bug isn't a fix: resolve it as bug_filed once the \
-			 issue is filed"
+			"A workaround isn't a fix: keep the ticket open, or on_hold with \
+			 snooze_release for the release that fixes it. Remove the workaround tag \
+			 only once the real fix reached the player"
 		));
 	}
 	match fields.resolution {
-		Some(SupportResolution::BugFiled) if !has_filed_issue(db, ticket.id).await? =>
-			Err(SupportError::unprocessable(
-				"no_issue",
-				"Link a filed issue before resolving as bug filed"
-			)),
 		Some(SupportResolution::WontFix)
 			if !macro_allows(db, ticket.id, SupportResolution::WontFix).await?
 				&& !closed_not_planned(db, ticket.id).await? =>
@@ -463,7 +509,7 @@ pub(super) struct Applied {
 	pub(super) lines: Vec<support_messages::Model>
 }
 
-async fn release_target(
+pub(super) async fn release_target(
 	db: &impl ConnectionTrait,
 	release: &SnoozeRelease
 ) -> SupportResult<SnoozeRelease> {
@@ -628,14 +674,16 @@ pub(super) async fn apply(
 					.await?
 					.ok_or(SupportError::NotFound)?;
 				let in_game = copy::persona_solved(persona::name(&ticket));
-				let on_discord = if resolution == SupportResolution::BugFiled {
-					copy::BUG_FILED_SOLVED
-				} else {
-					copy::MARKED_SOLVED
-				};
 				lines.push(messages::system_line(db, cipher, ticket.id, &in_game).await?);
-				discord::solved_line(db, cipher, &contact, &ticket, on_discord, true)
-					.await?;
+				discord::solved_line(
+					db,
+					cipher,
+					&contact,
+					&ticket,
+					copy::MARKED_SOLVED,
+					true
+				)
+				.await?;
 			}
 		}
 		Some(to) => {
@@ -890,4 +938,72 @@ pub(super) async fn put(
 		drafted,
 		waiting
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use entities::sea_orm_active_enums::SupportTicketStatus;
+
+	use super::tracked_gate;
+	use crate::api::support::agent::tracked::Open;
+
+	fn open(open: &[&str], waiting: &[&str]) -> Open {
+		Open {
+			open: open.iter().map(|key| (*key).to_owned()).collect(),
+			not_done: open
+				.iter()
+				.chain(waiting)
+				.map(|key| (*key).to_owned())
+				.collect(),
+			release_wait: !waiting.is_empty()
+		}
+	}
+
+	#[test]
+	fn resolving_needs_every_tracked_issue_done() {
+		let blocked = tracked_gate(
+			Some(SupportTicketStatus::Resolved),
+			false,
+			&open(&["crash"], &["hud-scale"])
+		)
+		.expect_err("blocked")
+		.to_string();
+		assert!(blocked.contains("crash, hud-scale"), "{blocked}");
+		assert!(
+			tracked_gate(
+				Some(SupportTicketStatus::Resolved),
+				false,
+				&open(&[], &["hud-scale"])
+			)
+			.is_err()
+		);
+		assert!(
+			tracked_gate(Some(SupportTicketStatus::Resolved), false, &open(&[], &[]))
+				.is_ok()
+		);
+	}
+
+	#[test]
+	fn on_hold_needs_no_open_tracked_issue() {
+		let blocked = tracked_gate(
+			Some(SupportTicketStatus::OnHold),
+			true,
+			&open(&["crash"], &["hud-scale"])
+		)
+		.expect_err("blocked")
+		.to_string();
+		assert!(
+			blocked.contains("crash") && !blocked.contains("hud-scale"),
+			"{blocked}"
+		);
+		assert!(
+			tracked_gate(
+				Some(SupportTicketStatus::OnHold),
+				true,
+				&open(&[], &["hud-scale"])
+			)
+			.is_ok()
+		);
+		assert!(tracked_gate(None, false, &open(&["crash"], &[])).is_ok());
+	}
 }

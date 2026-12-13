@@ -69,6 +69,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		agent::tracked,
 		alerts::{self, RELEASE_CHECKS_FAILING},
 		contacts,
 		copy,
@@ -477,6 +478,7 @@ pub(in crate::api) struct Fired {
 struct Pending {
 	watches: Vec<support_release_watches::Model>,
 	snoozes: Vec<(support_tickets::Model, SnoozeRelease)>,
+	tracked: Vec<(support_tickets::Model, i64, SnoozeRelease)>,
 	incidents: Vec<(support_incidents::Model, Vec<support_tickets::Model>)>,
 	tickets: HashMap<Uuid, support_tickets::Model>
 }
@@ -511,6 +513,29 @@ async fn pending(
 		.into_iter()
 		.filter_map(|ticket| SnoozeRelease::of(&ticket).map(|release| (ticket, release)))
 		.collect();
+	let waits = tracked::release_waits(db, project.id).await?;
+	let waiting: HashMap<Uuid, support_tickets::Model> = SupportTickets::find()
+		.filter(
+			support_tickets::Column::Id.is_in(
+				waits
+					.iter()
+					.map(|(_, ticket_id, _)| *ticket_id)
+					.collect::<HashSet<_>>()
+			)
+		)
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|ticket| (ticket.id, ticket))
+		.collect();
+	let tracked = waits
+		.into_iter()
+		.filter_map(|(id, ticket_id, release)| {
+			waiting
+				.get(&ticket_id)
+				.map(|ticket| (ticket.clone(), id, release))
+		})
+		.collect();
 	let fixed = SupportIncidents::find()
 		.filter(support_incidents::Column::ProjectId.eq(project.id))
 		.filter(support_incidents::Column::Status.eq(SupportIncidentStatus::Fixed))
@@ -544,6 +569,7 @@ async fn pending(
 	Ok(Pending {
 		watches,
 		snoozes,
+		tracked,
 		incidents,
 		tickets
 	})
@@ -786,6 +812,7 @@ async fn check_project(
 		.tickets
 		.values()
 		.chain(pending.snoozes.iter().map(|(ticket, _)| ticket))
+		.chain(pending.tracked.iter().map(|(ticket, ..)| ticket))
 		.chain(pending.incidents.iter().flat_map(|(_, tickets)| tickets))
 	{
 		facts.insert(ticket.id, facts_of(state, ticket));
@@ -847,6 +874,16 @@ async fn check_project(
 				fire_snooze(state, ticket.id, release, snooze::ENDED_BY_RELEASE).await
 		{
 			tracing::warn!(ticket = %ticket.id, error = %error, "a release snooze failed to end");
+		}
+	}
+	for (ticket, id, release) in &pending.tracked {
+		let ticket_facts = facts.get(&ticket.id).unwrap_or(&none);
+		if check.reached(ticket_facts, release.mod_id.as_deref(), &release.version)
+			&& let Err(error) =
+				fire_tracked(state, ticket.id, *id, release, snooze::ENDED_BY_RELEASE)
+					.await
+		{
+			tracing::warn!(ticket = %ticket.id, error = %error, "a tracked issue's release wait failed to end");
 		}
 	}
 	for (incident, attached) in &pending.incidents {
@@ -1174,6 +1211,28 @@ async fn fire_snooze(
 	Ok(true)
 }
 
+async fn fire_tracked(
+	state: &ApiState,
+	ticket_id: Uuid,
+	id: i64,
+	expected: &SnoozeRelease,
+	reason: &'static str
+) -> SupportResult<bool> {
+	let cipher = state.support_runtime.cipher()?;
+	let txn = state.database.begin().await?;
+	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
+		return Ok(false);
+	};
+	let Some(key) = tracked::reopen_on_release(&txn, id, ticket.id, expected).await?
+	else {
+		return Ok(false);
+	};
+	let ended = snooze::end_tracked(&txn, cipher, ticket, &key, reason).await?;
+	txn.commit().await?;
+	snooze::after_end(state, &ended).await;
+	Ok(true)
+}
+
 pub(in crate::api) fn fix_text(
 	incident: &support_incidents::Model,
 	project: Option<&support_projects::Model>
@@ -1307,6 +1366,19 @@ pub(in crate::api) async fn shipped(
 			&release.version,
 			release.mod_id.as_deref()
 		) && fire_snooze(state, ticket.id, release, snooze::ENDED_BY_SHIPPED).await?
+		{
+			fired.snoozes += 1;
+		}
+	}
+	for (ticket, id, release) in &pending.tracked {
+		if shipped_match(
+			bundles,
+			version,
+			mod_id,
+			&release.version,
+			release.mod_id.as_deref()
+		) && fire_tracked(state, ticket.id, *id, release, snooze::ENDED_BY_SHIPPED)
+			.await?
 		{
 			fired.snoozes += 1;
 		}

@@ -56,7 +56,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		agent::assign,
+		agent::{assign, tracked},
 		bridge::announce_settled,
 		choices,
 		contacts,
@@ -112,9 +112,10 @@ pub(super) fn split_doc(op: TransformOperation) -> TransformOperation {
 			 original. Splits skip the new-ticket limits and don't count toward them, \
 			 and a solved ticket closed to free its slot doesn't start the cooldown. \
 			 `subject` names the new ticket; without it, the subject comes from the \
-			 first player message moved, or the original ticket's subject. `409 \
-			 no_free_slot` when all 3 slots hold tickets that aren't solved, `409 \
-			 closed` on a closed ticket. Requires `MANAGE_SUPPORT`."
+			 first player message moved, or the original ticket's subject. Tracked \
+			 issues and issue links stay with the original. `409 no_free_slot` when all \
+			 3 slots hold tickets that aren't solved, `409 closed` on a closed ticket. \
+			 Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -124,15 +125,16 @@ pub(super) fn merge_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Merge a ticket into another")
 		.description(
 			"Closes this ticket as `duplicate` and points the player to `into`. Its \
-			 issue links, release watches, open requests, test builds and queued \
-			 messages move to `into`, and it gives up its slot; `into` keeps its own. \
-			 It leaves its incident; when that incident is active and `into` is in \
-			 none, `into` joins it as if added by hand, without a Discord message. \
-			 `409 different_incident` when the two tickets are in different \
-			 incidents. `409 different_contact` unless both tickets belong to the same \
-			 contact, `409 closed` when either ticket is closed, `409 issue_filing` \
-			 while a GitHub issue for either ticket is being filed. Requires \
-			 `MANAGE_SUPPORT` on both."
+			 issue links, tracked issues, release watches, open requests, test builds \
+			 and queued messages move to `into`; a tracked issue whose key `into` \
+			 already has merges into it, keeping the less finished state and joining \
+			 the titles, and it gives up its slot; `into` keeps its own. It leaves its \
+			 incident; when that incident is active and `into` is in none, `into` joins \
+			 it as if added by hand, without a Discord message. `409 \
+			 different_incident` when the two tickets are in different incidents. `409 \
+			 different_contact` unless both tickets belong to the same contact, `409 \
+			 closed` when either ticket is closed, `409 issue_filing` while a GitHub \
+			 issue for either ticket is being filed. Requires `MANAGE_SUPPORT` on both."
 		)
 		.tag("support")
 }
@@ -443,6 +445,7 @@ pub(super) async fn split(
 		})
 	)
 	.await?;
+	tracked::keep_on_split(&txn, original.id, ticket.id, me).await?;
 
 	let name = contacts::display_name(&staff.user);
 	let count = moved.len();
@@ -772,6 +775,7 @@ pub(super) async fn merge(
 	}
 
 	move_links(&txn, &merged, &target).await?;
+	tracked::move_on_merge(&txn, cipher, merged.id, target.id, me).await?;
 	let now = Utc::now().fixed_offset();
 	let left_incident = merged.incident_id;
 	let mut joined = None;

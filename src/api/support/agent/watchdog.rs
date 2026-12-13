@@ -14,7 +14,8 @@ use entities::{
 	support_attachments,
 	support_dm_choices,
 	support_events,
-	support_messages
+	support_messages,
+	support_tickets
 };
 use sea_orm::{
 	ColumnTrait,
@@ -45,7 +46,9 @@ use crate::{
 				turns::{lock_ticket, paused}
 			},
 			alerts,
-			messages
+			events,
+			messages,
+			settings::AgentMode
 		}
 	},
 	utils::encryption::MessageCipher
@@ -53,6 +56,22 @@ use crate::{
 
 const BATCH: i64 = 100;
 const WAKE_SQL: &str = "support_events.data->>'wake' IS NOT NULL";
+pub(in crate::api) const AUDIT_WAKE: &str = "audit";
+const AUDIT_EVENT: &str = "audit_wake";
+const AUDIT_QUIET: TimeDelta = TimeDelta::hours(2);
+const AUDITS_PER_SWEEP: usize = 20;
+
+const AUDIT_DUE_SQL: &str =
+	"SELECT t.id, t.category, t.project_ids FROM support_tickets t WHERE t.assignment = \
+	 'agent' AND t.status IN ('open', 'pending', 'on_hold') AND t.escalated_at IS NULL \
+	 AND t.incident_id IS NULL AND t.greeting_hold_at IS NULL AND t.solve_check IS NULL \
+	 AND (t.agent_paused_until IS NULL OR t.agent_paused_until <= now()) AND NOT EXISTS \
+	 (SELECT 1 FROM support_agent_turns a WHERE a.ticket_id = t.id AND a.started_at > \
+	 $1) AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE m.ticket_id = t.id AND \
+	 m.created_at > $1) AND NOT EXISTS (SELECT 1 FROM support_events e WHERE \
+	 e.ticket_id = t.id AND e.kind = 'audit_wake' AND e.created_at > $2) ORDER BY \
+	 (SELECT MAX(e.created_at) FROM support_events e WHERE e.ticket_id = t.id AND \
+	 e.kind = 'audit_wake') ASC NULLS FIRST, t.updated_at ASC, t.id ASC LIMIT $3";
 
 const OVERDUE_SQL: &str =
 	"SELECT t.id, t.updated_at FROM support_tickets t WHERE t.assignment = 'agent' AND \
@@ -317,4 +336,98 @@ async fn timeout_one(
 	.await?;
 	txn.commit().await?;
 	Ok(Some(outcome))
+}
+
+#[derive(Debug, FromQueryResult)]
+struct AuditRow {
+	id: Uuid,
+	category: Option<String>,
+	project_ids: Vec<Uuid>
+}
+
+fn auditable(ticket: &support_tickets::Model, now: DateTime<FixedOffset>) -> bool {
+	ticket.assignment == Some(SupportAssignment::Agent)
+		&& matches!(
+			ticket.status,
+			SupportTicketStatus::Open
+				| SupportTicketStatus::Pending
+				| SupportTicketStatus::OnHold
+		) && ticket.escalated_at.is_none()
+		&& ticket.incident_id.is_none()
+		&& ticket.greeting_hold_at.is_none()
+		&& ticket.solve_check.is_none()
+		&& !paused(ticket, now)
+}
+
+/// Wakes the agent with reason `audit` on quiet tickets it owns, so it re-reads
+/// each one about once per `audit_wake_hours` and catches dropped work.
+pub(in crate::api) async fn wake_audits(state: &ApiState) -> SupportResult<bool> {
+	let settings = state.settings.get();
+	let agent = &settings.support_agent;
+	if agent.audit_wake_hours == 0 || !agent.any_on() {
+		return Ok(false);
+	}
+	let now = Utc::now();
+	let half_cap = u64::from(agent.caps.turns_per_hour / 2);
+	if pacing::step() >= 2
+		|| pacing::exhausted()
+		|| pacing::turns_last_hour(&state.database, now).await? >= half_cap
+	{
+		return Ok(false);
+	}
+	let every = TimeDelta::hours(i64::from(agent.audit_wake_hours));
+	// ponytail: tickets in an `off` scope are skipped after the LIMIT, so more
+	// than BATCH of them at the front of the order would starve the rest.
+	let rows = AuditRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		AUDIT_DUE_SQL,
+		[
+			(now - AUDIT_QUIET).fixed_offset().into(),
+			(now - every).fixed_offset().into(),
+			BATCH.into()
+		]
+	))
+	.all(&state.database)
+	.await?;
+	let due = rows
+		.into_iter()
+		.filter(|row| {
+			agent.effective_mode(row.category.as_deref(), &row.project_ids)
+				!= AgentMode::Off
+		})
+		.take(AUDITS_PER_SWEEP);
+	for row in due {
+		match audit_one(state, row.id).await {
+			Ok(Some(ticket)) => state
+				.support_runtime
+				.agent_events()
+				.wake(&ticket, AUDIT_WAKE),
+			Ok(None) => {}
+			Err(error) => {
+				tracing::warn!(id = %row.id, %error, "an agent audit wake failed");
+			}
+		}
+	}
+	Ok(false)
+}
+
+async fn audit_one(
+	state: &ApiState,
+	id: Uuid
+) -> SupportResult<Option<support_tickets::Model>> {
+	let txn = state.database.begin().await?;
+	let ticket = lock_ticket(&txn, id).await?;
+	if !auditable(&ticket, Utc::now().fixed_offset()) {
+		return Ok(None);
+	}
+	events::write(
+		&txn,
+		ticket.id,
+		None,
+		AUDIT_EVENT,
+		json!({ "wake": AUDIT_WAKE })
+	)
+	.await?;
+	txn.commit().await?;
+	Ok(Some(ticket))
 }

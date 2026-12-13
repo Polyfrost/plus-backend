@@ -72,7 +72,7 @@ use crate::{
 			feed,
 			panel,
 			rules,
-			staff::replies::MESSAGE_DELETED
+			staff::replies::{DISCORD_ID, MESSAGE_DELETED, PART}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -624,6 +624,13 @@ async fn sent(
 		_ => None
 	};
 	let mut active: support_deliveries::ActiveModel = row.into();
+	if payload.get(PART).and_then(Value::as_u64).is_some()
+		&& let Some(discord_message_id) = ack.discord_message_id.as_deref()
+	{
+		let mut with_id = payload.clone();
+		with_id[DISCORD_ID] = discord_message_id.into();
+		active.payload = Set(with_id);
+	}
 	active.status = Set(SupportDeliveryStatus::Sent);
 	active.acked_at = Set(Some(now));
 	active.last_error = Set(None);

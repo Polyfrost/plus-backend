@@ -4,7 +4,7 @@ use axum::{
 	extract::{Path, State},
 	http::StatusCode
 };
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
@@ -31,7 +31,8 @@ use sea_orm::{
 	QueryOrder,
 	QuerySelect,
 	Set,
-	TransactionTrait
+	TransactionTrait,
+	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,6 +86,50 @@ use crate::{
 };
 
 pub(in crate::api) const MESSAGE_DELETED: &str = "message_deleted";
+
+pub(in crate::api) const PART: &str = "part";
+pub(in crate::api) const DISCORD_ID: &str = "discord_message_id";
+const MAX_PARTS: usize = 6;
+const FENCE: &str = "```";
+
+/// Splits an agent reply into the chat messages a person would send: one per
+/// line, blank lines dropped, a code block kept whole. A reply that would need
+/// more than [`MAX_PARTS`] messages stays one message.
+pub(in crate::api) fn reply_parts(content: &str) -> Vec<String> {
+	let mut parts = Vec::new();
+	let mut block: Option<String> = None;
+	for line in content.lines() {
+		let fence =
+			line.trim_start().starts_with(FENCE) && line.matches(FENCE).count() == 1;
+		match &mut block {
+			Some(code) => {
+				code.push('\n');
+				code.push_str(line);
+				if fence {
+					parts.extend(block.take());
+				}
+			}
+			None if fence => block = Some(line.to_owned()),
+			None if line.trim().is_empty() => {}
+			None => parts.push(line.trim_end().to_owned())
+		}
+	}
+	parts.extend(block);
+	if parts.len() > 1 && parts.len() <= MAX_PARTS {
+		parts
+	} else {
+		vec![content.to_owned()]
+	}
+}
+
+fn typing_gap(part: &str) -> TimeDelta {
+	let chars = i64::try_from(part.chars().count()).unwrap_or(i64::MAX);
+	TimeDelta::milliseconds(800 + 35 * chars.min(1_000)).min(TimeDelta::seconds(4))
+}
+
+fn part_of(delivery: &support_deliveries::Model) -> Option<u64> {
+	delivery.payload.get(PART).and_then(Value::as_u64)
+}
 
 pub(in crate::api) fn staff_header(name: &str) -> String {
 	format!("**{}**", copy::staff_author(name))
@@ -221,18 +266,50 @@ async fn deliver_reply(
 	};
 	let discord_delivery = match discord::route(db, &ticket, &contact).await? {
 		Some(route) => {
-			let text = match header {
-				Some(header) => format!("{header}\n{content}"),
-				None => content
+			let parts = if agent && !message.internal {
+				reply_parts(&content)
+			} else {
+				vec![content]
 			};
-			Some(
-				discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
-					message_id: Some(message.id),
-					components: solved_buttons(&ticket, reply.author_kind),
-					..Say::text(Some(ticket.id), &text)
-				})
-				.await?
-			)
+			let split = parts.len() > 1;
+			let last = parts.len() - 1;
+			let mut due = Utc::now();
+			let mut first = None;
+			for (index, part) in parts.iter().enumerate() {
+				let text = match (&header, index) {
+					(Some(header), 0) => format!("{header}\n{part}"),
+					_ => part.clone()
+				};
+				let id =
+					discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+						message_id: Some(message.id),
+						components: if index == last {
+							solved_buttons(&ticket, reply.author_kind)
+						} else {
+							json!([])
+						},
+						extra: if split {
+							json!({ PART: index })
+						} else {
+							json!({})
+						},
+						..Say::text(Some(ticket.id), &text)
+					})
+					.await?;
+				if index > 0 {
+					due += typing_gap(part);
+					SupportDeliveries::update_many()
+						.col_expr(
+							support_deliveries::Column::NextAttemptAt,
+							Expr::value(due.fixed_offset())
+						)
+						.filter(support_deliveries::Column::Id.eq(id))
+						.exec(db)
+						.await?;
+				}
+				first.get_or_insert(id);
+			}
+			first
 		}
 		None => None
 	};
@@ -629,10 +706,53 @@ async fn original_delivery(
 		.filter(support_deliveries::Column::MessageId.eq(message_id))
 		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
 		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
+		.filter(Expr::cust("COALESCE(payload->>'part', '0') = '0'"))
 		.order_by_desc(support_deliveries::Column::CreatedAt)
 		.limit(1)
 		.one(db)
 		.await?)
+}
+
+fn delivered_text(delivery: &support_deliveries::Model, before: &str) -> String {
+	match part_of(delivery) {
+		Some(_) => reply_parts(before).swap_remove(0),
+		None => before.to_owned()
+	}
+}
+
+async fn delete_later_parts(
+	db: &impl ConnectionTrait,
+	message: &support_messages::Model
+) -> SupportResult<bool> {
+	let sent = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message.id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
+		.all(db)
+		.await?;
+	let mut pushed = false;
+	for part in sent
+		.iter()
+		.filter(|row| part_of(row).is_some_and(|part| part > 0))
+	{
+		let Some(discord_message_id) =
+			part.payload.get(DISCORD_ID).and_then(Value::as_str)
+		else {
+			continue;
+		};
+		deliveries::enqueue(
+			db,
+			part.slot,
+			part.discord_user_id.as_deref(),
+			SupportDeliveryKind::Delete,
+			json!({ DISCORD_ID: discord_message_id }),
+			Some(message.ticket_id),
+			Some(message.id)
+		)
+		.await?;
+		pushed = true;
+	}
+	Ok(pushed)
 }
 
 fn discord_text(
@@ -683,12 +803,14 @@ async fn change_queued(
 		.await?;
 	let now = Utc::now().fixed_offset();
 	for row in queued {
+		let later_part = part_of(&row).is_some_and(|part| part > 0);
 		let mut active: support_deliveries::ActiveModel = row.clone().into();
 		match change {
-			Change::Edit => {
+			Change::Edit if !later_part => {
 				let mut payload = row.payload.clone();
 				if let Some(fields) = payload.as_object_mut() {
-					let text = discord_text(cipher, &row, before, after)?;
+					let old = delivered_text(&row, before);
+					let text = discord_text(cipher, &row, &old, after)?;
 					fields.insert(
 						"content".to_owned(),
 						Value::String(cipher.encrypt(&text))
@@ -696,7 +818,7 @@ async fn change_queued(
 				}
 				active.payload = Set(payload);
 			}
-			Change::Delete => {
+			Change::Edit | Change::Delete => {
 				active.status = Set(SupportDeliveryStatus::Failed);
 				active.last_error = Set(Some(MESSAGE_DELETED.to_owned()));
 				active.acked_at = Set(Some(now));
@@ -718,21 +840,25 @@ async fn push_discord_change(
 	if message.internal {
 		return Ok(false);
 	}
+	let parts = delete_later_parts(db, message).await?;
+	change_queued(db, cipher, message, change, before, after).await?;
 	let Some(discord_message_id) = message.discord_message_id.as_deref() else {
-		change_queued(db, cipher, message, change, before, after).await?;
-		return Ok(false);
+		return Ok(parts);
 	};
 	let Some(delivery) = original_delivery(db, message.id).await? else {
-		return Ok(false);
+		return Ok(parts);
 	};
 	let (kind, payload) = match change {
-		Change::Edit => (
-			SupportDeliveryKind::Edit,
-			json!({
-				"discord_message_id": discord_message_id,
-				"content": cipher.encrypt(&discord_text(cipher, &delivery, before, after)?),
-			})
-		),
+		Change::Edit => {
+			let old = delivered_text(&delivery, before);
+			(
+				SupportDeliveryKind::Edit,
+				json!({
+					"discord_message_id": discord_message_id,
+					"content": cipher.encrypt(&discord_text(cipher, &delivery, &old, after)?),
+				})
+			)
+		}
 		Change::Delete => (
 			SupportDeliveryKind::Delete,
 			json!({ "discord_message_id": discord_message_id })
@@ -895,9 +1021,32 @@ pub(super) async fn delete_message(
 
 #[cfg(test)]
 mod tests {
+	use chrono::TimeDelta;
 	use entities::sea_orm_active_enums::SupportTicketStatus;
 
-	use super::next_status;
+	use super::{next_status, reply_parts, typing_gap};
+
+	#[test]
+	fn replies_split_by_line_and_keep_code_blocks_whole() {
+		assert_eq!(
+			reply_parts("hey\n\ntry this:\n```\na\n\nb\n```\nthen restart"),
+			["hey", "try this:", "```\na\n\nb\n```", "then restart"]
+		);
+		assert_eq!(reply_parts("one line"), ["one line"]);
+		assert_eq!(reply_parts("run `a```b` now\nok"), [
+			"run `a```b` now",
+			"ok"
+		]);
+		let long = "a\nb\nc\nd\ne\nf\ng";
+		assert_eq!(reply_parts(long), [long]);
+		assert_eq!(reply_parts("a\nb\nc\nd\ne\nf").len(), 6);
+	}
+
+	#[test]
+	fn typing_gaps_grow_with_length_and_stop_at_four_seconds() {
+		assert_eq!(typing_gap("hi"), TimeDelta::milliseconds(870));
+		assert_eq!(typing_gap(&"x".repeat(500)), TimeDelta::seconds(4));
+	}
 
 	#[test]
 	fn public_replies_wait_on_the_player_except_on_hold_and_solved() {

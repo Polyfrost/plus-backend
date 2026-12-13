@@ -459,17 +459,22 @@ async fn over_caps(
 	now: DateTime<Utc>
 ) -> Result<Option<&'static str>, DbErr> {
 	let caps = &agent.caps;
-	let replies = SupportMessages::find()
-		.filter(support_messages::Column::TicketId.eq(ticket.id))
-		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
-		.filter(support_messages::Column::Internal.eq(false))
-		.filter(support_messages::Column::Delivery.ne(SupportMessageDelivery::Dropped))
-		.count(db)
-		.await?;
-	if replies >= u64::from(caps.replies_per_ticket) {
-		return Ok(Some("cap"));
+	if let Some(cap) = caps.replies_per_ticket {
+		let replies = SupportMessages::find()
+			.filter(support_messages::Column::TicketId.eq(ticket.id))
+			.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
+			.filter(support_messages::Column::Internal.eq(false))
+			.filter(
+				support_messages::Column::Delivery.ne(SupportMessageDelivery::Dropped)
+			)
+			.count(db)
+			.await?;
+		if replies >= u64::from(cap) {
+			return Ok(Some("cap"));
+		}
 	}
-	if ticket.assignment == Some(SupportAssignment::Agent)
+	if let Some(days) = caps.ownership_days
+		&& ticket.assignment == Some(SupportAssignment::Agent)
 		&& ticket.status != SupportTicketStatus::Resolved
 		&& ticket.escalated_at.is_none()
 		&& ticket.incident_id.is_none()
@@ -479,9 +484,7 @@ async fn over_caps(
 			.await?
 			.map_or(given, |reopened| reopened.max(given));
 		let paused = paused_ownership(db, ticket.id, since).await?;
-		if now.fixed_offset() - since - paused
-			> TimeDelta::days(i64::from(caps.ownership_days))
-		{
+		if now.fixed_offset() - since - paused > TimeDelta::days(i64::from(days)) {
 			return Ok(Some("cap"));
 		}
 	}

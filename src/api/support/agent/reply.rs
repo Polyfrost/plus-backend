@@ -104,8 +104,12 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 `article_id` attaches a help article to the reply, kept on a draft until \
 			 it's sent; `422 stale_article` when the article is older than the fresh \
 			 cutoff. Without `article_id`, a `macro_id` whose Knowledgebase link points \
-			 at a fresh article attaches that article. `{{player}}` in `content` becomes \
-			 the player's name."
+			 at a fresh article attaches that article. `{{player}}` in `content` \
+			 becomes the player's name. In a Discord DM a reply of two to six lines \
+			 goes out as one Discord message per line, spaced like typing (blank lines \
+			 dropped, a code block kept whole, the persona name on the first, the \
+			 Solved buttons on the last). It's still one reply: one stored message, one \
+			 hold or draft, and one message in game."
 		)
 		.tag("support-agent")
 }
