@@ -291,10 +291,12 @@ pub(super) async fn write(
 	let ticket = hold(&txn, &settings, body.ticket_id, body.turn_id).await?;
 	txn.execute(Statement::from_sql_and_values(
 		DbBackend::Postgres,
-		"INSERT INTO support_findings (key, ticket_id, content) VALUES ($1, $2, $3)",
+		"INSERT INTO support_findings (key, ticket_id, contact_id, content) VALUES ($1, \
+		 $2, $3, $4)",
 		[
 			key.into(),
 			ticket.id.into(),
+			ticket.contact_id.into(),
 			cipher.encrypt(&content).into()
 		]
 	))

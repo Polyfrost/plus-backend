@@ -8,12 +8,14 @@ const UP: &[&str] = &[
 		id bigserial PRIMARY KEY,
 		key text NOT NULL CHECK (char_length(key) BETWEEN 1 AND 200),
 		ticket_id uuid REFERENCES support_tickets(id) ON DELETE SET NULL,
+		contact_id uuid NOT NULL REFERENCES support_contacts(id) ON DELETE CASCADE,
 		content text NOT NULL,
 		created_at timestamptz NOT NULL DEFAULT now()
 	)",
 	"CREATE INDEX support_findings_key ON support_findings (lower(key), id)",
 	"CREATE INDEX support_findings_ticket ON support_findings (ticket_id) WHERE \
-	 ticket_id IS NOT NULL"
+	 ticket_id IS NOT NULL",
+	"CREATE INDEX support_findings_contact ON support_findings (contact_id)"
 ];
 
 const DOWN: &[&str] = &["DROP TABLE IF EXISTS support_findings"];

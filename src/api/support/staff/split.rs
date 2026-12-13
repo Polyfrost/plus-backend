@@ -127,14 +127,16 @@ pub(super) fn merge_doc(op: TransformOperation) -> TransformOperation {
 			"Closes this ticket as `duplicate` and points the player to `into`. Its \
 			 issue links, tracked issues, release watches, open requests, test builds \
 			 and queued messages move to `into`; a tracked issue whose key `into` \
-			 already has merges into it, keeping the less finished state and joining \
-			 the titles, and it gives up its slot; `into` keeps its own. It leaves its \
-			 incident; when that incident is active and `into` is in none, `into` joins \
-			 it as if added by hand, without a Discord message. `409 \
-			 different_incident` when the two tickets are in different incidents. `409 \
-			 different_contact` unless both tickets belong to the same contact, `409 \
-			 closed` when either ticket is closed, `409 issue_filing` while a GitHub \
-			 issue for either ticket is being filed. Requires `MANAGE_SUPPORT` on both."
+			 already has merges into it, keeping the less finished state (open when the \
+			 two wait on different things) and joining the titles, and it gives up its \
+			 slot; `into` keeps its own. It leaves its incident; when that incident is \
+			 active and `into` is in none, `into` joins it as if added by hand, without \
+			 a Discord message. `409 different_incident` when the two tickets are in \
+			 different incidents. `409 different_contact` unless both tickets belong to \
+			 the same contact, `409 closed` when either ticket is closed, `409 \
+			 resolved_target` when `into` is resolved and this ticket has tracked \
+			 issues that aren't done, `409 issue_filing` while a GitHub issue for \
+			 either ticket is being filed. Requires `MANAGE_SUPPORT` on both."
 		)
 		.tag("support")
 }
@@ -735,6 +737,21 @@ pub(super) async fn merge(
 			"issue_filing",
 			"An issue for one of these tickets is being filed right now. Try the merge \
 			 again in a moment."
+		));
+	}
+	if target.status == SupportTicketStatus::Resolved
+		&& !tracked::unfinished(&txn, merged.id)
+			.await?
+			.not_done
+			.is_empty()
+	{
+		return Err(SupportError::conflict(
+			"resolved_target",
+			format!(
+				"#{} is resolved and this ticket has tracked issues that aren't done. \
+				 Reopen #{} first, or merge it into this ticket instead.",
+				target.number, target.number
+			)
 		));
 	}
 	if let (Some(from), Some(into)) = (merged.incident_id, target.incident_id)

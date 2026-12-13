@@ -769,7 +769,16 @@ fn combined(cipher: &MessageCipher, into: &Row, from: &Row) -> SupportResult<Mer
 	} else {
 		into
 	};
-	let state = kept.state();
+	// Two different waits can't both be kept on one row, so the issue goes back
+	// to open for someone to look at.
+	let clash = rank(from.state()) == 1
+		&& rank(into.state()) == 1
+		&& (from.state() != into.state() || from.release() != into.release());
+	let state = if clash {
+		TrackedState::Open
+	} else {
+		kept.state()
+	};
 	Ok(Merged {
 		key: into.key.clone(),
 		title: joined_title(open(into)?, open(from)?),
@@ -778,7 +787,7 @@ fn combined(cipher: &MessageCipher, into: &Row, from: &Row) -> SupportResult<Mer
 		resolution_detail: kept.resolution_detail.clone(),
 		issue_id: into.issue_id.or(from.issue_id),
 		snooze_release: (state == TrackedState::WaitingRelease)
-			.then(|| into.release().or_else(|| from.release()))
+			.then(|| kept.release())
 			.flatten(),
 		done_at: kept.done_at
 	})
@@ -1377,6 +1386,12 @@ mod tests {
 		})
 		.await;
 		set(into, "audio", fields(Some(TrackedState::WaitingPlayer))).await;
+		set(from, "net", TrackedFields {
+			snooze_release: Some(release(project)),
+			..fields(None)
+		})
+		.await;
+		set(into, "net", fields(Some(TrackedState::WaitingPlayer))).await;
 
 		let staff = staff(&db).await;
 		move_on_merge(&db, &cipher, from, into, staff)
@@ -1395,7 +1410,7 @@ mod tests {
 				.find(|issue| issue.key == key)
 				.expect("test step")
 		};
-		assert_eq!(merged.len(), 3);
+		assert_eq!(merged.len(), 4);
 		let crash = by_key("crash");
 		assert_eq!(crash.state, TrackedState::Open);
 		assert_eq!(crash.resolution, None);
@@ -1408,6 +1423,9 @@ mod tests {
 		let hud = by_key("hud");
 		assert_eq!(hud.state, TrackedState::WaitingRelease);
 		assert_eq!(hud.snooze_release, Some(release(project)));
+		let net = by_key("net");
+		assert_eq!(net.state, TrackedState::Open);
+		assert_eq!(net.snooze_release, None);
 
 		let moved = tracked_events(&db, into).await;
 		assert_eq!(
@@ -1431,7 +1449,7 @@ mod tests {
 				.await
 				.expect("test step")
 				.len(),
-			3
+			4
 		);
 		let kept = tracked_events(&db, into).await;
 		assert_eq!(kept.last().expect("test step").data["action"], "split_kept");

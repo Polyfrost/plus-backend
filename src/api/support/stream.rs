@@ -448,22 +448,16 @@ fn build_item(
 				"reply_to": payload.get("reply_to").cloned().unwrap_or(Value::Null),
 			})
 		},
-		SupportDeliveryKind::Edit => {
-			let mut body = json!({
+		SupportDeliveryKind::Edit => StreamItem {
+			kind: "EditMessage",
+			body: json!({
 				"delivery_id": row.id,
 				"slot": row.slot,
 				"discord_user_id": row.discord_user_id,
 				"discord_message_id": payload.get("discord_message_id"),
 				"content": content()?,
-			});
-			if let Some(sealed) = payload.get("components") {
-				body["components"] = open_delivery_components(cipher, Some(sealed))?;
-			}
-			StreamItem {
-				kind: "EditMessage",
-				body
-			}
-		}
+			})
+		},
 		SupportDeliveryKind::Delete => StreamItem {
 			kind: "DeleteMessage",
 			body: json!({
@@ -629,8 +623,9 @@ async fn sent(
 		SupportDeliveryKind::Panel => ack.discord_message_id.clone(),
 		_ => None
 	};
+	let part = payload.get(PART).and_then(Value::as_u64);
 	let mut active: support_deliveries::ActiveModel = row.into();
-	if payload.get(PART).and_then(Value::as_u64).is_some()
+	if part.is_some()
 		&& let Some(discord_message_id) = ack.discord_message_id.as_deref()
 	{
 		let mut with_id = payload.clone();
@@ -680,8 +675,10 @@ async fn sent(
 			) {
 				choices::set_prompt(&txn, choice_id, discord_message_id).await?;
 			}
-			if let (Some(message_id), Some(discord_message_id)) =
-				(message_id, ack.discord_message_id.as_deref())
+			// The message points at its first part, so later parts that land
+			// first must not claim it.
+			if let (Some(message_id), Some(discord_message_id), None | Some(0)) =
+				(message_id, ack.discord_message_id.as_deref(), part)
 			{
 				let taken = SupportMessages::find()
 					.filter(

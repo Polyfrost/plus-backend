@@ -27,6 +27,7 @@ use sea_orm::{
 	Condition,
 	ConnectionTrait,
 	EntityTrait,
+	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
@@ -49,7 +50,6 @@ use crate::{
 			copy,
 			deliveries,
 			discord::{self, Say},
-			encrypted::seal_delivery_components,
 			escalation,
 			events,
 			held,
@@ -87,6 +87,7 @@ use crate::{
 };
 
 pub(in crate::api) const MESSAGE_DELETED: &str = "message_deleted";
+const SPLIT_REPLY: &str = "split_reply";
 
 pub(in crate::api) const PART: &str = "part";
 pub(in crate::api) const DISCORD_ID: &str = "discord_message_id";
@@ -645,7 +646,9 @@ pub(super) fn edit_doc(op: TransformOperation) -> TransformOperation {
 			"Your own replies and notes can be edited at any time; others' need \
 			 `ADMINISTRATOR`. The edit is pushed to Discord and in game; if Discord \
 			 can't be updated, the ticket gets a `discord_update_failed` event. A reply \
-			 still waiting to go out on Discord goes out with the new text."
+			 still waiting to go out on Discord goes out with the new text. `409 \
+			 split_reply` when the reply went out as several Discord messages: delete \
+			 it and send a new one instead."
 		)
 		.tag("support")
 }
@@ -661,8 +664,8 @@ pub(super) fn delete_doc(op: TransformOperation) -> TransformOperation {
 			 agent draft or an agent reply held for link approval discards it: it never \
 			 goes out, the actions waiting with it are dropped, its open link approvals \
 			 are cancelled, and the ticket gets an `agent_draft` `discarded` event (for \
-			 a draft) and a `link_approval` `dropped` event with reason `discarded` (for \
-			 a held reply)."
+			 a draft) and a `link_approval` `dropped` event with reason `discarded` \
+			 (for a held reply)."
 		)
 		.tag("support")
 }
@@ -714,11 +717,14 @@ async fn original_delivery(
 		.await?)
 }
 
-fn delivered_text(delivery: &support_deliveries::Model, before: &str) -> String {
-	match part_of(delivery) {
-		Some(_) => reply_parts(before).swap_remove(0),
-		None => before.to_owned()
-	}
+async fn is_split(db: &impl ConnectionTrait, message_id: i64) -> SupportResult<bool> {
+	Ok(SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(Expr::cust("payload->>'part' IS NOT NULL"))
+		.count(db)
+		.await?
+		> 0)
 }
 
 async fn delete_later_parts(
@@ -777,7 +783,6 @@ async fn change_queued(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	message: &support_messages::Model,
-	buttons: &Value,
 	change: Change,
 	before: &str,
 	after: &str
@@ -805,29 +810,20 @@ async fn change_queued(
 		.await?;
 	let now = Utc::now().fixed_offset();
 	for row in queued {
-		let later_part = part_of(&row).is_some_and(|part| part > 0);
 		let mut active: support_deliveries::ActiveModel = row.clone().into();
 		match change {
-			Change::Edit if !later_part => {
+			Change::Edit => {
 				let mut payload = row.payload.clone();
 				if let Some(fields) = payload.as_object_mut() {
-					let old = delivered_text(&row, before);
-					let text = discord_text(cipher, &row, &old, after)?;
+					let text = discord_text(cipher, &row, before, after)?;
 					fields.insert(
 						"content".to_owned(),
 						Value::String(cipher.encrypt(&text))
 					);
-					// Later parts, which carry the buttons, are dropped below.
-					if part_of(&row).is_some() {
-						fields.insert(
-							"components".to_owned(),
-							seal_delivery_components(cipher, buttons)
-						);
-					}
 				}
 				active.payload = Set(payload);
 			}
-			Change::Edit | Change::Delete => {
+			Change::Delete => {
 				active.status = Set(SupportDeliveryStatus::Failed);
 				active.last_error = Set(Some(MESSAGE_DELETED.to_owned()));
 				active.acked_at = Set(Some(now));
@@ -841,7 +837,6 @@ async fn change_queued(
 async fn push_discord_change(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	ticket: &support_tickets::Model,
 	message: &support_messages::Model,
 	change: Change,
 	before: &str,
@@ -850,9 +845,8 @@ async fn push_discord_change(
 	if message.internal {
 		return Ok(false);
 	}
-	let parts = delete_later_parts(db, message).await?;
-	let buttons = solved_buttons(ticket, message.author_kind);
-	change_queued(db, cipher, message, &buttons, change, before, after).await?;
+	let parts = change == Change::Delete && delete_later_parts(db, message).await?;
+	change_queued(db, cipher, message, change, before, after).await?;
 	let Some(discord_message_id) = message.discord_message_id.as_deref() else {
 		return Ok(parts);
 	};
@@ -860,19 +854,13 @@ async fn push_discord_change(
 		return Ok(parts);
 	};
 	let (kind, payload) = match change {
-		Change::Edit => {
-			let old = delivered_text(&delivery, before);
-			let mut payload = json!({
+		Change::Edit => (
+			SupportDeliveryKind::Edit,
+			json!({
 				"discord_message_id": discord_message_id,
-				"content": cipher.encrypt(&discord_text(cipher, &delivery, &old, after)?),
-			});
-			// The later part that carried the buttons is deleted, so the first
-			// part takes them over.
-			if part_of(&delivery).is_some() {
-				payload["components"] = seal_delivery_components(cipher, &buttons);
-			}
-			(SupportDeliveryKind::Edit, payload)
-		}
+				"content": cipher.encrypt(&discord_text(cipher, &delivery, before, after)?),
+			})
+		),
 		Change::Delete => (
 			SupportDeliveryKind::Delete,
 			json!({ "discord_message_id": discord_message_id })
@@ -912,6 +900,13 @@ async fn change_message(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	may_change(staff, access, &message, change)?;
+	if change == Change::Edit && is_split(&txn, message.id).await? {
+		return Err(SupportError::conflict(
+			SPLIT_REPLY,
+			"This reply went out as several Discord messages and can't be edited. \
+			 Delete it and send a new one."
+		));
+	}
 	let discarded = change == Change::Delete
 		&& held::discard(&txn, &ticket, &message, Some(staff.user.id)).await?;
 	let before = cipher.decrypt(&message.content)?;
@@ -938,7 +933,6 @@ async fn change_message(
 	let pushed = push_discord_change(
 		&txn,
 		cipher,
-		&ticket,
 		&updated,
 		change,
 		&before,
