@@ -15,10 +15,12 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveEnum,
+	ActiveModelTrait,
 	ConnectionTrait,
 	DbBackend,
 	DbErr,
 	FromQueryResult,
+	Set,
 	Statement,
 	TransactionTrait
 };
@@ -41,7 +43,7 @@ use crate::{
 			guardrails::{self, Problem},
 			redaction,
 			settings::SupportAgentSettings,
-			snooze::SnoozeRelease,
+			snooze::{self, SnoozeRelease},
 			staff::tickets::{
 				check_staff_resolution,
 				detail_for,
@@ -57,6 +59,7 @@ const MAX_KEY_CHARS: usize = 80;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_PER_TICKET: usize = 20;
 const EVENT_KIND: &str = "tracked_issue";
+pub(in crate::api) const WAKE_OPEN: &str = "tracked_open";
 const SELECT: &str =
 	"SELECT t.id, t.key, t.title, t.state, t.resolution::text AS resolution, \
 	 t.resolution_detail, t.issue_id, t.snooze_release, t.created_at, t.updated_at, \
@@ -84,6 +87,10 @@ const UNFINISHED: &str = "SELECT key, state, snooze_release IS NOT NULL AS relea
 const LINKED: &str = "SELECT i.id FROM support_ticket_issues l JOIN support_issues i ON \
                       i.id = l.issue_id WHERE l.ticket_id = $1 AND lower(i.repo) = \
                       lower($2) AND i.number = $3";
+const FINISH_ALL: &str = "UPDATE support_tracked_issues SET state = 'done', resolution \
+                          = CAST($2 AS support_resolution), resolution_detail = $3, \
+                          snooze_release = NULL, done_at = now(), updated_at = now() \
+                          WHERE ticket_id = $1 AND state <> 'done' RETURNING key";
 const RELEASE_WAITS: &str =
 	"SELECT t.id, t.ticket_id, t.snooze_release FROM support_tracked_issues t JOIN \
 	 support_tickets k ON k.id = t.ticket_id WHERE t.state = 'waiting_release' AND \
@@ -427,12 +434,133 @@ pub(in crate::api) async fn require_done_if_resolved(
 	}
 	let left = unfinished(db, ticket.id).await?;
 	match keys.iter().find(|key| left.not_done.contains(key)) {
-		Some(key) => Err(SupportError::conflict(
-			"resolved",
-			format!("The ticket is resolved, so tracked issue {key} must be done")
-		)),
+		Some(key) => Err(must_be_done(key)),
 		None => Ok(())
 	}
+}
+
+fn must_be_done(key: &str) -> SupportError {
+	SupportError::conflict(
+		"resolved",
+		format!("The ticket is resolved, so tracked issue {key} must be done")
+	)
+}
+
+pub(in crate::api) struct Reconciled {
+	pub(in crate::api) ticket: support_tickets::Model,
+	pub(in crate::api) reopened: bool,
+	pub(in crate::api) wake: Option<&'static str>
+}
+
+/// Brings the ticket's status in line with its tracked issues after one of them
+/// changed. Run it under the ticket lock before commit, then pass the result to
+/// `snooze::wake_after`.
+///
+/// A resolved or closed ticket refuses unfinished issues, since resolving
+/// finishes them all. An `open` issue reopens an `on_hold` ticket and wakes the
+/// agent with `wake`; a ticket in an incident stays on hold, but still wakes.
+pub(in crate::api) async fn reconcile(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	actor: Option<i32>,
+	wake: &'static str
+) -> SupportResult<Reconciled> {
+	let left = unfinished(db, ticket.id).await?;
+	if matches!(
+		ticket.status,
+		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
+	) && let Some(key) = left.not_done.first()
+	{
+		return Err(must_be_done(key));
+	}
+	if ticket.status != SupportTicketStatus::OnHold || left.open.is_empty() {
+		return Ok(Reconciled {
+			ticket,
+			reopened: false,
+			wake: None
+		});
+	}
+	if ticket.incident_id.is_some() {
+		return Ok(Reconciled {
+			ticket,
+			reopened: false,
+			wake: Some(wake)
+		});
+	}
+	let previous = ticket.status;
+	let mut active: support_tickets::ActiveModel = ticket.into();
+	active.status = Set(SupportTicketStatus::Open);
+	active.pending_since = Set(None);
+	active.reminded_at = Set(None);
+	active.greeting_hold_at = Set(None);
+	active.updated_at = Set(Utc::now().fixed_offset());
+	let ticket = active.update(db).await?;
+	events::write(
+		db,
+		ticket.id,
+		actor,
+		"status",
+		json!({
+			"from": previous,
+			"to": SupportTicketStatus::Open,
+			"reason": WAKE_OPEN,
+			"keys": left.open,
+		})
+	)
+	.await?;
+	Ok(Reconciled {
+		ticket,
+		reopened: true,
+		wake: Some(wake)
+	})
+}
+
+#[derive(Debug, FromQueryResult)]
+struct KeyRow {
+	key: String
+}
+
+/// Marks every unfinished tracked issue done with the ticket's resolution. Runs
+/// whenever a ticket is resolved or closed, so neither holds open work.
+pub(in crate::api) async fn finish_all(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	resolution: SupportResolution,
+	detail: Option<String>,
+	actor: Option<i32>,
+	reason: &str
+) -> Result<(), DbErr> {
+	let keys: Vec<String> = KeyRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		FINISH_ALL,
+		[
+			ticket_id.into(),
+			resolution.to_value().into(),
+			detail.into()
+		]
+	))
+	.all(db)
+	.await?
+	.into_iter()
+	.map(|row| row.key)
+	.collect();
+	if keys.is_empty() {
+		return Ok(());
+	}
+	events::write(
+		db,
+		ticket_id,
+		actor,
+		EVENT_KIND,
+		json!({
+			"action": "finished",
+			"keys": keys,
+			"resolution": resolution,
+			"reason": reason,
+		})
+	)
+	.await?;
+	Ok(())
 }
 
 pub(in crate::api) async fn attach(
@@ -495,7 +623,7 @@ pub(in crate::api) async fn reopen_on_release(
 	id: i64,
 	ticket_id: Uuid,
 	expected: &SnoozeRelease
-) -> Result<Option<String>, DbErr> {
+) -> Result<Option<(String, SnoozeRelease)>, DbErr> {
 	let Some(locked) = Locked::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		"SELECT key, snooze_release FROM support_tracked_issues WHERE id = $1 AND \
@@ -510,9 +638,9 @@ pub(in crate::api) async fn reopen_on_release(
 	let current: Option<SnoozeRelease> = locked
 		.snooze_release
 		.and_then(|value| from_value(value).ok());
-	if current.as_ref() != Some(expected) {
+	let Some(release) = current.filter(|current| current == expected) else {
 		return Ok(None);
-	}
+	};
 	db.execute(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		"UPDATE support_tracked_issues SET state = 'open', snooze_release = NULL, \
@@ -520,7 +648,7 @@ pub(in crate::api) async fn reopen_on_release(
 		[id.into()]
 	))
 	.await?;
-	Ok(Some(locked.key))
+	Ok(Some((locked.key, release)))
 }
 
 async fn linked_issue(
@@ -667,13 +795,20 @@ async fn store(
 	Ok(())
 }
 
+pub(in crate::api) struct Written {
+	pub(in crate::api) tracked_issues: Vec<TrackedIssue>,
+	pub(in crate::api) reconciled: Reconciled
+}
+
+/// Applies `changes` to the locked `ticket`, then reconciles its status.
 pub(in crate::api) async fn write(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	ticket_id: Uuid,
+	ticket: support_tickets::Model,
 	changes: Vec<Cleaned<'_>>,
 	actor: Actor
-) -> SupportResult<Vec<TrackedIssue>> {
+) -> SupportResult<Written> {
+	let ticket_id = ticket.id;
 	let mut keys = HashSet::new();
 	for change in &changes {
 		if !keys.insert(change.key.clone()) {
@@ -733,7 +868,10 @@ pub(in crate::api) async fn write(
 		)
 		.await?;
 	}
-	of_ticket(db, cipher, ticket_id).await
+	Ok(Written {
+		tracked_issues: of_ticket(db, cipher, ticket_id).await?,
+		reconciled: reconcile(db, ticket, actor.user(), WAKE_OPEN).await?
+	})
 }
 
 pub(in crate::api) async fn remove(
@@ -791,10 +929,10 @@ fn combined(cipher: &MessageCipher, into: &Row, from: &Row) -> SupportResult<Mer
 			.map(|title| cipher.decrypt(title))
 			.transpose()
 	};
-	let kept = if rank(from.state()) < rank(into.state()) {
-		from
+	let (kept, other) = if rank(from.state()) < rank(into.state()) {
+		(from, into)
 	} else {
-		into
+		(into, from)
 	};
 	// Two different waits can't both be kept on one row, so the issue goes back
 	// to open for someone to look at.
@@ -812,7 +950,7 @@ fn combined(cipher: &MessageCipher, into: &Row, from: &Row) -> SupportResult<Mer
 		state,
 		resolution: kept.resolution,
 		resolution_detail: kept.resolution_detail.clone(),
-		issue_id: into.issue_id.or(from.issue_id),
+		issue_id: kept.issue_id.or(other.issue_id),
 		snooze_release: (state == TrackedState::WaitingRelease)
 			.then(|| kept.release())
 			.flatten(),
@@ -921,10 +1059,13 @@ pub(super) fn upsert_doc(op: TransformOperation) -> TransformOperation {
 			 (`{repo, number}`) attaches a GitHub issue already linked to the ticket \
 			 (`422 not_linked`). `title` and `resolution_detail` are redacted, at most \
 			 200 characters each. The ticket can't be resolved while any tracked issue \
-			 isn't `done`, nor put `on_hold` while one is `open`. At most 20 per ticket \
+			 isn't `done`, nor put `on_hold` while one is `open`; setting one `open` on \
+			 an `on_hold` ticket reopens it, unless it's in an incident. When staff, a \
+			 rule or the no-reply clock resolve or close the ticket, its unfinished \
+			 issues become `done` with the ticket's resolution. At most 20 per ticket \
 			 (`422 too_many`). Same ownership rules as the ticket update: `409 \
 			 gathering_only`, `409 not_agent_owned`, `409 turn_stale`. On a resolved or \
-			 closed ticket every listed issue must end `done` (`409 resolved`)."
+			 closed ticket every issue must stay `done` (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
@@ -956,26 +1097,27 @@ pub(super) async fn upsert(
 			SupportError::conflict("not_agent_owned", "The agent doesn't own this ticket")
 		});
 	}
-	let keys: Vec<String> = changes.iter().map(|change| change.key.clone()).collect();
-	let tracked_issues = write(
-		&txn,
-		cipher,
-		ticket.id,
-		changes,
-		Actor::Agent(caller.run_id)
-	)
-	.await?;
-	require_done_if_resolved(&txn, &ticket, &keys).await?;
+	let written =
+		write(&txn, cipher, ticket, changes, Actor::Agent(caller.run_id)).await?;
 	txn.commit().await?;
-	state.support_runtime.staff_events().ticket_updated(&ticket);
-	Ok(Json(TrackedList { tracked_issues }))
+	let done = &written.reconciled;
+	state
+		.support_runtime
+		.staff_events()
+		.ticket_updated(&done.ticket);
+	// The agent is mid-turn on this ticket, so its own change doesn't wake it.
+	snooze::wake_after(&state, &done.ticket, None, done.reopened).await;
+	Ok(Json(TrackedList {
+		tracked_issues: written.tracked_issues
+	}))
 }
 
 #[cfg(test)]
 mod tests {
 	use entities::{
 		prelude::*,
-		sea_orm_active_enums::{SupportResolution, SupportTicketStatus}
+		sea_orm_active_enums::{SupportResolution, SupportTicketStatus},
+		support_tickets
 	};
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
@@ -994,6 +1136,7 @@ mod tests {
 		Actor,
 		TrackedFields,
 		TrackedState,
+		WAKE_OPEN,
 		clean,
 		clean_key,
 		keep_on_split,
@@ -1011,7 +1154,10 @@ mod tests {
 		api::support::{
 			SupportError,
 			incidents,
-			snooze::{self, SnoozeRelease}
+			releases,
+			settings::SupportSettings,
+			snooze::{self, SnoozeRelease},
+			tickets
 		},
 		utils::encryption::MessageCipher
 	};
@@ -1132,13 +1278,29 @@ mod tests {
 		.id
 	}
 
-	async fn status(db: &DatabaseConnection, id: Uuid) -> SupportTicketStatus {
+	async fn load(db: &DatabaseConnection, id: Uuid) -> support_tickets::Model {
 		SupportTickets::find_by_id(id)
 			.one(db)
 			.await
 			.expect("test step")
 			.expect("test step")
-			.status
+	}
+
+	async fn status(db: &DatabaseConnection, id: Uuid) -> SupportTicketStatus {
+		load(db, id).await.status
+	}
+
+	async fn incident(db: &DatabaseConnection) -> Uuid {
+		let id = Uuid::new_v4();
+		run(
+			db,
+			&format!(
+				"INSERT INTO support_incidents (id, title, public_message) VALUES \
+				 ('{id}', 'Outage', 'Known')"
+			)
+		)
+		.await;
+		id
 	}
 
 	#[derive(Debug, FromQueryResult)]
@@ -1253,23 +1415,35 @@ mod tests {
 				.expect("test step"),
 			None
 		);
-		let key = reopen_on_release(&db, *id, ticket_id, &release)
+		let (key, reached) = reopen_on_release(&db, *id, ticket_id, &release)
 			.await
 			.expect("test step")
 			.expect("test step");
 		assert_eq!(key, "crash");
+		assert_eq!(reached, release);
 		let ticket = SupportTickets::find_by_id(ticket_id)
 			.one(&db)
 			.await
 			.expect("test step")
 			.expect("test step");
-		let ended =
-			snooze::end_tracked(&db, &cipher, ticket, &key, snooze::ENDED_BY_RELEASE)
-				.await
-				.expect("test step");
+		let ended = snooze::end_tracked(
+			&db,
+			&cipher,
+			ticket,
+			&key,
+			&reached.version,
+			snooze::ENDED_BY_RELEASE
+		)
+		.await
+		.expect("test step");
 		assert_eq!(ended.ticket.status, SupportTicketStatus::Open);
 		assert!(ended.reopened);
 		assert_eq!(ended.wake, Some(snooze::WAKE_RELEASE));
+		assert!(ended.note.internal && ended.note.to_agent);
+		assert_eq!(
+			cipher.decrypt(&ended.note.content).expect("test step"),
+			"The release for crash (1.2.0) reached the player. The ticket is open again."
+		);
 		let left = unfinished(&db, ticket_id).await.expect("test step");
 		assert_eq!(left.open, ["crash"]);
 		assert_eq!(left.not_done, ["crash", "hud"]);
@@ -1307,7 +1481,12 @@ mod tests {
 			let cipher = &cipher;
 			async move {
 				let change = clean(key, &fields, None)?;
-				write(db, cipher, ticket_id, vec![change], actor).await
+				let ticket = load(db, ticket_id).await;
+				Ok::<_, SupportError>(
+					write(db, cipher, ticket, vec![change], actor)
+						.await?
+						.tracked_issues
+				)
 			}
 		};
 
@@ -1395,7 +1574,8 @@ mod tests {
 			let cipher = &cipher;
 			async move {
 				let change = clean(key, &fields, None).expect("test step");
-				write(db, cipher, ticket_id, vec![change], agent)
+				let ticket = load(db, ticket_id).await;
+				write(db, cipher, ticket, vec![change], agent)
 					.await
 					.expect("test step");
 			}
@@ -1499,15 +1679,7 @@ mod tests {
 		};
 		let cipher = cipher();
 		let contact = contact(&db).await;
-		let incident = Uuid::new_v4();
-		run(
-			&db,
-			&format!(
-				"INSERT INTO support_incidents (id, title, public_message) VALUES \
-				 ('{incident}', 'Outage', 'Known')"
-			)
-		)
-		.await;
+		let incident = incident(&db).await;
 		let waiting = ticket(&db, contact, Some(incident)).await;
 		let plain = ticket(&db, contact, Some(incident)).await;
 		let change = TrackedFields {
@@ -1517,7 +1689,7 @@ mod tests {
 		write(
 			&db,
 			&cipher,
-			waiting,
+			load(&db, waiting).await,
 			vec![clean("hud", &change, None).expect("test step")],
 			Actor::Agent(Uuid::new_v4())
 		)
@@ -1525,12 +1697,7 @@ mod tests {
 		.expect("test step");
 
 		for id in [waiting, plain] {
-			let ticket = SupportTickets::find_by_id(id)
-				.one(&db)
-				.await
-				.expect("test step")
-				.expect("test step");
-			incidents::detach(&db, ticket, None, "staff")
+			incidents::detach(&db, load(&db, id).await, None, "staff")
 				.await
 				.expect("test step");
 		}
@@ -1584,5 +1751,212 @@ mod tests {
 		require_done_if_resolved(&db, &ticket, &keys("crash"))
 			.await
 			.expect("test step");
+	}
+
+	#[tokio::test]
+	async fn resolving_finishes_every_unfinished_tracked_issue() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let contact = contact(&db).await;
+		let ticket_id = ticket(&db, contact, None).await;
+		let staff = staff(&db).await;
+		run(
+			&db,
+			&format!(
+				"INSERT INTO support_tracked_issues (ticket_id, key, state, \
+				 snooze_release) VALUES ('{ticket_id}', 'crash', 'waiting_release', \
+				 '{}'), ('{ticket_id}', 'hud', 'open', NULL); INSERT INTO \
+				 support_tracked_issues (ticket_id, key, state, resolution, done_at) \
+				 VALUES ('{ticket_id}', 'old', 'done', 'answered', now())",
+				release(project(&db).await).stored()
+			)
+		)
+		.await;
+
+		let resolved = tickets::resolve(
+			&db,
+			load(&db, ticket_id).await,
+			SupportResolution::Fixed,
+			None,
+			Some(staff),
+			"staff"
+		)
+		.await
+		.expect("test step");
+		assert_eq!(resolved.status, SupportTicketStatus::Resolved);
+		let listed = of_ticket(&db, &cipher, ticket_id).await.expect("test step");
+		assert!(listed.iter().all(|issue| issue.state == TrackedState::Done));
+		let crash = &listed[0];
+		assert_eq!(crash.resolution, Some(SupportResolution::Fixed));
+		assert_eq!(crash.snooze_release, None);
+		assert!(crash.done_at.is_some());
+		assert_eq!(listed[2].resolution, Some(SupportResolution::Answered));
+		let events = tracked_events(&db, ticket_id).await;
+		let finished = events.last().expect("test step");
+		assert_eq!(finished.data["action"], "finished");
+		assert_eq!(finished.actor_user_id, Some(staff));
+		let mut keys: Vec<&str> = finished.data["keys"]
+			.as_array()
+			.expect("test step")
+			.iter()
+			.filter_map(|key| key.as_str())
+			.collect();
+		keys.sort_unstable();
+		assert_eq!(keys, ["crash", "hud"]);
+
+		let open = fields(Some(TrackedState::Open));
+		let reopen = clean("hud", &open, None).expect("test step");
+		let refused = write(&db, &cipher, resolved, vec![reopen], Actor::Staff(staff))
+			.await
+			.err()
+			.expect("refused");
+		assert_eq!(code(refused), "resolved");
+		run(
+			&db,
+			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
+		)
+		.await;
+		run(&db, &format!("DELETE FROM \"user\" WHERE id = {staff}")).await;
+	}
+
+	#[tokio::test]
+	async fn an_incident_fix_leaves_unfinished_work_unresolved() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let settings = SupportSettings::default();
+		let contact = contact(&db).await;
+		let incident_id = incident(&db).await;
+		let incident = SupportIncidents::find_by_id(incident_id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let working = ticket(&db, contact, Some(incident_id)).await;
+		let finished = ticket(&db, contact, Some(incident_id)).await;
+		run(
+			&db,
+			&format!(
+				"INSERT INTO support_tracked_issues (ticket_id, key) VALUES \
+				 ('{working}', 'crash')"
+			)
+		)
+		.await;
+
+		let sent = releases::fix_ticket(
+			&db,
+			&cipher,
+			&settings,
+			&incident,
+			None,
+			load(&db, working).await
+		)
+		.await
+		.expect("test step")
+		.expect("sent");
+		assert!(sent.delivered.message.is_some());
+		assert!(sent.reopened);
+		let after = load(&db, working).await;
+		assert_eq!(after.status, SupportTicketStatus::Open);
+		assert_eq!(after.resolution, None);
+		assert_eq!(after.incident_id, None);
+		assert_eq!(unfinished(&db, working).await.expect("test step").open, [
+			"crash"
+		]);
+		assert!(
+			releases::fix_ticket(
+				&db,
+				&cipher,
+				&settings,
+				&incident,
+				None,
+				load(&db, working).await
+			)
+			.await
+			.expect("test step")
+			.is_none()
+		);
+
+		let resolved = releases::fix_ticket(
+			&db,
+			&cipher,
+			&settings,
+			&incident,
+			None,
+			load(&db, finished).await
+		)
+		.await
+		.expect("test step")
+		.expect("sent");
+		assert_eq!(
+			resolved.delivered.ticket.status,
+			SupportTicketStatus::Resolved
+		);
+		run(
+			&db,
+			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
+		)
+		.await;
+		run(
+			&db,
+			&format!("DELETE FROM support_incidents WHERE id = '{incident_id}'")
+		)
+		.await;
+	}
+
+	#[tokio::test]
+	async fn a_staff_open_issue_reopens_and_wakes_a_held_ticket() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let contact = contact(&db).await;
+		let staff_id = staff(&db).await;
+		let staff = Actor::Staff(staff_id);
+		let incident = incident(&db).await;
+		let put = |ticket_id: Uuid, state: TrackedState| {
+			let db = &db;
+			let cipher = &cipher;
+			async move {
+				let fields = fields(Some(state));
+				let change = clean("crash", &fields, None).expect("test step");
+				write(db, cipher, load(db, ticket_id).await, vec![change], staff)
+					.await
+					.expect("test step")
+					.reconciled
+			}
+		};
+
+		let held = ticket(&db, contact, None).await;
+		let done = put(held, TrackedState::Open).await;
+		assert!(done.reopened);
+		assert_eq!(done.wake, Some(WAKE_OPEN));
+		assert_eq!(status(&db, held).await, SupportTicketStatus::Open);
+
+		let waiting = ticket(&db, contact, None).await;
+		let done = put(waiting, TrackedState::WaitingPlayer).await;
+		assert!(!done.reopened);
+		assert_eq!(done.wake, None);
+		assert_eq!(status(&db, waiting).await, SupportTicketStatus::OnHold);
+
+		let in_incident = ticket(&db, contact, Some(incident)).await;
+		let done = put(in_incident, TrackedState::Open).await;
+		assert!(!done.reopened);
+		assert_eq!(done.wake, Some(WAKE_OPEN));
+		assert_eq!(status(&db, in_incident).await, SupportTicketStatus::OnHold);
+		run(
+			&db,
+			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
+		)
+		.await;
+		run(&db, &format!("DELETE FROM \"user\" WHERE id = {staff_id}")).await;
+		run(
+			&db,
+			&format!("DELETE FROM support_incidents WHERE id = '{incident}'")
+		)
+		.await;
 	}
 }

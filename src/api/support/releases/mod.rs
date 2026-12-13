@@ -64,24 +64,28 @@ use self::{
 	notes::Release,
 	sources::{BundleIndex, Facts, ModrinthVersion, Sources, modrinth_out}
 };
-use crate::api::{
-	ApiState,
-	support::{
-		SupportError,
-		SupportResult,
-		agent::tracked,
-		alerts::{self, RELEASE_CHECKS_FAILING},
-		contacts,
-		copy,
-		events,
-		guardrails,
-		incidents,
-		snooze::{self, SnoozeRelease},
-		staff::views::open_json,
-		test_builds,
-		tickets,
-		versions::at_least
-	}
+use crate::{
+	api::{
+		ApiState,
+		support::{
+			SupportError,
+			SupportResult,
+			agent::tracked,
+			alerts::{self, RELEASE_CHECKS_FAILING},
+			contacts,
+			copy,
+			events,
+			guardrails,
+			incidents,
+			settings::SupportSettings,
+			snooze::{self, SnoozeRelease},
+			staff::views::open_json,
+			test_builds,
+			tickets,
+			versions::at_least
+		}
+	},
+	utils::encryption::MessageCipher
 };
 
 const TICK: Duration = Duration::from_secs(60);
@@ -1223,11 +1227,13 @@ async fn fire_tracked(
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(false);
 	};
-	let Some(key) = tracked::reopen_on_release(&txn, id, ticket.id, expected).await?
+	let Some((key, release)) =
+		tracked::reopen_on_release(&txn, id, ticket.id, expected).await?
 	else {
 		return Ok(false);
 	};
-	let ended = snooze::end_tracked(&txn, cipher, ticket, &key, reason).await?;
+	let ended =
+		snooze::end_tracked(&txn, cipher, ticket, &key, &release.version, reason).await?;
 	txn.commit().await?;
 	snooze::after_end(state, &ended).await;
 	Ok(true)
@@ -1266,8 +1272,54 @@ pub(in crate::api) async fn send_incident_fix(
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(false);
 	};
-	if ticket.incident_id != Some(incident.id) {
+	let Some(sent) = fix_ticket(
+		&txn,
+		cipher,
+		&settings.support,
+		incident,
+		project.as_ref(),
+		ticket
+	)
+	.await?
+	else {
 		return Ok(false);
+	};
+	txn.commit().await?;
+	let ticket = &sent.delivered.ticket;
+	after_deliver(state, &sent.delivered).await;
+	state.support_runtime.agent_events().incident_updated(
+		ticket,
+		incident.id,
+		"fix_sent"
+	);
+	snooze::wake_after(
+		state,
+		ticket,
+		sent.reopened.then_some(tracked::WAKE_OPEN),
+		sent.reopened
+	)
+	.await;
+	Ok(true)
+}
+
+pub(in crate::api) struct FixSent {
+	pub(in crate::api) delivered: Delivered,
+	pub(in crate::api) reopened: bool
+}
+
+/// Sends the incident's fix to the locked `ticket` once and resolves it. A
+/// ticket with unfinished tracked issues leaves the incident unresolved
+/// instead, so whoever works them still can.
+pub(in crate::api) async fn fix_ticket(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &SupportSettings,
+	incident: &support_incidents::Model,
+	project: Option<&support_projects::Model>,
+	ticket: support_tickets::Model
+) -> SupportResult<Option<FixSent>> {
+	if ticket.incident_id != Some(incident.id) {
+		return Ok(None);
 	}
 	let sent = SupportEvents::find()
 		.filter(support_events::Column::TicketId.eq(ticket.id))
@@ -1277,19 +1329,26 @@ pub(in crate::api) async fn send_incident_fix(
 			 support_events.data->>'incident_id' = $1",
 			[incident.id.to_string()]
 		))
-		.count(&txn)
+		.count(db)
 		.await?;
 	if sent > 0 {
-		return Ok(false);
+		return Ok(None);
 	}
-	let text = fix_text(incident, project.as_ref());
-	let mut delivered = deliver(&txn, cipher, &settings.support, ticket, &text).await?;
-	if !matches!(
+	let text = fix_text(incident, project);
+	let mut delivered = deliver(db, cipher, settings, ticket, &text).await?;
+	let live = !matches!(
 		delivered.ticket.status,
 		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
-	) {
+	);
+	let mut reopened = false;
+	if live
+		&& tracked::unfinished(db, delivered.ticket.id)
+			.await?
+			.not_done
+			.is_empty()
+	{
 		delivered.ticket = tickets::resolve(
-			&txn,
+			db,
 			delivered.ticket.clone(),
 			SupportResolution::KnownIssue,
 			None,
@@ -1297,9 +1356,14 @@ pub(in crate::api) async fn send_incident_fix(
 			"incident_fix"
 		)
 		.await?;
+	} else if live {
+		let held = delivered.ticket.status == SupportTicketStatus::OnHold;
+		delivered.ticket =
+			incidents::leave(db, delivered.ticket.clone(), None, "fix").await?;
+		reopened = held && delivered.ticket.status == SupportTicketStatus::Open;
 	}
 	events::write(
-		&txn,
+		db,
 		delivered.ticket.id,
 		None,
 		incidents::EVENT_KIND,
@@ -1310,14 +1374,10 @@ pub(in crate::api) async fn send_incident_fix(
 		})
 	)
 	.await?;
-	txn.commit().await?;
-	after_deliver(state, &delivered).await;
-	state.support_runtime.agent_events().incident_updated(
-		&delivered.ticket,
-		incident.id,
-		"fix_sent"
-	);
-	Ok(true)
+	Ok(Some(FixSent {
+		delivered,
+		reopened
+	}))
 }
 
 fn shipped_match(

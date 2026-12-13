@@ -340,6 +340,29 @@ pub(in crate::api) async fn detach(
 	actor: Option<i32>,
 	by: &str
 ) -> Result<support_tickets::Model, DbErr> {
+	if ticket.incident_id.is_none() {
+		return Ok(ticket);
+	}
+	let person_owned = matches!(
+		ticket.assignment,
+		Some(SupportAssignment::Claimed | SupportAssignment::Assigned)
+	);
+	let ticket = leave(db, ticket, actor, by).await?;
+	if person_owned {
+		return ownership::release(db, ticket, actor, "release", Some("incident_detach"))
+			.await;
+	}
+	Ok(ticket)
+}
+
+/// Takes the ticket out of its incident and reopens it unless it still waits on
+/// a snooze or a tracked release. Who owns it doesn't change.
+pub(in crate::api) async fn leave(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	actor: Option<i32>,
+	by: &str
+) -> Result<support_tickets::Model, DbErr> {
 	let Some(incident_id) = ticket.incident_id else {
 		return Ok(ticket);
 	};
@@ -348,10 +371,6 @@ pub(in crate::api) async fn detach(
 		&& !snooze::still_waiting(db, &ticket).await?;
 	let now = Utc::now().fixed_offset();
 	let unowned = ticket.assignment.is_none();
-	let person_owned = matches!(
-		ticket.assignment,
-		Some(SupportAssignment::Claimed | SupportAssignment::Assigned)
-	);
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	active.incident_id = Set(None);
 	if reopen {
@@ -379,10 +398,6 @@ pub(in crate::api) async fn detach(
 			json!({ "from": previous, "to": SupportTicketStatus::Open, "reason": "incident_detach" })
 		)
 		.await?;
-	}
-	if person_owned {
-		return ownership::release(db, ticket, actor, "release", Some("incident_detach"))
-			.await;
 	}
 	Ok(ticket)
 }

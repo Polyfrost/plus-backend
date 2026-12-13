@@ -368,6 +368,20 @@ async fn due_audits(
 	.await
 }
 
+async fn audit_wakes_last_hour(
+	db: &impl ConnectionTrait,
+	now: DateTime<Utc>
+) -> Result<u64, DbErr> {
+	SupportEvents::find()
+		.filter(support_events::Column::Kind.eq(AUDIT_EVENT))
+		.filter(
+			support_events::Column::CreatedAt
+				.gt((now - TimeDelta::hours(1)).fixed_offset())
+		)
+		.count(db)
+		.await
+}
+
 /// Wakes the agent with reason `audit` on quiet tickets it owns, so it re-reads
 /// each one about once per `audit_wake_hours` and catches dropped work.
 pub(in crate::api) async fn wake_audits(state: &ApiState) -> SupportResult<bool> {
@@ -378,10 +392,16 @@ pub(in crate::api) async fn wake_audits(state: &ApiState) -> SupportResult<bool>
 	}
 	let now = Utc::now();
 	let half_cap = u64::from(agent.caps.turns_per_hour.div_ceil(2));
-	if pacing::step() >= 2
-		|| pacing::exhausted()
-		|| pacing::turns_last_hour(&state.database, now).await? >= half_cap
-	{
+	if pacing::step() >= 2 || pacing::exhausted() {
+		return Ok(false);
+	}
+	// Audit wakes can sit queued before their turns start, so this hour's wakes
+	// count against the half cap too. Audits that already started count twice,
+	// which only makes this stricter.
+	let used = pacing::turns_last_hour(&state.database, now).await?
+		+ audit_wakes_last_hour(&state.database, now).await?;
+	let room = half_cap.saturating_sub(used);
+	if room == 0 {
 		return Ok(false);
 	}
 	let every = TimeDelta::hours(i64::from(agent.audit_wake_hours));
@@ -394,7 +414,7 @@ pub(in crate::api) async fn wake_audits(state: &ApiState) -> SupportResult<bool>
 			agent.effective_mode(row.category.as_deref(), &row.project_ids)
 				!= AgentMode::Off
 		})
-		.take(AUDITS_PER_SWEEP);
+		.take(AUDITS_PER_SWEEP.min(usize::try_from(room).unwrap_or(usize::MAX)));
 	for row in due {
 		match audit_one(state, row.id, every).await {
 			Ok(Some(ticket)) => state

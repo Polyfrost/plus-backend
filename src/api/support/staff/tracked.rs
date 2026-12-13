@@ -16,6 +16,7 @@ use crate::api::{
 		SupportResult,
 		agent::tracked::{self, Actor, TrackedFields, TrackedList},
 		releases,
+		snooze,
 		staff::access::{ManageGate, Need, StaffGate}
 	}
 };
@@ -36,8 +37,13 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 to the ticket). Fields left out keep their value. Resolutions follow the \
 			 ticket's staff rules: `duplicate` and `known_issue` are refused, \
 			 `bug_filed` needs a filed issue linked to the ticket (`422 no_issue`). The \
-			 agent's resolve and hold gates don't apply. Answers the ticket's full \
-			 list. Requires `MANAGE_SUPPORT`."
+			 agent's resolve and hold gates don't apply, but on a resolved or closed \
+			 ticket every issue must stay `done` (`409 resolved`), since resolving or \
+			 closing a ticket marks its unfinished issues `done` with the ticket's \
+			 resolution (`wont_fix` when it has none). An `open` issue on an `on_hold` \
+			 ticket reopens it, or keeps an incident's ticket on hold, and wakes the \
+			 agent with `tracked_open`. Answers the ticket's full list. Requires \
+			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -55,17 +61,24 @@ pub(super) async fn put(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	staff.require(&txn, &ticket, Need::Manage).await?;
-	let tracked_issues = tracked::write(
+	let written = tracked::write(
 		&txn,
 		cipher,
-		ticket.id,
+		ticket,
 		vec![change],
 		Actor::Staff(staff.user.id)
 	)
 	.await?;
 	txn.commit().await?;
-	state.support_runtime.staff_events().ticket_updated(&ticket);
-	Ok(Json(TrackedList { tracked_issues }))
+	let done = &written.reconciled;
+	state
+		.support_runtime
+		.staff_events()
+		.ticket_updated(&done.ticket);
+	snooze::wake_after(&state, &done.ticket, done.wake, done.reopened).await;
+	Ok(Json(TrackedList {
+		tracked_issues: written.tracked_issues
+	}))
 }
 
 pub(super) fn delete_doc(op: TransformOperation) -> TransformOperation {

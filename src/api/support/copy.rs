@@ -687,11 +687,18 @@ pub(crate) fn snooze_ended(number: i64) -> String {
 pub(crate) const SNOOZE_ENDED: &str = "Snooze ended.";
 pub(crate) const SNOOZE_ENDED_REOPENED: &str = "Snooze ended. The ticket is open again.";
 
-pub(crate) fn tracked_release_reached(key: &str, reopened: bool) -> String {
+pub(crate) fn tracked_release_reached(
+	key: &str,
+	version: &str,
+	reopened: bool
+) -> String {
 	if reopened {
-		format!("The release for {key} reached the player. The ticket is open again.")
+		format!(
+			"The release for {key} ({version}) reached the player. The ticket is open \
+			 again."
+		)
 	} else {
-		format!("The release for {key} reached the player.")
+		format!("The release for {key} ({version}) reached the player.")
 	}
 }
 

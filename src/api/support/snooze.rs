@@ -1,7 +1,7 @@
 use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
 	prelude::*,
-	sea_orm_active_enums::{SupportAssignment, SupportTicketStatus},
+	sea_orm_active_enums::{SupportAssignment, SupportAuthorKind, SupportTicketStatus},
 	support_messages,
 	support_tickets
 };
@@ -32,7 +32,7 @@ use crate::{
 			contacts,
 			copy,
 			events,
-			messages,
+			messages::{self, NewMessage},
 			player::announce_ticket,
 			push::{Audience, PushKind},
 			staff::access::owner_of
@@ -150,47 +150,30 @@ pub(super) async fn end_tracked(
 	cipher: &MessageCipher,
 	ticket: support_tickets::Model,
 	key: &str,
+	version: &str,
 	reason: &'static str
-) -> Result<Ended, DbErr> {
-	let previous = ticket.status;
-	let reopen = previous == SupportTicketStatus::OnHold && ticket.incident_id.is_none();
-	let wake =
-		(ticket.assignment == Some(SupportAssignment::Agent)).then_some(WAKE_RELEASE);
-	let mut active: support_tickets::ActiveModel = ticket.into();
-	active.updated_at = Set(Utc::now().fixed_offset());
-	if reopen {
-		active.status = Set(SupportTicketStatus::Open);
-		active.pending_since = Set(None);
-		active.reminded_at = Set(None);
-		active.greeting_hold_at = Set(None);
-	}
-	let updated = active.update(db).await?;
+) -> SupportResult<Ended> {
+	let done = tracked::reconcile(db, ticket, None, WAKE_RELEASE).await?;
+	let wake = (done.ticket.assignment == Some(SupportAssignment::Agent))
+		.then_some(WAKE_RELEASE);
 	let mut data = json!({ "action": "ended", "reason": reason, "key": key });
 	if let Some(wake) = wake {
 		data["wake"] = wake.into();
 	}
-	events::write(db, updated.id, None, EVENT_KIND, data).await?;
-	if reopen {
-		events::write(
-			db,
-			updated.id,
-			None,
-			"status",
-			json!({ "from": previous, "to": SupportTicketStatus::Open, "reason": "snooze_end", "key": key })
-		)
-		.await?;
-	}
-	let note = messages::system_note(
-		db,
-		cipher,
-		updated.id,
-		&copy::tracked_release_reached(key, reopen)
-	)
+	events::write(db, done.ticket.id, None, EVENT_KIND, data).await?;
+	let note = messages::insert(db, cipher, NewMessage {
+		ticket_id: done.ticket.id,
+		author_kind: Some(SupportAuthorKind::System),
+		content: &copy::tracked_release_reached(key, version, done.reopened),
+		internal: true,
+		to_agent: true,
+		..Default::default()
+	})
 	.await?;
 	Ok(Ended {
-		ticket: updated,
+		ticket: done.ticket,
 		note,
-		reopened: reopen,
+		reopened: done.reopened,
 		wake
 	})
 }
@@ -230,9 +213,9 @@ pub(super) async fn after_end(state: &ApiState, ended: &Ended) {
 	let ticket = &ended.ticket;
 	runtime.staff_events().ticket_updated(ticket);
 	runtime.staff_events().message(ticket, &ended.note);
-	if let Some(reason) = ended.wake {
-		runtime.agent_events().wake(ticket, reason);
-	} else if let Some(owner) = owner_of(ticket) {
+	if ended.wake.is_none()
+		&& let Some(owner) = owner_of(ticket)
+	{
 		runtime.push().ticket(
 			Audience::User(owner),
 			PushKind::OwnerReply,
@@ -240,7 +223,22 @@ pub(super) async fn after_end(state: &ApiState, ended: &Ended) {
 			Some(copy::snooze_ended(ticket.number))
 		);
 	}
-	if !ended.reopened {
+	wake_after(state, ticket, ended.wake, ended.reopened).await;
+}
+
+/// Wakes the agent with `wake` and, when the ticket reopened, shows the player.
+/// Every reopen or wake decided for a snooze or a tracked issue goes through
+/// here after commit.
+pub(in crate::api) async fn wake_after(
+	state: &ApiState,
+	ticket: &support_tickets::Model,
+	wake: Option<&str>,
+	reopened: bool
+) {
+	if let Some(reason) = wake {
+		state.support_runtime.agent_events().wake(ticket, reason);
+	}
+	if !reopened {
 		return;
 	}
 	match contacts::by_id(&state.database, ticket.contact_id).await {
@@ -254,7 +252,7 @@ pub(super) async fn after_end(state: &ApiState, ended: &Ended) {
 		}
 		Ok(None) => {}
 		Err(error) =>
-			tracing::warn!(error = %error, "couldn't load a snoozed ticket's contact"),
+			tracing::warn!(error = %error, "couldn't load a reopened ticket's contact"),
 	}
 }
 

@@ -72,6 +72,7 @@ use crate::api::{
 		rules,
 		settings::AgentMode,
 		slots,
+		snooze,
 		staff::{
 			TicketPath,
 			access::{APPEAL, ManageGate, Need, StaffGate},
@@ -819,7 +820,14 @@ pub(super) async fn merge(
 	}
 	let mut active: support_tickets::ActiveModel = target.into();
 	active.updated_at = Set(now);
-	let target = active.update(&txn).await?;
+	let reconciled = tracked::reconcile(
+		&txn,
+		active.update(&txn).await?,
+		Some(me),
+		tracked::WAKE_OPEN
+	)
+	.await?;
+	let target = reconciled.ticket.clone();
 
 	let slot = merged.slot;
 	let (closed, orphans) = tickets::close(&txn, merged, Some(me), "merge").await?;
@@ -884,6 +892,8 @@ pub(super) async fn merge(
 
 	let runtime = &state.support_runtime;
 	runtime.stream().wake();
+	// The target is announced to the player below.
+	snooze::wake_after(&state, &target, reconciled.wake, false).await;
 	choices::delete_dropped(&state, &settled.dropped_keys).await;
 	let staff_events = runtime.staff_events();
 	staff_events.ticket_updated(&merged);
