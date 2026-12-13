@@ -90,9 +90,6 @@ async fn rename(
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
 	}
-	if group.kind == GroupKind::Support {
-		return Err(GroupError::SupportManaged);
-	}
 	if is_special(&group) {
 		return Err(GroupError::SpecialChatImmutable);
 	}
@@ -121,9 +118,6 @@ async fn add(
 	let group = load_group(&state, id).await?;
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
-	}
-	if group.kind == GroupKind::Support {
-		return Err(GroupError::SupportManaged);
 	}
 	if group.kind == GroupKind::Party {
 		return Err(GroupError::PartyManaged);
@@ -168,9 +162,6 @@ async fn remove(
 	let group = load_group(&state, id).await?;
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
-	}
-	if group.kind == GroupKind::Support {
-		return Err(GroupError::SupportManaged);
 	}
 	if group.kind == GroupKind::Party {
 		return Err(GroupError::PartyManaged);

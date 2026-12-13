@@ -84,6 +84,8 @@ def _call(method, path, token, cookie, origin, body, headers, key):
 		request.add_header("Content-Type", "application/json")
 	try:
 		with urllib.request.urlopen(request) as response:
+			if response.headers.get("Content-Type", "").startswith("text/event-stream"):
+				return response.status, "", response.headers
 			return response.status, response.read().decode(), response.headers
 	except urllib.error.HTTPError as error:
 		return error.code, error.read().decode(), error.headers
@@ -175,6 +177,12 @@ def test_route_matrix(admin):
 	_, unrelated, _ = player_with(admin, UNUSED_BIT)
 	admin_game = dev_login(ADMIN, game=True)
 	for method, path, required, operation in routes:
+		if required == 0:
+			url, label = fill(path, operation), f"{method.upper()} {path}"
+			check(call(method, url)[0] == 401, f"{label}: anonymous -> 401")
+			check(call(method, url, admin)[0] not in (401, 403), f"{label}: any dashboard role")
+			check(call(method, url, admin_game)[0] == 403, f"{label}: administrator's game token -> 403")
+			continue
 		cache = (required, operation.get("any_mask"))
 		if cache not in tokens:
 			_, exact, _ = player_with(admin, required)
@@ -182,7 +190,7 @@ def test_route_matrix(admin):
 			tokens[cache] = (exact, others)
 		exact, others = tokens[cache]
 		if cache not in keys:
-			keyable = required & KEY_FORBIDDEN == 0
+			keyable = required & KEY_FORBIDDEN == 0 and not operation.get("x-player-only")
 			keys[cache] = (
 				create_key(admin, required)[0] if keyable else None,
 				create_key(admin, U64 & ~KEY_FORBIDDEN & ~operation.get("any_mask", required))[0],

@@ -1,0 +1,935 @@
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use entities::{
+	prelude::*,
+	sea_orm_active_enums::{
+		SupportAttachmentKind,
+		SupportAttachmentStorage,
+		SupportAuthorKind,
+		SupportChannel,
+		SupportDeliveryKind,
+		SupportDeliveryStatus,
+		SupportTicketStatus
+	},
+	support_attachments,
+	support_contacts,
+	support_deliveries,
+	support_events,
+	support_messages,
+	support_requests,
+	support_tickets
+};
+use reqwest::{Client, Url};
+use s3::Bucket;
+use schemars::JsonSchema;
+use sea_orm::{
+	ActiveModelTrait,
+	ColumnTrait,
+	ConnectionTrait,
+	DbErr,
+	EntityTrait,
+	PaginatorTrait,
+	QueryFilter,
+	QueryOrder,
+	QuerySelect,
+	QueryTrait,
+	Set,
+	sea_query::Expr
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+	api::support::{
+		SupportResult,
+		attachments::{self, Sniffed},
+		contacts,
+		copy,
+		deliveries::{self, Outgoing, PRIMARY, SECONDARY, SUCCESS},
+		encrypted::open_delivery_components,
+		localized,
+		persona,
+		requests,
+		settings::{AgentMode, SupportSettings},
+		staff::replies::MESSAGE_DELETED
+	},
+	utils::encryption::MessageCipher
+};
+
+const CDN_HOSTS: &[&str] = &["cdn.discordapp.com", "media.discordapp.net"];
+const FETCH_ATTEMPTS: u32 = 3;
+const MISSED_LOOKBACK_DAYS: i64 = 30;
+pub(super) const RESENT: &str = "resent";
+
+pub(super) struct Route {
+	pub(super) slot: i16,
+	pub(super) discord_user_id: String
+}
+
+pub(super) async fn route(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	contact: &support_contacts::Model
+) -> Result<Option<Route>, DbErr> {
+	let (Some(slot), Some(discord_user_id)) =
+		(ticket.slot, contact.discord_user_id.clone())
+	else {
+		return Ok(None);
+	};
+	if ticket.status == SupportTicketStatus::Closed {
+		return Ok(None);
+	}
+	let discord = contact.user_id.is_none() || routed_by_messages(db, ticket.id).await?;
+	Ok(discord.then_some(Route {
+		slot,
+		discord_user_id
+	}))
+}
+
+pub(super) async fn routes_to_discord(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	let discord_only = SupportContacts::find()
+		.inner_join(SupportTickets)
+		.filter(support_tickets::Column::Id.eq(ticket_id))
+		.filter(support_contacts::Column::UserId.is_null())
+		.filter(support_contacts::Column::DiscordUserId.is_not_null())
+		.count(db)
+		.await?
+		> 0;
+	if discord_only {
+		return Ok(true);
+	}
+	routed_by_messages(db, ticket_id).await
+}
+
+async fn routed_by_messages(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	match latest_routed(db, ticket_id).await? {
+		Some(message) => Ok(message.channel == SupportChannel::Discord),
+		None => inherits_route(db, ticket_id).await
+	}
+}
+
+async fn inherits_route(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	Ok(SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq("merge"))
+		.all(db)
+		.await?
+		.iter()
+		.any(|event| {
+			event.data.get("action").and_then(Value::as_str) == Some("split_from")
+				&& event.data.get("discord_route").and_then(Value::as_bool) == Some(true)
+		}))
+}
+
+pub(super) async fn latest_routed(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<Option<support_messages::Model>, DbErr> {
+	SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::AwaitingChoice.eq(false))
+		.filter(
+			support_messages::Column::Id.not_in_subquery(
+				SupportRequests::find()
+					.select_only()
+					.column(support_requests::Column::MessageId)
+					.filter(support_requests::Column::TicketId.eq(ticket_id))
+					.filter(support_requests::Column::MessageId.is_not_null())
+					.into_query()
+			)
+		)
+		.filter(
+			support_messages::Column::Id.not_in_subquery(
+				SupportEvents::find()
+					.select_only()
+					.column_as(
+						Expr::cust("(support_events.data->>'message_id')::bigint"),
+						"message_id"
+					)
+					.filter(support_events::Column::TicketId.eq(ticket_id))
+					.filter(support_events::Column::Kind.eq(requests::EVENT_KIND))
+					.filter(Expr::cust(
+						"support_events.data->>'action' = 'wrong_file' AND \
+						 support_events.data->>'message_id' IS NOT NULL"
+					))
+					.into_query()
+			)
+		)
+		.order_by_desc(support_messages::Column::Id)
+		.one(db)
+		.await
+}
+
+pub(super) struct Say<'a> {
+	pub(super) ticket_id: Option<Uuid>,
+	pub(super) message_id: Option<i64>,
+	pub(super) content: &'a str,
+	pub(super) components: Value,
+	pub(super) extra: Value
+}
+
+impl<'a> Say<'a> {
+	pub(super) fn text(ticket_id: Option<Uuid>, content: &'a str) -> Self {
+		Self {
+			ticket_id,
+			message_id: None,
+			content,
+			components: json!([]),
+			extra: json!({})
+		}
+	}
+}
+
+pub(super) async fn say(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	slot: i16,
+	discord_user_id: &str,
+	say: Say<'_>
+) -> Result<Uuid, DbErr> {
+	deliveries::enqueue_message(db, cipher, Outgoing {
+		slot,
+		discord_user_id,
+		ticket_id: say.ticket_id,
+		message_id: say.message_id,
+		content: say.content,
+		components: say.components,
+		extra: say.extra
+	})
+	.await
+}
+
+pub(super) fn category_id(ticket_id: Uuid, category: &str) -> String {
+	format!("cat:{}:{category}", ticket_id.simple())
+}
+
+pub(super) fn link_id(discord_user_id: &str) -> String {
+	format!("link:{discord_user_id}")
+}
+
+pub(super) fn solved_id(ticket_id: Uuid, self_resolved: bool) -> String {
+	format!(
+		"solved:{}:{}",
+		ticket_id.simple(),
+		if self_resolved { "self" } else { "fixed" }
+	)
+}
+
+pub(super) fn solved_row(ticket_id: Uuid) -> Value {
+	json!({
+		"type": 1,
+		"components": [
+			{
+				"type": 2,
+				"style": SUCCESS,
+				"label": copy::ITS_FIXED,
+				"emoji": { "name": "\u{2705}" },
+				"custom_id": solved_id(ticket_id, false),
+			},
+			deliveries::button(SECONDARY, copy::FIXED_MYSELF, &solved_id(ticket_id, true)),
+		],
+	})
+}
+
+pub(super) fn rating_id(ticket_id: Uuid, up: bool) -> String {
+	format!(
+		"rate:{}:{}",
+		ticket_id.simple(),
+		if up { "up" } else { "down" }
+	)
+}
+
+pub(super) fn same_id(choice_id: Uuid) -> String {
+	format!("same:{}", choice_id.simple())
+}
+
+pub(super) fn new_id(choice_id: Uuid) -> String { format!("new:{}", choice_id.simple()) }
+
+pub(super) fn category_components(
+	settings: &SupportSettings,
+	ticket_id: Uuid,
+	picked: Option<&str>
+) -> Vec<Value> {
+	let buttons: Vec<Value> = settings
+		.categories
+		.iter()
+		.map(|category| {
+			let style = if picked == Some(category.as_str()) {
+				PRIMARY
+			} else {
+				SECONDARY
+			};
+			deliveries::button(
+				style,
+				copy::category_label(category),
+				&category_id(ticket_id, category)
+			)
+		})
+		.collect();
+	match deliveries::rows(buttons) {
+		Value::Array(rows) => rows,
+		_ => Vec::new()
+	}
+}
+
+pub(super) fn link_row(discord_user_id: &str) -> Value {
+	json!({
+		"type": 1,
+		"components": [deliveries::button(SECONDARY, copy::LINK_BUTTON, &link_id(discord_user_id))],
+	})
+}
+
+pub(super) fn rating_row(ticket_id: Uuid) -> Value {
+	json!({
+		"type": 1,
+		"components": [
+			{ "type": 2, "style": SECONDARY, "emoji": { "name": "\u{1F44D}" }, "custom_id": rating_id(ticket_id, true) },
+			{ "type": 2, "style": SECONDARY, "emoji": { "name": "\u{1F44E}" }, "custom_id": rating_id(ticket_id, false) },
+		],
+	})
+}
+
+pub(super) fn welcome_components(
+	settings: &SupportSettings,
+	ticket: &support_tickets::Model,
+	discord_user_id: &str,
+	linked: bool
+) -> Value {
+	let mut rows = category_components(settings, ticket.id, ticket.category.as_deref());
+	rows.truncate(if linked { 5 } else { 4 });
+	if !linked {
+		rows.push(link_row(discord_user_id));
+	}
+	Value::Array(rows)
+}
+
+pub(super) async fn send_welcome(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &SupportSettings,
+	mode: AgentMode,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model,
+	welcome: &support_messages::Model
+) -> Result<Option<Uuid>, DbErr> {
+	let Some(route) = route(db, ticket, contact).await? else {
+		return Ok(None);
+	};
+	send_welcome_via(db, cipher, settings, mode, contact, ticket, welcome, route)
+		.await
+		.map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_welcome_via(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &SupportSettings,
+	mode: AgentMode,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model,
+	welcome: &support_messages::Model,
+	route: Route
+) -> Result<Uuid, DbErr> {
+	let previous = match ticket.previous_ticket_id {
+		Some(id) => SupportTickets::find_by_id(id)
+			.one(db)
+			.await?
+			.map(|previous| previous.number),
+		None => None
+	};
+	let linked = contact.user_id.is_some();
+	let mut content = format!(
+		"{}\n{}",
+		localized::welcome(
+			ticket.language.as_deref(),
+			&settings.help_url,
+			mode,
+			persona::name(ticket)
+		),
+		copy::ticket_number_line(ticket.number, previous)
+	);
+	if !linked {
+		content.push_str("\n\n");
+		content.push_str(copy::welcome_link_line());
+	}
+	say(db, cipher, route.slot, &route.discord_user_id, Say {
+		ticket_id: Some(ticket.id),
+		message_id: Some(welcome.id),
+		content: &content,
+		components: welcome_components(settings, ticket, &route.discord_user_id, linked),
+		extra: json!({ "welcome_mode": mode })
+	})
+	.await
+}
+
+pub(super) async fn line(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model,
+	content: &str,
+	components: Value
+) -> Result<Option<Uuid>, DbErr> {
+	let Some(route) = route(db, ticket, contact).await? else {
+		return Ok(None);
+	};
+	let id = say(db, cipher, route.slot, &route.discord_user_id, Say {
+		components,
+		..Say::text(Some(ticket.id), content)
+	})
+	.await?;
+	Ok(Some(id))
+}
+
+pub(super) async fn solved_line(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model,
+	text: &str,
+	with_rating: bool
+) -> Result<Option<Uuid>, DbErr> {
+	if !with_rating {
+		return line(db, cipher, contact, ticket, text, json!([])).await;
+	}
+	let content = format!("{text}\n\n{}", copy::DID_THIS_HELP);
+	line(
+		db,
+		cipher,
+		contact,
+		ticket,
+		&content,
+		json!([rating_row(ticket.id)])
+	)
+	.await
+}
+
+pub(super) async fn slot_switch(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model
+) -> Result<(), DbErr> {
+	let (Some(slot), Some(discord_user_id)) =
+		(ticket.slot, contact.discord_user_id.as_deref())
+	else {
+		return Ok(());
+	};
+	if contacts::dm_channel(contact, slot).is_none() {
+		return Ok(());
+	}
+	say(
+		db,
+		cipher,
+		slot,
+		discord_user_id,
+		Say::text(Some(ticket.id), &copy::slot_switch(ticket.number))
+	)
+	.await?;
+	Ok(())
+}
+
+pub(super) async fn resend_missed(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	via_slot: i16
+) -> SupportResult<()> {
+	let Some(discord_user_id) = contact.discord_user_id.as_deref() else {
+		return Ok(());
+	};
+	let now = Utc::now();
+	let missed = SupportDeliveries::find()
+		.filter(support_deliveries::Column::DiscordUserId.eq(discord_user_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Failed))
+		.filter(support_deliveries::Column::LastError.ne(RESENT))
+		.filter(support_deliveries::Column::LastError.ne(MESSAGE_DELETED))
+		.filter(support_deliveries::Column::TicketId.is_not_null())
+		.filter(
+			support_deliveries::Column::CreatedAt
+				.gt((now - TimeDelta::days(MISSED_LOOKBACK_DAYS)).fixed_offset())
+		)
+		.order_by_asc(support_deliveries::Column::CreatedAt)
+		.all(db)
+		.await?;
+	let mut by_ticket: Vec<(Uuid, Vec<support_deliveries::Model>)> = Vec::new();
+	for row in missed {
+		let Some(ticket_id) = row.ticket_id else {
+			continue;
+		};
+		match by_ticket.iter_mut().find(|(id, _)| *id == ticket_id) {
+			Some((_, rows)) => rows.push(row),
+			None => by_ticket.push((ticket_id, vec![row]))
+		}
+	}
+	for (ticket_id, rows) in by_ticket {
+		let recent = SupportDeliveries::find()
+			.filter(support_deliveries::Column::TicketId.eq(ticket_id))
+			.filter(
+				support_deliveries::Column::CreatedAt
+					.gt((now - TimeDelta::days(1)).fixed_offset())
+			)
+			.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Sent))
+			.filter(Expr::cust("payload ->> 'resend' = 'true'"))
+			.one(db)
+			.await?;
+		if recent.is_some() {
+			continue;
+		}
+		let Some(ticket) = SupportTickets::find_by_id(ticket_id).one(db).await? else {
+			continue;
+		};
+		for (index, row) in rows.into_iter().enumerate() {
+			let current = ticket.status != SupportTicketStatus::Closed
+				&& ticket.slot == Some(row.slot);
+			let text = row
+				.payload
+				.get("content")
+				.and_then(Value::as_str)
+				.map(|value| cipher.decrypt(value))
+				.transpose()?
+				.unwrap_or_default();
+			let content = if !current {
+				copy::old_ticket(ticket.number, &text)
+			} else if index == 0 {
+				format!("{}\n\n{text}", copy::MISSED_REPLY)
+			} else {
+				text
+			};
+			let components = if current {
+				open_delivery_components(cipher, row.payload.get("components"))?
+			} else {
+				json!([])
+			};
+			say(db, cipher, row.slot, discord_user_id, Say {
+				ticket_id: Some(ticket.id),
+				message_id: row.message_id,
+				content: &content,
+				components,
+				extra: json!({ "resend": true, "via_slot": via_slot })
+			})
+			.await?;
+			let mut active: support_deliveries::ActiveModel = row.into();
+			active.last_error = Set(Some(RESENT.to_owned()));
+			active.update(db).await?;
+		}
+	}
+	Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub(super) struct InboundAttachment {
+	pub(super) id: String,
+	pub(super) url: String,
+	pub(super) file_name: String,
+	pub(super) size: u64,
+	#[serde(default)]
+	pub(super) content_type: Option<String>
+}
+
+pub(super) enum Fetched {
+	Stored {
+		file: InboundAttachment,
+		prepared: attachments::Prepared,
+		kind: SupportAttachmentKind
+	},
+	Reference(InboundAttachment),
+	WrongType(String),
+	TooBig(String),
+	Failed(InboundAttachment)
+}
+
+pub(super) struct Intake {
+	pub(super) fetched: Vec<Fetched>,
+	pub(super) sent: usize,
+	pub(super) max: usize
+}
+
+impl Intake {
+	pub(super) fn count(&self) -> usize {
+		self.fetched
+			.iter()
+			.filter(|fetched| {
+				matches!(
+					fetched,
+					Fetched::Stored { .. } | Fetched::Reference(_) | Fetched::Failed(_)
+				)
+			})
+			.count()
+	}
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum FetchError {
+	#[error("not a Discord CDN link")]
+	Host,
+	#[error("the file is over the cap")]
+	TooBig,
+	#[error("Discord answered {0}")]
+	Status(u16),
+	#[error(transparent)]
+	Http(reqwest::Error)
+}
+
+impl From<reqwest::Error> for FetchError {
+	fn from(error: reqwest::Error) -> Self { Self::Http(error.without_url()) }
+}
+
+pub(super) fn cdn_url(url: &str) -> Result<Url, FetchError> {
+	let parsed = Url::parse(url).map_err(|_| FetchError::Host)?;
+	if parsed.scheme() != "https"
+		|| !parsed
+			.host_str()
+			.is_some_and(|host| CDN_HOSTS.contains(&host))
+	{
+		return Err(FetchError::Host);
+	}
+	Ok(parsed)
+}
+
+pub(super) fn url_expires_at(url: &str) -> Option<DateTime<Utc>> {
+	let parsed = Url::parse(url).ok()?;
+	let (_, value) = parsed.query_pairs().find(|(key, _)| key == "ex")?;
+	let secs = i64::from_str_radix(&value, 16).ok()?;
+	Utc.timestamp_opt(secs, 0).single()
+}
+
+pub(super) async fn download(
+	client: &Client,
+	url: &str,
+	cap: u64
+) -> Result<Vec<u8>, FetchError> {
+	let url = cdn_url(url)?;
+	let mut response = client.get(url).send().await?;
+	if !response.status().is_success() {
+		return Err(FetchError::Status(response.status().as_u16()));
+	}
+	if response.content_length().is_some_and(|length| length > cap) {
+		return Err(FetchError::TooBig);
+	}
+	let mut bytes = Vec::new();
+	while let Some(chunk) = response.chunk().await? {
+		if (bytes.len() + chunk.len()) as u64 > cap {
+			return Err(FetchError::TooBig);
+		}
+		bytes.extend_from_slice(&chunk);
+	}
+	Ok(bytes)
+}
+
+pub(super) async fn download_with_retries(
+	client: &Client,
+	url: &str,
+	cap: u64
+) -> Result<Vec<u8>, FetchError> {
+	let mut attempt = 0;
+	loop {
+		match download(client, url, cap).await {
+			Ok(bytes) => return Ok(bytes),
+			Err(error @ (FetchError::Host | FetchError::TooBig)) => return Err(error),
+			Err(error) => {
+				attempt += 1;
+				if attempt >= FETCH_ATTEMPTS {
+					return Err(error);
+				}
+				tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+			}
+		}
+	}
+}
+
+pub(super) fn guess_kind(file_name: &str) -> SupportAttachmentKind {
+	match attachments::extension(file_name).as_deref() {
+		Some("png" | "jpg" | "gif" | "webp") => SupportAttachmentKind::Screenshot,
+		_ => attachments::kind_for(file_name, Sniffed::Text)
+	}
+}
+
+pub(super) fn prepare_download(
+	file: InboundAttachment,
+	bytes: Vec<u8>,
+	settings: &SupportSettings
+) -> Fetched {
+	if bytes.len() as u64 > settings.limits.max_stored_file_bytes {
+		return Fetched::Reference(file);
+	}
+	let Some(sniffed) = attachments::sniff(&bytes, &file.file_name) else {
+		return Fetched::WrongType(file.file_name);
+	};
+	let kind = attachments::kind_for(&file.file_name, sniffed);
+	match attachments::prepare(bytes, &file.file_name) {
+		Some(prepared) => Fetched::Stored {
+			file,
+			prepared,
+			kind
+		},
+		None => Fetched::WrongType(file.file_name)
+	}
+}
+
+pub(super) async fn fetch_files(
+	client: &Client,
+	settings: &SupportSettings,
+	files: &[InboundAttachment]
+) -> Intake {
+	let limits = &settings.limits;
+	let mut fetched = Vec::new();
+	for file in files.iter().take(limits.attachments_per_message) {
+		let mut file = file.clone();
+		file.file_name = attachments::clean_name(&file.file_name);
+		if !attachments::accepted_name(&file.file_name) {
+			fetched.push(Fetched::WrongType(file.file_name));
+		} else if file.size > limits.max_reference_bytes {
+			fetched.push(Fetched::TooBig(file.file_name));
+		} else if file.size > limits.max_stored_file_bytes {
+			fetched.push(Fetched::Reference(file));
+		} else {
+			match download_with_retries(client, &file.url, limits.max_stored_file_bytes)
+				.await
+			{
+				Ok(bytes) => fetched.push(prepare_download(file, bytes, settings)),
+				Err(FetchError::TooBig) => fetched.push(Fetched::Reference(file)),
+				Err(error) => {
+					tracing::debug!(error = %error, "couldn't fetch a Discord attachment");
+					fetched.push(Fetched::Failed(file));
+				}
+			}
+		}
+	}
+	Intake {
+		fetched,
+		sent: files.len(),
+		max: limits.attachments_per_message
+	}
+}
+
+pub(super) struct DiscordSource<'a> {
+	pub(super) slot: i16,
+	pub(super) discord_user_id: &'a str,
+	pub(super) dm_channel_id: &'a str,
+	pub(super) discord_message_id: &'a str
+}
+
+pub(super) struct Stored {
+	pub(super) added: Vec<support_attachments::Model>,
+	pub(super) notes: Vec<String>,
+	pub(super) written: Vec<String>
+}
+
+pub(super) async fn store_files(
+	db: &impl ConnectionTrait,
+	bucket: &Bucket,
+	cipher: &MessageCipher,
+	settings: &SupportSettings,
+	message: &support_messages::Model,
+	source: &DiscordSource<'_>,
+	intake: Intake
+) -> SupportResult<Stored> {
+	let mut stored = Stored {
+		added: Vec::new(),
+		notes: Vec::new(),
+		written: Vec::new()
+	};
+	if let Err(error) = store_into(
+		db,
+		bucket,
+		cipher,
+		settings,
+		message,
+		source,
+		intake,
+		&mut stored
+	)
+	.await
+	{
+		attachments::remove_objects(bucket, &stored.written).await;
+		return Err(error);
+	}
+	Ok(stored)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_into(
+	db: &impl ConnectionTrait,
+	bucket: &Bucket,
+	cipher: &MessageCipher,
+	settings: &SupportSettings,
+	message: &support_messages::Model,
+	source: &DiscordSource<'_>,
+	intake: Intake,
+	stored: &mut Stored
+) -> SupportResult<()> {
+	let mut wrong_type = Vec::new();
+	let mut used_today = attachments::used_today(db, message).await?;
+	let kept = intake.count();
+	let now = Utc::now();
+	for fetched in intake.fetched {
+		let base = support_attachments::ActiveModel {
+			id: Set(Uuid::now_v7()),
+			message_id: Set(message.id),
+			discord_channel_id: Set(Some(source.dm_channel_id.to_owned())),
+			discord_message_id: Set(Some(source.discord_message_id.to_owned())),
+			redacted: Set(false),
+			created_at: Set(now.fixed_offset()),
+			..Default::default()
+		};
+		let row = match fetched {
+			Fetched::Stored {
+				file,
+				prepared,
+				kind
+			} => {
+				let size = prepared.bytes.len() as u64;
+				if used_today + size > settings.limits.daily_ticket_bytes {
+					let retry_at = attachments::daily_frees_at(
+						db,
+						message.ticket_id,
+						size,
+						settings.limits.daily_ticket_bytes,
+						None
+					)
+					.await?;
+					stored.notes.push(copy::daily_bytes(
+						settings.limits.daily_ticket_bytes,
+						&file.file_name,
+						&copy::discord_time(retry_at)
+					));
+					continue;
+				}
+				let id = Uuid::now_v7();
+				let key = attachments::stored_key(message.ticket_id, id);
+				bucket
+					.put_object_with_content_type(
+						&key,
+						&prepared.bytes,
+						&prepared.content_type
+					)
+					.await?;
+				stored.written.push(key.clone());
+				used_today += size;
+				support_attachments::ActiveModel {
+					id: Set(id),
+					kind: Set(kind),
+					storage: Set(SupportAttachmentStorage::Stored),
+					s3_key: Set(Some(key)),
+					file_name: Set(file.file_name),
+					content_type: Set(prepared.content_type),
+					size_bytes: Set(size as i64),
+					discord_attachment_id: Set(Some(file.id)),
+					redacted: Set(prepared.redacted),
+					..base
+				}
+			}
+			Fetched::Reference(file) => support_attachments::ActiveModel {
+				kind: Set(guess_kind(&file.file_name)),
+				storage: Set(SupportAttachmentStorage::DiscordRef),
+				content_type: Set(file
+					.content_type
+					.clone()
+					.unwrap_or_else(|| "application/octet-stream".to_owned())),
+				size_bytes: Set(file.size as i64),
+				discord_attachment_id: Set(Some(file.id)),
+				discord_url_expires_at: Set(
+					url_expires_at(&file.url).map(|at| at.fixed_offset())
+				),
+				discord_url: Set(Some(cipher.encrypt(&file.url))),
+				file_name: Set(file.file_name),
+				..base
+			},
+			Fetched::Failed(file) => {
+				let id = Uuid::now_v7();
+				deliveries::enqueue(
+					db,
+					source.slot,
+					Some(source.discord_user_id),
+					SupportDeliveryKind::Refresh,
+					json!({
+						"dm_channel_id": source.dm_channel_id,
+						"discord_message_id": source.discord_message_id,
+						"intake": id,
+					}),
+					Some(message.ticket_id),
+					Some(message.id)
+				)
+				.await?;
+				support_attachments::ActiveModel {
+					id: Set(id),
+					kind: Set(guess_kind(&file.file_name)),
+					storage: Set(SupportAttachmentStorage::Stored),
+					content_type: Set(file
+						.content_type
+						.clone()
+						.unwrap_or_else(|| "application/octet-stream".to_owned())),
+					size_bytes: Set(file.size as i64),
+					discord_attachment_id: Set(Some(file.id)),
+					discord_url_expires_at: Set(
+						url_expires_at(&file.url).map(|at| at.fixed_offset())
+					),
+					discord_url: Set(Some(cipher.encrypt(&file.url))),
+					file_name: Set(file.file_name),
+					..base
+				}
+			}
+			Fetched::WrongType(name) => {
+				wrong_type.push(name);
+				continue;
+			}
+			Fetched::TooBig(name) => {
+				stored.notes.push(copy::reference_too_big(
+					settings.limits.max_reference_bytes,
+					&name
+				));
+				continue;
+			}
+		};
+		stored.added.push(row.insert(db).await?);
+	}
+	if !wrong_type.is_empty() {
+		stored.notes.insert(0, copy::wrong_types(&wrong_type, kept));
+	}
+	if intake.sent > intake.max {
+		stored
+			.notes
+			.insert(0, copy::too_many_files(intake.sent, intake.max));
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{cdn_url, url_expires_at};
+
+	#[test]
+	fn only_discord_cdn_links_are_fetched() {
+		assert!(cdn_url("https://cdn.discordapp.com/attachments/1/2/latest.log").is_ok());
+		assert!(cdn_url("https://media.discordapp.net/attachments/1/2/a.png").is_ok());
+		assert!(cdn_url("http://cdn.discordapp.com/attachments/1/2/latest.log").is_err());
+		assert!(cdn_url("https://cdn.discordapp.com.evil.example/a.log").is_err());
+		assert!(cdn_url("https://example.com/a.log").is_err());
+	}
+
+	#[test]
+	fn expiry_comes_from_the_signed_link() {
+		let expires = url_expires_at(
+			"https://cdn.discordapp.com/attachments/1/2/a.log?ex=6760a1b0&is=1&hm=2"
+		);
+		assert_eq!(expires.map(|at| at.timestamp()), Some(0x6760a1b0));
+		assert!(
+			url_expires_at("https://cdn.discordapp.com/attachments/1/2/a.log").is_none()
+		);
+	}
+}

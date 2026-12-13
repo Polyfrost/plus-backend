@@ -17,11 +17,13 @@ mod roles;
 mod settings;
 mod special_chat;
 mod store;
-mod support;
 mod subscriptions;
 mod tokens;
 
 pub(super) use oneclient::{MAX_UNCOMPRESSED_BYTES, SyncStorage, spawn_sync_sweeper};
+pub(super) use events::{
+	GIFT_CODES_SKIPPED_HEADER, resume_gift_code_generation, spawn_gift_code_revoke_sweeper,
+};
 pub(super) use paynow::spawn_expiry_sweeper;
 
 use aide::axum::ApiRouter;
@@ -49,7 +51,6 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(dashboard::router())
 		.merge(special_chat::router())
 		.merge(store::router())
-		.merge(support::router())
 		.merge(subscriptions::router())
 		.merge(player_cosmetics::router())
 		.merge(pricing::router())

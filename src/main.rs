@@ -47,5 +47,11 @@ async fn main() {
 		commands::Subcommand::BackfillOrders(args) => {
 			commands::backfill_orders::run(args).await;
 		}
+		commands::Subcommand::Reencrypt(args) => {
+			commands::reencrypt::run(args).await;
+		}
+		commands::Subcommand::SupportGroups(args) => {
+			commands::support_groups::run(args).await;
+		}
 	}
 }

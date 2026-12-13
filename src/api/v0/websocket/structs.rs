@@ -4,15 +4,19 @@ use std::{
 	fmt, mem,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use entities::sea_orm_active_enums::{
-	BodySlot, PartyInviteStatus, PlayerStatus, SessionInviteStatus,
+	BodySlot, PartyInviteStatus, PlayerStatus, SessionInviteStatus, SupportRequestStatus,
+	SupportResolution, SupportTicketStatus,
 };
 use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Serialize, ser::SerializeStruct as _};
 use uuid::Uuid;
 
 use crate::api::{
+	support::{
+		SupportPacketMessage, SupportPacketNotice, SupportPacketRequest, SupportPacketTestBuild,
+	},
 	v0::bonuses::BonusRef,
 	v0::cosmetics::EmoteInfo,
 	v0::websocket::colors::SlotColors,
@@ -688,6 +692,59 @@ pub enum ClientBoundPacket {
 		from: Uuid,
 		reply: PingReply,
 		sent_at: i64,
+	},
+	SupportMessageReceived {
+		ticket_id: Uuid,
+		message: SupportPacketMessage,
+	},
+	SupportMessageUpdated {
+		ticket_id: Uuid,
+		message_id: i64,
+		content: Option<String>,
+		deleted: bool,
+	},
+	SupportTicketUpdated {
+		ticket_id: Uuid,
+		status: SupportTicketStatus,
+		resolution: Option<SupportResolution>,
+		slot: Option<i16>,
+		unread: u64,
+		escalated_at: Option<DateTime<FixedOffset>>,
+	},
+	SupportQueuedMessageRefused {
+		queue_id: i64,
+		ticket_id: Option<Uuid>,
+		reason: String,
+		text: String,
+	},
+	SupportLinkPending {
+		discord_name: String,
+		discord_avatar: Option<String>,
+	},
+	SupportLinkNoticeUpdated {
+		notice: Option<SupportPacketNotice>,
+	},
+	SupportOpenTicket {
+		ticket_id: Uuid,
+	},
+	SupportGameConnected {
+		connected: bool,
+	},
+	SupportRequestAdded {
+		ticket_id: Uuid,
+		request: SupportPacketRequest,
+	},
+	SupportRequestUpdated {
+		ticket_id: Uuid,
+		request_id: Uuid,
+		status: SupportRequestStatus,
+	},
+	SupportTyping {
+		ticket_id: Uuid,
+	},
+	SupportTestBuildUpdated {
+		ticket_id: Uuid,
+		test_build: SupportPacketTestBuild,
 	},
 	/// An error response from the server
 	Error {

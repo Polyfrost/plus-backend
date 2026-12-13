@@ -27,7 +27,8 @@ use super::{
 	models::{Party, PartyLeftReason},
 	roster::{
 		Member, broadcast, create_party, current_party, disband, find_member,
-		party_view, remove_member, require_leader, require_party, room_name, touch,
+		party_view_in_sync, remove_member, require_leader, require_party, room_name,
+		touch,
 	},
 };
 use crate::api::{ApiState, eos::spawn_with_retries, v0::account::AuthenticatedPlayer};
@@ -168,7 +169,9 @@ async fn get(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 ) -> Result<Response, PartyError> {
 	match current_party(&state, player.id).await? {
-		Some((party, _)) => Ok(Json(party_view(&state, &party).await?).into_response()),
+		Some((party, _)) => {
+			Ok(Json(party_view_in_sync(&state, &party).await?).into_response())
+		}
 		None => Ok(StatusCode::NO_CONTENT.into_response()),
 	}
 }

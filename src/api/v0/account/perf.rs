@@ -36,6 +36,7 @@ const MAX_GPUS: usize = 8;
 const MAX_AFK_KEYS: usize = 16;
 const MAX_AFK_KEY_LEN: usize = 32;
 const MAX_AFK_VALUE: u64 = 1_000_000;
+const MAX_SPIKES_BYTES: usize = 32 * 1024;
 const MAX_MODS: usize = 1000;
 const MAX_MOD_FIELD_LEN: usize = 128;
 const MAX_FPS: f64 = 10_000.0;
@@ -106,6 +107,7 @@ struct RequestBody {
 	gc_count: Option<i64>,
 	gc_millis: Option<i64>,
 	afk: Option<serde_json::Value>,
+	spikes: Option<serde_json::Value>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -164,6 +166,14 @@ fn gpu(value: String) -> Option<String> {
 		Regex::new(r"(/(PCIe|PCI|AGP))?/(SSE2|SSE|3DNOW!)$").expect("valid GL suffix pattern")
 	});
 	text(GL_SUFFIX.replace(value.trim(), "").into_owned())
+}
+
+fn valid_spikes(spikes: &serde_json::Value) -> bool {
+	spikes.is_object()
+		&& serde_json::to_vec(spikes).is_ok_and(|bytes| {
+			// Postgres JSONB rejects NUL; serde_json always escapes it as \u0000.
+			bytes.len() <= MAX_SPIKES_BYTES && !bytes.windows(6).any(|w| w == b"\\u0000")
+		})
 }
 
 fn valid_afk(afk: &serde_json::Value) -> bool {
@@ -278,6 +288,7 @@ fn validate(
 		gc_count: Set(body.gc_count.filter(|n| *n >= 0)),
 		gc_millis: Set(body.gc_millis.filter(|ms| *ms >= 0)),
 		afk: Set(body.afk.filter(valid_afk)),
+		spikes: Set(body.spikes.filter(valid_spikes)),
 		..Default::default()
 	}, pack))
 }
@@ -480,6 +491,20 @@ mod tests {
 		}
 		assert!(afk(serde_json::json!({ "a".repeat(32): 1 })).is_some());
 		assert_eq!(afk(serde_json::Value::Null), None);
+	}
+
+	#[test]
+	fn spikes_are_kept_only_when_small_objects() {
+		let spikes = |raw: serde_json::Value| {
+			let (row, _) = validate(report(serde_json::json!({ "spikes": raw })), 1).expect("valid report");
+			row.spikes.as_ref().clone()
+		};
+		let ok = serde_json::json!({ "slow_frames": 3, "causes": [{ "mod": "sodium", "samples": 4, "stack": ["a.B.c:1"] }] });
+		assert_eq!(spikes(ok.clone()), Some(ok));
+		assert_eq!(spikes(serde_json::json!({ "stack": "x".repeat(super::MAX_SPIKES_BYTES) })), None);
+		assert_eq!(spikes(serde_json::json!([1])), None);
+		assert_eq!(spikes(serde_json::json!({ "causes": [{ "stack": ["a\0b"] }] })), None);
+		assert_eq!(spikes(serde_json::Value::Null), None);
 	}
 
 	#[test]

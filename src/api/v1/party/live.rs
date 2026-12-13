@@ -103,12 +103,7 @@ impl PartyRuntime {
 		self.inner.read().await.rosters.get(&party).cloned()
 	}
 
-	pub(super) async fn sync_roster(
-		&self,
-		party: Uuid,
-		players: Vec<Uuid>,
-		transport: VoiceTransport,
-	) {
+	pub(super) async fn sync_roster(&self, party: Uuid, players: Vec<Uuid>) {
 		let mut inner = self.inner.write().await;
 		if let Some(previous) = inner.rosters.remove(&party) {
 			for player in previous {
@@ -123,7 +118,14 @@ impl PartyRuntime {
 			inner.party_of.insert(*player, party);
 		}
 		inner.rosters.insert(party, players);
-		inner.transports.insert(party, transport);
+	}
+
+	pub(super) async fn record_sent_transport(
+		&self,
+		party: Uuid,
+		transport: VoiceTransport,
+	) {
+		self.inner.write().await.transports.insert(party, transport);
 	}
 
 	pub(super) async fn forget_party(&self, party: Uuid) {
@@ -203,5 +205,34 @@ mod tests {
 			runtime.schedule_forward(player, interval).await,
 			Forward::After(_)
 		));
+	}
+
+	#[tokio::test]
+	async fn syncing_the_roster_does_not_hide_a_transport_change() {
+		let runtime = PartyRuntime::new();
+		let party = Uuid::new_v4();
+		let players = vec![Uuid::new_v4(), Uuid::new_v4()];
+
+		runtime.sync_roster(party, players.clone()).await;
+		runtime
+			.record_sent_transport(party, VoiceTransport::Rtc)
+			.await;
+		assert!(!runtime.transport_changed(party, VoiceTransport::Rtc).await);
+
+		runtime.sync_roster(party, players).await;
+		assert!(runtime.transport_changed(party, VoiceTransport::P2p).await);
+
+		runtime
+			.record_sent_transport(party, VoiceTransport::P2p)
+			.await;
+		assert!(!runtime.transport_changed(party, VoiceTransport::P2p).await);
+	}
+
+	#[tokio::test]
+	async fn a_party_never_sent_counts_as_changed() {
+		let runtime = PartyRuntime::new();
+		let party = Uuid::new_v4();
+		runtime.sync_roster(party, vec![Uuid::new_v4()]).await;
+		assert!(runtime.transport_changed(party, VoiceTransport::P2p).await);
 	}
 }

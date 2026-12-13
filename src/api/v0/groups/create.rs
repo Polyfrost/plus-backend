@@ -180,7 +180,6 @@ async fn delegations(
 }
 
 const PARTY_GROUP_NAME: &str = "Party";
-const SUPPORT_GROUP_NAME: &str = "Support";
 
 pub(crate) async fn summarize(
 	state: &ApiState,
@@ -251,7 +250,6 @@ pub(crate) async fn summarize(
 fn display_name(kind: &GroupKind, name: Option<String>) -> Option<String> {
 	name.or_else(|| match kind {
 		GroupKind::Party => Some(PARTY_GROUP_NAME.to_string()),
-		GroupKind::Support => Some(SUPPORT_GROUP_NAME.to_string()),
 		_ => None,
 	})
 }

@@ -14,7 +14,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::v1::MAX_UNCOMPRESSED_BYTES;
+use crate::api::{
+	support::settings::{SupportAgentSettings, SupportKbSettings, SupportSettings},
+	v1::MAX_UNCOMPRESSED_BYTES,
+};
 
 const DAY_SECS: u64 = 24 * 60 * 60;
 /// Keeps every duration far from chrono's overflow panics.
@@ -28,6 +31,9 @@ pub(crate) struct Settings {
 	pub(crate) outfits: Outfits,
 	pub(crate) referrals: Referrals,
 	pub(crate) perf: Perf,
+	pub(crate) support: SupportSettings,
+	pub(crate) support_agent: SupportAgentSettings,
+	pub(crate) support_kb: SupportKbSettings,
 }
 
 /// What players may sync and share. Served to every player.
@@ -176,10 +182,14 @@ impl Settings {
 				"Durations must be at most 10 years",
 			),
 		];
-		match rules.into_iter().find(|(valid, _)| !valid) {
-			Some((_, message)) => Err(SettingsError::Invalid(message.to_owned())),
-			None => Ok(()),
+		if let Some((_, message)) = rules.into_iter().find(|(valid, _)| !valid) {
+			return Err(SettingsError::Invalid(message.to_owned()));
 		}
+		self.support
+			.validate()
+			.and_then(|()| self.support_agent.validate())
+			.and_then(|()| self.support_kb.validate())
+			.map_err(|message| SettingsError::Invalid(message.to_owned()))
 	}
 }
 
@@ -237,31 +247,55 @@ impl SharedSettings {
 
 	/// Applies `patch` as a JSON merge patch, so only the fields sent change.
 	/// Blocks readers while the small file is written, which keeps writes in order.
-	pub(crate) fn update(&self, patch: Value) -> Result<Arc<Settings>, SettingsError> {
+	pub(crate) fn update(
+		&self,
+		patch: Value,
+	) -> Result<(Arc<Settings>, Arc<Settings>), SettingsError> {
+		self.update_with(|value| merge(value, patch), |_, _| Ok::<_, SettingsError>(()))
+	}
+
+	pub(crate) fn update_with<E: From<SettingsError>>(
+		&self,
+		edit: impl FnOnce(&mut Value),
+		check: impl FnOnce(&Settings, &Settings) -> Result<(), E>,
+	) -> Result<(Arc<Settings>, Arc<Settings>), E> {
 		let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
 
-		let settings = patched(&current, patch)?;
+		let settings = edited(&current, edit)?;
+		check(&current, &settings)?;
 		// Renamed into place, so a crash mid-write never leaves half a file.
 		let staged = self.path.with_extension("json.tmp");
-		fs::write(&staged, serde_json::to_vec_pretty(&settings).map_err(io::Error::from)?)?;
-		fs::rename(&staged, &self.path)?;
+		fs::write(
+			&staged,
+			serde_json::to_vec_pretty(&settings)
+				.map_err(io::Error::from)
+				.map_err(SettingsError::from)?,
+		)
+		.map_err(SettingsError::from)?;
+		fs::rename(&staged, &self.path).map_err(SettingsError::from)?;
 
+		let before = current.clone();
 		*current = Arc::new(settings);
-		Ok(current.clone())
+		Ok((before, current.clone()))
 	}
 }
 
+#[cfg(test)]
 fn patched(current: &Settings, patch: Value) -> Result<Settings, SettingsError> {
+	edited(current, |value| merge(value, patch))
+}
+
+fn edited(current: &Settings, edit: impl FnOnce(&mut Value)) -> Result<Settings, SettingsError> {
 	let mut value = serde_json::to_value(current)
 		.map_err(|error| SettingsError::Invalid(error.to_string()))?;
-	merge(&mut value, patch);
+	edit(&mut value);
 	let settings: Settings = serde_json::from_value(value)
 		.map_err(|error| SettingsError::Invalid(error.to_string()))?;
 	settings.validate()?;
 	Ok(settings)
 }
 
-fn merge(target: &mut Value, patch: Value) {
+pub(crate) fn merge(target: &mut Value, patch: Value) {
 	match (target, patch) {
 		(Value::Object(target), Value::Object(patch)) => {
 			for (key, value) in patch {
