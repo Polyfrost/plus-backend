@@ -76,7 +76,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 /// individual choices. A cosmetic with no group is emitted as a single-variant
 /// entry. Owning/granting this cosmetic grants every variant beneath it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
-pub(super) struct CosmeticInfo {
+pub(in crate::api) struct CosmeticInfo {
 	/// The unique ID of this cosmetic. For a grouped cosmetic this is the group
 	/// id; for an ungrouped cosmetic it is the cosmetic's own id.
 	id: i32,
@@ -193,6 +193,7 @@ pub(in crate::api) fn spawn_catalog_notifier(realtime: RealtimeState) -> Debounc
 }
 
 pub(in crate::api) fn notify_catalog_updated(state: &ApiState) {
+	state.cosmetics_list.invalidate_all();
 	state.catalog_updates.trigger();
 }
 

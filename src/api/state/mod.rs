@@ -48,7 +48,7 @@ use crate::{
 		v0::{
 			account::links::{self, DiscordOAuth},
 			bonuses::{self, BonusCatalog},
-			cosmetics::{CachedAssetInfo, spawn_catalog_notifier},
+			cosmetics::{CachedAssetInfo, CosmeticInfo, spawn_catalog_notifier},
 			oidc::{self, AuthorizationCode, OidcSigningKey},
 		},
 		v1::SyncStorage,
@@ -66,6 +66,10 @@ const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 /// runs dry at peak traffic; postgres allows 100 across all services.
 const DATABASE_MAX_CONNECTIONS: u32 = 30;
 /// How long a player must wait between global chat messages.
+/// Filters are a closed set (type x sort_by x sort), so this never evicts.
+const COSMETICS_LIST_ENTRIES: u64 = 256;
+const COSMETICS_LIST_TTL: Duration = Duration::from_secs(60);
+
 const GLOBAL_CHAT_COOLDOWN: Duration = Duration::from_secs(2);
 /// The window one address's checkout attempts are counted over.
 const CHECKOUT_COOLDOWN: Duration = Duration::from_secs(60);
@@ -186,6 +190,9 @@ pub(super) struct ApiStateInner {
 	pub(super) bonus_catalog: BonusCatalog,
 	pub(super) bonus_preview_limit: RateLimiter<i32>,
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
+	/// `/cosmetics` results keyed by their filters. Dropped on catalog changes;
+	/// the TTL picks up purchase counts for popularity sorting.
+	pub(super) cosmetics_list: Cache<String, Arc<Vec<CosmeticInfo>>>,
 	pub(super) pricing_regions: RegionCache,
 }
 
@@ -402,6 +409,10 @@ impl ApiState {
 				BONUS_PREVIEW_WINDOW,
 			),
 			color_slot_scans: Cache::builder().max_capacity(COLOR_SLOT_SCANS).build(),
+			cosmetics_list: Cache::builder()
+				.max_capacity(COSMETICS_LIST_ENTRIES)
+				.time_to_live(COSMETICS_LIST_TTL)
+				.build(),
 			pricing_regions: RegionCache::new(),
 			s3_public_url: args.s3_public_url.trim_end_matches('/').into(),
 			s3_bucket,
