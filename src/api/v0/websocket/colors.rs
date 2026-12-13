@@ -47,11 +47,16 @@ pub(crate) fn normalize(colors: Option<SlotColors>) -> Option<SlotColors> {
 
 pub(crate) fn allowed_slots(
 	kind: &CosmeticType,
+	tintable: bool,
 	declared: impl IntoIterator<Item = String>,
 ) -> BTreeSet<String> {
 	let mut allowed = declared.into_iter().collect::<BTreeSet<_>>();
 	if *kind == CosmeticType::Aura {
-		allowed.insert(AURA_SLOT.to_owned());
+		if tintable {
+			allowed.insert(AURA_SLOT.to_owned());
+		} else {
+			allowed.remove(AURA_SLOT);
+		}
 	}
 	allowed
 }
@@ -156,7 +161,7 @@ pub(crate) fn plan_change(
 
 	let requested = normalize(requested);
 	if let Some(requested) = &requested {
-		validate_colors(requested, &allowed_slots(&cosmetic.r#type, declared))?;
+		validate_colors(requested, &allowed_slots(&cosmetic.r#type, cosmetic.tintable, declared))?;
 	}
 
 	let active = active || requested.is_none();
@@ -575,6 +580,15 @@ mod tests {
 		plan_change(id, Some(&cosmetic(id, kind)), |_| true, palette, active, declared).unwrap()
 	}
 
+	#[test]
+	fn an_untintable_aura_takes_no_aura_colour() {
+		let mut untintable = cosmetic(1, CosmeticType::Aura);
+		untintable.tintable = false;
+		let request = Some(c(&[(AURA_SLOT, 0xFF_4444)]));
+		let result = plan_change(1, Some(&untintable), |_| true, request, true, []);
+		assert!(result.is_err());
+	}
+
 	fn hat(palette: Option<SlotColors>, active: bool) -> ColorChange {
 		plan(4, CosmeticType::Hat, palette, active)
 	}
@@ -629,10 +643,12 @@ mod tests {
 		assert_eq!(normalize(Some(SlotColors::new())), None);
 		assert_eq!(normalize(None), None);
 		assert_eq!(normalize(Some(c(&[("fur", 1)]))), Some(c(&[("fur", 1)])));
-		assert_eq!(allowed_slots(&CosmeticType::Aura, []), slots(&[AURA_SLOT]));
-		assert_eq!(allowed_slots(&CosmeticType::Aura, ["glow".to_owned()]), slots(&[AURA_SLOT, "glow"]));
-		assert!(allowed_slots(&CosmeticType::Hat, []).is_empty());
-		assert_eq!(allowed_slots(&CosmeticType::Hat, ["fur".to_owned()]), slots(&["fur"]));
+		assert_eq!(allowed_slots(&CosmeticType::Aura, true, []), slots(&[AURA_SLOT]));
+		assert_eq!(allowed_slots(&CosmeticType::Aura, true, ["glow".to_owned()]), slots(&[AURA_SLOT, "glow"]));
+		assert!(allowed_slots(&CosmeticType::Hat, true, []).is_empty());
+		assert!(allowed_slots(&CosmeticType::Aura, false, [AURA_SLOT.to_owned()]).is_empty());
+		assert_eq!(allowed_slots(&CosmeticType::Aura, false, ["glow".to_owned()]), slots(&["glow"]));
+		assert_eq!(allowed_slots(&CosmeticType::Hat, true, ["fur".to_owned()]), slots(&["fur"]));
 	}
 
 	#[test]
@@ -640,7 +656,7 @@ mod tests {
 		for color in [argb(0xFF_4444), argb(0x3A_3F43), -1, argb(0)] {
 			let palette = aura_colors(Some(color)).expect("a colour gives an aura palette");
 			assert_eq!(palette, c(&[(AURA_SLOT, color & 0x00FF_FFFF)]));
-			assert!(validate_colors(&palette, &allowed_slots(&CosmeticType::Aura, [])).is_ok());
+			assert!(validate_colors(&palette, &allowed_slots(&CosmeticType::Aura, true, [])).is_ok());
 			assert_eq!(particle_color_from(Some(&palette)), Some(color));
 		}
 		assert_eq!((aura_colors(None), particle_color_from(None)), (None, None));

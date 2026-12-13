@@ -148,8 +148,8 @@ struct CatalogColorSlot {
 	name: String
 }
 
-fn color_slots(kind: &CosmeticType, declared: Vec<String>) -> Vec<CatalogColorSlot> {
-	allowed_slots(kind, declared)
+fn color_slots(kind: &CosmeticType, tintable: bool, declared: Vec<String>) -> Vec<CatalogColorSlot> {
+	allowed_slots(kind, tintable, declared)
 		.into_iter()
 		.map(|name| CatalogColorSlot { name })
 		.collect()
@@ -263,6 +263,7 @@ async fn catalog(
 				slots: slots.remove(&c.id).unwrap_or_default(),
 				color_slots: color_slots(
 					&c.r#type,
+					c.tintable,
 					c.asset_id
 						.and_then(|id| declared.get(&id).cloned())
 						.unwrap_or_default()
@@ -666,12 +667,13 @@ mod tests {
 	fn catalogue_rows_list_their_variant_asset_and_sorted_colour_slots() {
 		let names = |kind, declared: &[&str]| {
 			let declared = declared.iter().map(|name| (*name).to_owned()).collect();
-			color_slots(&kind, declared).into_iter().map(|slot| slot.name).collect::<Vec<_>>()
+			color_slots(&kind, true, declared).into_iter().map(|slot| slot.name).collect::<Vec<_>>()
 		};
 		assert_eq!(names(CosmeticType::Wings, &["trim", "glow"]), ["glow", "trim"]);
 		assert!(names(CosmeticType::Cape, &[]).is_empty());
 		assert_eq!(names(CosmeticType::Aura, &[]), ["aura"]);
 		assert_eq!(names(CosmeticType::Aura, &["aura"]), ["aura"]);
+		assert!(color_slots(&CosmeticType::Aura, false, vec![]).is_empty());
 
 		let row = CatalogCosmetic {
 			id: 5,
@@ -696,7 +698,7 @@ mod tests {
 			tintable: false,
 			asset_id: Some(40),
 			slots: vec![BodySlot::Nameplate],
-			color_slots: color_slots(&CosmeticType::Nameplate, vec!["ink".to_owned()])
+			color_slots: color_slots(&CosmeticType::Nameplate, true, vec!["ink".to_owned()])
 		};
 		let body = serde_json::to_value(row).unwrap();
 		assert_eq!((&body["variant_key"], &body["asset_id"], &body["enabled"]), (&json!("rainbow"), &json!(40), &json!(false)));
