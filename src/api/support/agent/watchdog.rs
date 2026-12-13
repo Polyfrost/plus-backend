@@ -68,8 +68,10 @@ const AUDIT_DUE_SQL: &str =
 	 AND (t.agent_paused_until IS NULL OR t.agent_paused_until <= now()) AND NOT EXISTS \
 	 (SELECT 1 FROM support_agent_turns a WHERE a.ticket_id = t.id AND a.started_at > \
 	 $1) AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE m.ticket_id = t.id AND \
-	 m.created_at > $1) AND NOT EXISTS (SELECT 1 FROM support_events e WHERE \
-	 e.ticket_id = t.id AND e.kind = 'audit_wake' AND e.created_at > $2) ORDER BY \
+	 m.created_at > $1) AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE \
+	 m.ticket_id = t.id AND (m.draft_state = 'pending' OR m.delivery = 'held')) AND \
+	 NOT EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind \
+	 = 'audit_wake' AND e.created_at > $2) ORDER BY \
 	 (SELECT MAX(e.created_at) FROM support_events e WHERE e.ticket_id = t.id AND \
 	 e.kind = 'audit_wake') ASC NULLS FIRST, t.updated_at ASC, t.id ASC LIMIT $3";
 

@@ -86,8 +86,10 @@ pub(super) struct NewFinding {
 	turn_id: Uuid
 }
 
-fn clean_key(raw: &str) -> SupportResult<&str> {
-	let key = raw.trim();
+/// Keys are stored and indexed in plain text, so they are redacted like logs;
+/// lookups go through the same path so they still match.
+fn clean_key(raw: &str) -> SupportResult<String> {
+	let key = redaction::redact(raw.trim());
 	if key.is_empty() {
 		return Err(SupportError::invalid("key can't be empty"));
 	}
@@ -247,7 +249,7 @@ pub(super) async fn findings(
 	let q = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
 	match (query.key.as_deref(), q) {
 		(Some(key), _) => Ok(Json(Findings {
-			entries: Some(of_key(db, cipher, clean_key(key)?).await?),
+			entries: Some(of_key(db, cipher, &clean_key(key)?).await?),
 			keys: None
 		})),
 		(None, Some(q)) if q.chars().count() > MAX_QUERY_CHARS =>
@@ -282,7 +284,7 @@ pub(super) async fn write(
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	let key = clean_key(&body.key)?;
-	guarded(key, &settings.support_agent)?;
+	guarded(&key, &settings.support_agent)?;
 	let content = checked_text(&body.content, settings.support.limits.max_message_chars)?;
 	let content = screened(content, &settings.support_agent)?;
 	let txn = state.database.begin().await?;
@@ -308,8 +310,12 @@ mod tests {
 	#[test]
 	fn keys_are_trimmed_and_capped() {
 		assert_eq!(
-			clean_key("  Polyfrost/OneConfig#123 ").ok(),
+			clean_key("  Polyfrost/OneConfig#123 ").ok().as_deref(),
 			Some("Polyfrost/OneConfig#123")
+		);
+		assert_eq!(
+			clean_key("crash for a@b.com").ok().as_deref(),
+			Some("crash for <email>")
 		);
 		assert!(clean_key("   ").is_err());
 		assert!(clean_key(&"x".repeat(201)).is_err());

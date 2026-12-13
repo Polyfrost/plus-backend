@@ -665,7 +665,8 @@ pub(in crate::api) async fn write(
 		.iter()
 		.filter(|key| !existing.contains_key(*key))
 		.count();
-	if existing.len() + added > MAX_PER_TICKET {
+	// A merge can leave more than the cap; edits to those issues still go through.
+	if added > 0 && existing.len() + added > MAX_PER_TICKET {
 		return Err(too_many());
 	}
 	for change in changes {

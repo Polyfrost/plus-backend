@@ -49,6 +49,7 @@ use crate::{
 			copy,
 			deliveries,
 			discord::{self, Say},
+			encrypted::seal_delivery_components,
 			escalation,
 			events,
 			held,
@@ -776,6 +777,7 @@ async fn change_queued(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	message: &support_messages::Model,
+	buttons: &Value,
 	change: Change,
 	before: &str,
 	after: &str
@@ -815,6 +817,13 @@ async fn change_queued(
 						"content".to_owned(),
 						Value::String(cipher.encrypt(&text))
 					);
+					// Later parts, which carry the buttons, are dropped below.
+					if part_of(&row).is_some() {
+						fields.insert(
+							"components".to_owned(),
+							seal_delivery_components(cipher, buttons)
+						);
+					}
 				}
 				active.payload = Set(payload);
 			}
@@ -832,6 +841,7 @@ async fn change_queued(
 async fn push_discord_change(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	ticket: &support_tickets::Model,
 	message: &support_messages::Model,
 	change: Change,
 	before: &str,
@@ -841,7 +851,8 @@ async fn push_discord_change(
 		return Ok(false);
 	}
 	let parts = delete_later_parts(db, message).await?;
-	change_queued(db, cipher, message, change, before, after).await?;
+	let buttons = solved_buttons(ticket, message.author_kind);
+	change_queued(db, cipher, message, &buttons, change, before, after).await?;
 	let Some(discord_message_id) = message.discord_message_id.as_deref() else {
 		return Ok(parts);
 	};
@@ -851,13 +862,16 @@ async fn push_discord_change(
 	let (kind, payload) = match change {
 		Change::Edit => {
 			let old = delivered_text(&delivery, before);
-			(
-				SupportDeliveryKind::Edit,
-				json!({
-					"discord_message_id": discord_message_id,
-					"content": cipher.encrypt(&discord_text(cipher, &delivery, &old, after)?),
-				})
-			)
+			let mut payload = json!({
+				"discord_message_id": discord_message_id,
+				"content": cipher.encrypt(&discord_text(cipher, &delivery, &old, after)?),
+			});
+			// The later part that carried the buttons is deleted, so the first
+			// part takes them over.
+			if part_of(&delivery).is_some() {
+				payload["components"] = seal_delivery_components(cipher, &buttons);
+			}
+			(SupportDeliveryKind::Edit, payload)
 		}
 		Change::Delete => (
 			SupportDeliveryKind::Delete,
@@ -924,6 +938,7 @@ async fn change_message(
 	let pushed = push_discord_change(
 		&txn,
 		cipher,
+		&ticket,
 		&updated,
 		change,
 		&before,
