@@ -1,4 +1,5 @@
 pub(in crate::api) mod lookup;
+pub(in crate::api) mod mojang;
 mod resolve;
 
 use aide::{OperationIo, axum::ApiRouter};

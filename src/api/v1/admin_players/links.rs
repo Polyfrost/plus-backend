@@ -12,7 +12,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{AdminPlayerError, ManagePlayers, find_player};
-use crate::api::ApiState;
+use crate::api::{ApiState, v0::cosmetics::grant::grant_link_unlocks};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct LinkRequest {
@@ -87,6 +87,7 @@ pub(super) async fn link(
 		}
 		_ => error.into(),
 	})?;
+	grant_link_unlocks(&state, provider, &[player.id]).await?;
 
 	Ok(StatusCode::NO_CONTENT)
 }

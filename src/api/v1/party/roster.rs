@@ -209,7 +209,7 @@ pub(super) async fn party_view(
 			.unwrap_or_default(),
 	};
 
-	state.party.sync_roster(party.id, players, transport).await;
+	state.party.sync_roster(party.id, players).await;
 
 	Ok(Party {
 		id: party.id,
@@ -265,6 +265,10 @@ pub(super) async fn broadcast(
 	};
 
 	let view = party_view(state, &party).await?;
+	state
+		.party
+		.record_sent_transport(party.id, view.voice.transport)
+		.await;
 	for member in &view.members {
 		send_to_owner(state, member.player, || ClientBoundPacket::PartyUpdated {
 			party: view.clone(),
@@ -278,6 +282,27 @@ pub(super) async fn broadcast(
 pub(super) async fn broadcast_or_log(state: &ApiState, party: Uuid) {
 	if let Err(error) = broadcast(state, party).await {
 		warn!("Unable to push party {party} to its members: {error}");
+	}
+}
+
+pub(super) async fn party_view_in_sync(
+	state: &ApiState,
+	party: &parties::Model,
+) -> Result<Party, DbErr> {
+	let view = party_view(state, party).await?;
+	if !state
+		.party
+		.transport_changed(party.id, view.voice.transport)
+		.await
+	{
+		return Ok(view);
+	}
+	match broadcast(state, party.id).await {
+		Ok(sent) => Ok(sent.unwrap_or(view)),
+		Err(error) => {
+			warn!("Unable to push party {} to its members: {error}", party.id);
+			Ok(view)
+		}
 	}
 }
 

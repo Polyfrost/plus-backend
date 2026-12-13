@@ -31,14 +31,10 @@ use crate::{
 		permissions::{Require, perm},
 		v0::{
 			bonuses::sets_changed,
-			collections::{StoreAssetError, store_asset},
 			cosmetics::{
 				CosmeticInfo,
+				grant::backfill_link_unlocks,
 				color_slots::{customizable_slots, store_slots},
-				cover::{
-					PREVIEW_CONTENT_TYPE, PREVIEW_EXTENSION, RenderError, Renders,
-					can_skip_player, render_nameplate, renders_cover, skips_player,
-				},
 				effect::{EffectSlotError, check_slots},
 				engine::{BundleAnalysis, BundleKind, CosmeticBundleError, check_upload},
 				grant::notify_given,
@@ -115,10 +111,8 @@ pub enum UploadError {
 	DuplicateVariantKey(String),
 	#[error("enabled must be true or false")]
 	InvalidEnabled,
-	#[error("skip_player must be true or false")]
-	InvalidSkipPlayer,
-	#[error("Emotes can't be rendered without the player")]
-	EmoteNeedsPlayer,
+	#[error("A cover PNG is required")]
+	MissingCover,
 	#[error("The cover must be a valid PNG image")]
 	InvalidCover,
 	#[error("The cover is {0}x{1} pixels, and covers are at most {MAX_COVER_SIDE}x{MAX_COVER_SIDE}")]
@@ -179,8 +173,7 @@ impl IntoResponse for UploadError {
 				| Self::InvalidAssetFrom
 				| Self::AssetFromOtherGroup
 				| Self::InvalidEnabled
-				| Self::InvalidSkipPlayer
-				| Self::EmoteNeedsPlayer
+				| Self::MissingCover
 				| Self::InvalidCover
 				| Self::CoverDimensions(..)
 				| Self::CoverTooLarge(_)
@@ -194,15 +187,6 @@ impl IntoResponse for UploadError {
 			},
 			self,
 		)
-	}
-}
-
-pub(super) fn parse_skip_player(value: &str) -> Result<Option<bool>, UploadError> {
-	match value.trim().to_ascii_lowercase().as_str() {
-		"" => Ok(None),
-		"true" | "1" => Ok(Some(true)),
-		"false" | "0" => Ok(Some(false)),
-		_ => Err(UploadError::InvalidSkipPlayer),
 	}
 }
 
@@ -301,7 +285,8 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 `base_price` to provision one now, or leave it out and price it later \
 			 (or sell it in a bundle). A cosmetic joining a group that already has a \
 			 product joins that product. Emotes (type `emote`) are stored as bundles \
-			 and take no body slots.",
+			 and take no body slots. A `cover` PNG is required: the server does not \
+			 render covers.",
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::OK.as_u16() }, Json<CreateResponse>, _>(|res| {
@@ -376,16 +361,11 @@ struct CosmeticUploadRequest {
 	model_variant: Option<String>,
 	/// Optional ordering of this variant within its group (default 0).
 	variant_order: Option<i32>,
-	/// Optional time in seconds into the emote or cosmetic animation the cover
-	/// is captured at (default 1).
-	cover_seconds: Option<f32>,
-	/// Render the cover and preview without the player model (default true for
-	/// pets, else false). Not for emotes.
-	skip_player: Option<bool>,
 	variant_key: Option<String>,
 	asset_from: Option<i32>,
-	#[schemars(with = "Option<String>")]
-	cover: Option<String>,
+	/// The cover PNG, rendered by the client.
+	#[schemars(with = "String")]
+	cover: String,
 	enabled: Option<bool>,
 }
 
@@ -437,8 +417,6 @@ async fn endpoint(
 	let mut variant_name = None;
 	let mut model_variant = None;
 	let mut variant_order = 0;
-	let mut cover_seconds = None;
-	let mut skip_player = None;
 	let mut variant_key = None;
 	let mut asset_from = None;
 	let mut cover_data = None;
@@ -541,12 +519,6 @@ async fn endpoint(
 					variant_order = parsed;
 				}
 			}
-			Some("cover_seconds") => {
-				cover_seconds = field.text().await?.trim().parse::<f32>().ok();
-			}
-			Some("skip_player") => {
-				skip_player = parse_skip_player(&field.text().await?)?;
-			}
 			Some("enabled") => {
 				let value = field.text().await?;
 				match value.trim().to_ascii_lowercase().as_str() {
@@ -572,9 +544,8 @@ async fn endpoint(
 		return Err(UploadError::InvalidNameplateSlots);
 	}
 	check_slots(&cosmetic_type, &slots)?;
-	if let Some(cover) = cover_data.as_deref() {
-		check_cover(cover)?;
-	}
+	let cover_data = cover_data.ok_or(UploadError::MissingCover)?;
+	check_cover(&cover_data)?;
 	let resolved_name = resolve_name(name, &cosmetic_type, group_name.as_deref())?;
 
 	use entities::{
@@ -599,36 +570,20 @@ async fn endpoint(
 		return Err(UploadError::DuplicateVariantKey(key.to_string()));
 	}
 
-	let (asset, renders, automatic_cover, warnings, analysis) = match (file_data, asset_from) {
+	let (asset, warnings, analysis) = match (file_data, asset_from) {
 		(Some(_), Some(_)) => return Err(UploadError::FileAndAssetFrom),
 		(None, None) => return Err(UploadError::MissingFile),
 		(Some(data), None) => {
 			let stored = store_cosmetic_file(
 				&state,
 				&cosmetic_type,
-				&slots,
-				model_variant.as_deref(),
-				cover_seconds,
-				skip_player,
 				data,
 				extension,
 				content_type,
 				&[variant_key.as_deref()],
 			)
 			.await?;
-			let automatic_cover = match (stored.nameplate, &cover_data) {
-				(Some(data), None) => {
-					automatic_nameplate_cover(&state, data, variant_key.clone()).await
-				}
-				_ => None,
-			};
-			(
-				stored.asset,
-				stored.renders,
-				automatic_cover,
-				stored.warnings,
-				stored.analysis,
-			)
+			(stored.asset, stored.warnings, stored.analysis)
 		}
 		(None, Some(source_id)) => {
 			if !is_nameplate {
@@ -651,27 +606,14 @@ async fn endpoint(
 				None => None,
 			}
 			.ok_or(UploadError::InvalidAssetFrom)?;
-			let automatic_cover = match stored_bundle(&state, &asset).await? {
-				Some((bundle, data)) => {
-					bundle.check_variant_key(variant_key.as_deref())?;
-					match cover_data {
-						Some(_) => None,
-						None => {
-							automatic_nameplate_cover(&state, data, variant_key.clone())
-								.await
-						}
-					}
-				}
-				None => None,
-			};
-			(asset, None, automatic_cover, Vec::new(), None)
+			if let Some((bundle, _)) = stored_bundle(&state, &asset).await? {
+				bundle.check_variant_key(variant_key.as_deref())?;
+			}
+			(asset, Vec::new(), None)
 		}
 	};
 
-	let cover_asset_id = match cover_data {
-		Some(cover) => Some(store_cover(&state, &cover).await?),
-		None => automatic_cover.or(renders.map(|(cover, _)| cover)),
-	};
+	let cover_asset_id = store_cover(&state, &cover_data).await?;
 
 	let joins_existing_group = existing_group.is_some();
 	let group = match group_name {
@@ -717,6 +659,16 @@ async fn endpoint(
 		None => None,
 	};
 
+	let unlock_link = match &group {
+		Some(group) => Cosmetic::find()
+			.filter(cosmetic::Column::GroupId.eq(group.id))
+			.filter(cosmetic::Column::UnlockLink.is_not_null())
+			.one(&state.database)
+			.await?
+			.and_then(|sibling| sibling.unlock_link),
+		None => None,
+	};
+
 	let (store_product_id, price_value) = match sibling {
 		Some(sibling) => (sibling.store_product_id, sibling.base_price),
 		// No price: upload only, priced later or bundled.
@@ -734,8 +686,7 @@ async fn endpoint(
 	}
 	let model = cosmetic::ActiveModel {
 		asset_id: Set(Some(asset.id)),
-		cover_asset_id: Set(cover_asset_id),
-		preview_asset_id: Set(renders.and_then(|(_, preview)| preview)),
+		cover_asset_id: Set(Some(cover_asset_id)),
 		name: Set(Some(resolved_name)),
 		r#type: Set(cosmetic_type),
 		enabled: Set(row_enabled(group.is_some(), listed)),
@@ -748,6 +699,7 @@ async fn endpoint(
 		base_price: Set(price_value),
 		collection: Set(collection),
 		description: Set(description),
+		unlock_link: Set(unlock_link),
 		..Default::default()
 	}
 	.insert(&txn)
@@ -762,7 +714,6 @@ async fn endpoint(
 	if model.group_id.is_some() {
 		sets_changed(&state).await;
 	}
-
 	// A failure here leaves a priced cosmetic with no product, which
 	// `provision-paynow` picks up on its next run.
 	let model = match (&model.store_product_id, price_value) {
@@ -812,6 +763,13 @@ async fn endpoint(
 		.await?;
 	}
 
+	// After the slots, so granted players can equip it right away.
+	if let Some(provider) = unlock_link
+		&& let Err(error) = backfill_link_unlocks(&state, provider).await
+	{
+		tracing::warn!("Unable to grant new variant to linked players: {error}");
+	}
+
 	let groups = match &group {
 		Some(group) => {
 			let group_slots = CosmeticGroupAllowedSlot::find()
@@ -855,16 +813,10 @@ async fn endpoint(
 	}))
 }
 
-/// Uploads a cosmetic's source file, renders its cover and preview, and
-/// returns the new asset with their ids, or none when rendering failed.
-#[allow(clippy::too_many_arguments)]
+/// Checks and uploads a cosmetic's source file.
 pub(super) async fn store_cosmetic_file(
 	state: &ApiState,
 	cosmetic_type: &CosmeticType,
-	slots: &[BodySlot],
-	model_variant: Option<&str>,
-	cover_seconds: Option<f32>,
-	skip_player: Option<bool>,
 	data: Bytes,
 	mut extension: String,
 	mut content_type: Option<String>,
@@ -872,10 +824,6 @@ pub(super) async fn store_cosmetic_file(
 ) -> Result<StoredCosmeticFile, UploadError> {
 	use entities::asset;
 
-	let skip_player = skips_player(cosmetic_type, skip_player);
-	if skip_player && !can_skip_player(cosmetic_type) {
-		return Err(UploadError::EmoteNeedsPlayer);
-	}
 	let is_emote = matches!(cosmetic_type, CosmeticType::Emote);
 	let is_nameplate = matches!(cosmetic_type, CosmeticType::Nameplate);
 	let is_bundle = is_zip(&data);
@@ -948,46 +896,6 @@ pub(super) async fn store_cosmetic_file(
 	store_slots(&state.database, asset.id, color_slots.clone()).await?;
 	state.color_slot_scans.insert(asset.id, color_slots).await;
 
-	let mut nameplate = None;
-	let mut render_skipped = false;
-	let renders = if is_nameplate {
-		nameplate = Some(data);
-		None
-	} else if !renders_cover(cosmetic_type) {
-		None
-	} else {
-		match crate::api::v0::cosmetics::cover::render_cosmetic(
-			&state.client,
-			cosmetic_type.clone(),
-			slots,
-			model_variant,
-			cover_seconds,
-			skip_player,
-			data,
-		)
-		.await
-		{
-			Ok(renders) => match store_renders(state, &renders).await {
-				Ok(ids) => Some(ids),
-				Err(error) => {
-					tracing::warn!("Unable to store cosmetic cover asset: {error}");
-					None
-				}
-			},
-			Err(RenderError::ManifestBundle) => {
-				tracing::info!(
-					"Skipping the automatic cover: bundles with a manifest.json need an uploaded cover"
-				);
-				render_skipped = true;
-				None
-			}
-			Err(error) => {
-				tracing::warn!("Unable to render cosmetic cover: {error}");
-				None
-			}
-		}
-	};
-
 	let info = crate::api::v0::cosmetics::CachedAssetInfo::from_db_model(
 		&asset,
 		state.s3_bucket.clone(),
@@ -997,9 +905,6 @@ pub(super) async fn store_cosmetic_file(
 
 	Ok(StoredCosmeticFile {
 		asset,
-		renders,
-		render_skipped,
-		nameplate,
 		warnings,
 		analysis,
 	})
@@ -1007,9 +912,6 @@ pub(super) async fn store_cosmetic_file(
 
 pub(super) struct StoredCosmeticFile {
 	pub(super) asset: entities::asset::Model,
-	pub(super) renders: Option<(i32, Option<i32>)>,
-	pub(super) render_skipped: bool,
-	pub(super) nameplate: Option<Vec<u8>>,
 	pub(super) warnings: Vec<EngineIssue>,
 	pub(super) analysis: Option<BundleAnalysis>,
 }
@@ -1024,65 +926,12 @@ pub(super) struct CreateResponse {
 	analysis: Option<BundleAnalysis>,
 }
 
-pub(super) async fn automatic_nameplate_cover(
-	state: &ApiState,
-	data: Vec<u8>,
-	variant_key: Option<String>,
-) -> Option<i32> {
-	let cover = match render_nameplate(data, variant_key).await {
-		Ok(cover) => cover?,
-		Err(error) => {
-			tracing::warn!("Unable to render nameplate cover: {error}");
-			return None;
-		}
-	};
-	match store_asset(
-		state,
-		&cover,
-		Some("image/png".to_string()),
-		"png",
-		"covers",
-	)
-	.await
-	{
-		Ok(id) => Some(id),
-		Err(error) => {
-			tracing::warn!("Unable to store nameplate cover: {error}");
-			None
-		}
-	}
-}
-
 fn listed_on_upload(cosmetic_type: &CosmeticType, requested: Option<bool>) -> bool {
 	requested.unwrap_or(*cosmetic_type != CosmeticType::Nameplate)
 }
 
 fn row_enabled(grouped: bool, listed: bool) -> bool {
 	grouped || listed
-}
-
-/// Stores a render's cover and, when it has one, its preview.
-pub(super) async fn store_renders(
-	state: &ApiState,
-	renders: &Renders,
-) -> Result<(i32, Option<i32>), StoreAssetError> {
-	let cover =
-		store_asset(state, &renders.cover, Some("image/png".to_string()), "png", "covers")
-			.await?;
-	let preview = match &renders.preview {
-		Some(preview) => Some(
-			store_asset(
-				state,
-				preview,
-				Some(PREVIEW_CONTENT_TYPE.to_string()),
-				PREVIEW_EXTENSION,
-				"previews",
-			)
-			.await?,
-		),
-		None => None,
-	};
-	Ok((cover, preview))
 }
 
 pub(super) fn nameplate_slots_valid(kind: &CosmeticType, slots: &[BodySlot]) -> bool {
