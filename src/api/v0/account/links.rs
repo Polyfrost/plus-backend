@@ -60,8 +60,12 @@ pub(crate) fn new_link_state_cache() -> PendingCodes<i32> {
 	PendingCodes::new(LINK_STATE_TTL, 1)
 }
 
-pub(crate) fn new_link_failure_cache() -> Cache<String, (i32, LinkFailure)> {
-	Cache::builder().time_to_live(LINK_STATE_TTL).build()
+/// Each user's latest failed attempt, keyed by user so one user holds at most one entry.
+pub(crate) fn new_link_failure_cache() -> Cache<i32, (String, LinkFailure)> {
+	Cache::builder()
+		.time_to_live(LINK_STATE_TTL)
+		.max_capacity(100_000)
+		.build()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +120,8 @@ impl IntoResponse for LinkError {
 				Self::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
 				Self::InvalidState | Self::Cancelled => StatusCode::BAD_REQUEST,
 				Self::AlreadyLinked => StatusCode::CONFLICT,
-				Self::Provider(_) | Self::CallbackFailed => StatusCode::BAD_GATEWAY,
+				Self::Provider(_) => StatusCode::BAD_GATEWAY,
+				Self::CallbackFailed => StatusCode::UNPROCESSABLE_ENTITY,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
@@ -213,15 +218,15 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/links/{provider}", delete_with(self::unlink, self::unlink_doc))
 }
 
-#[tracing::instrument(level = "debug", skip(state))]
+#[tracing::instrument(level = "debug", skip(state, query))]
 async fn list(
 	State(state): State<ApiState>,
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<LinkedAccountInfo>>, LinkError> {
 	if let Some(attempt) = query.attempt
-		&& let Some((user_id, failure)) = state.link_failures.get(&attempt).await
-		&& user_id == player.id
+		&& let Some((failed_attempt, failure)) = state.link_failures.get(&player.id).await
+		&& failed_attempt == attempt
 	{
 		return Err(failure.into());
 	}
@@ -289,7 +294,7 @@ async fn discord_callback(
 	if let Err(error) = &result {
 		state
 			.link_failures
-			.insert(query.state, (user_id, error.into()))
+			.insert(user_id, (query.state, error.into()))
 			.await;
 	}
 	result?;

@@ -161,7 +161,7 @@ pub(super) struct ApiStateInner {
 	pub(super) support: Option<SupportConfig>,
 	pub(super) discord: Option<DiscordOAuth>,
 	pub(super) link_states: PendingCodes<i32>,
-	pub(super) link_failures: Cache<String, (i32, LinkFailure)>,
+	pub(super) link_failures: Cache<i32, (String, LinkFailure)>,
 	pub(super) oneclient_sync: Option<SyncStorage>,
 	pub(super) settings: SharedSettings,
 	pub(super) instrumentation: Instrumentation,
