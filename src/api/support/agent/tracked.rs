@@ -3,10 +3,14 @@ use std::collections::{HashMap, HashSet};
 use aide::transform::TransformOperation;
 use axum::{Json, extract::State};
 use chrono::{DateTime, FixedOffset, Utc};
-use entities::sea_orm_active_enums::{
-	SupportAssignment,
-	SupportIssueState,
-	SupportResolution
+use entities::{
+	sea_orm_active_enums::{
+		SupportAssignment,
+		SupportIssueState,
+		SupportResolution,
+		SupportTicketStatus
+	},
+	support_tickets
 };
 use schemars::JsonSchema;
 use sea_orm::{
@@ -406,6 +410,29 @@ pub(in crate::api) async fn unfinished(
 		release_wait: found.iter().any(|row| row.release),
 		not_done: found.into_iter().map(|row| row.key).collect()
 	})
+}
+
+/// Refuses an agent write that leaves any of `keys` unfinished on a resolved or
+/// closed ticket: the resolve gate only runs when the ticket moves.
+pub(in crate::api) async fn require_done_if_resolved(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	keys: &[String]
+) -> SupportResult<()> {
+	if !matches!(
+		ticket.status,
+		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
+	) {
+		return Ok(());
+	}
+	let left = unfinished(db, ticket.id).await?;
+	match keys.iter().find(|key| left.not_done.contains(key)) {
+		Some(key) => Err(SupportError::conflict(
+			"resolved",
+			format!("The ticket is resolved, so tracked issue {key} must be done")
+		)),
+		None => Ok(())
+	}
 }
 
 pub(in crate::api) async fn attach(
@@ -896,7 +923,8 @@ pub(super) fn upsert_doc(op: TransformOperation) -> TransformOperation {
 			 200 characters each. The ticket can't be resolved while any tracked issue \
 			 isn't `done`, nor put `on_hold` while one is `open`. At most 20 per ticket \
 			 (`422 too_many`). Same ownership rules as the ticket update: `409 \
-			 gathering_only`, `409 not_agent_owned`, `409 turn_stale`."
+			 gathering_only`, `409 not_agent_owned`, `409 turn_stale`. On a resolved or \
+			 closed ticket every listed issue must end `done` (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
@@ -928,6 +956,7 @@ pub(super) async fn upsert(
 			SupportError::conflict("not_agent_owned", "The agent doesn't own this ticket")
 		});
 	}
+	let keys: Vec<String> = changes.iter().map(|change| change.key.clone()).collect();
 	let tracked_issues = write(
 		&txn,
 		cipher,
@@ -936,6 +965,7 @@ pub(super) async fn upsert(
 		Actor::Agent(caller.run_id)
 	)
 	.await?;
+	require_done_if_resolved(&txn, &ticket, &keys).await?;
 	txn.commit().await?;
 	state.support_runtime.staff_events().ticket_updated(&ticket);
 	Ok(Json(TrackedList { tracked_issues }))
@@ -973,6 +1003,7 @@ mod tests {
 		release_waits,
 		remove,
 		reopen_on_release,
+		require_done_if_resolved,
 		unfinished,
 		write
 	};
@@ -1515,5 +1546,43 @@ mod tests {
 			&format!("DELETE FROM support_incidents WHERE id = '{incident}'")
 		)
 		.await;
+	}
+
+	#[tokio::test]
+	async fn a_resolved_ticket_refuses_unfinished_tracked_issues() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let contact = contact(&db).await;
+		let ticket_id = ticket(&db, contact, None).await;
+		run(
+			&db,
+			&format!(
+				"UPDATE support_tickets SET status = 'resolved' WHERE id = \
+				 '{ticket_id}'; INSERT INTO support_tracked_issues (ticket_id, key, \
+				 state) VALUES ('{ticket_id}', 'crash', 'waiting_player'); INSERT INTO \
+				 support_tracked_issues (ticket_id, key, state, resolution, done_at) \
+				 VALUES ('{ticket_id}', 'old', 'done', 'fixed', now())"
+			)
+		)
+		.await;
+		let mut ticket = SupportTickets::find_by_id(ticket_id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let keys = |key: &str| vec![key.to_owned()];
+
+		require_done_if_resolved(&db, &ticket, &keys("old"))
+			.await
+			.expect("test step");
+		let refused = require_done_if_resolved(&db, &ticket, &keys("crash"))
+			.await
+			.expect_err("test step");
+		assert_eq!(code(refused), "resolved");
+		ticket.status = SupportTicketStatus::Open;
+		require_done_if_resolved(&db, &ticket, &keys("crash"))
+			.await
+			.expect("test step");
 	}
 }

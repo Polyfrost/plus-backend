@@ -21,6 +21,7 @@ use sea_orm::{
 	ColumnTrait,
 	ConnectionTrait,
 	DbBackend,
+	DbErr,
 	EntityTrait,
 	FromQueryResult,
 	PaginatorTrait,
@@ -71,9 +72,9 @@ const AUDIT_DUE_SQL: &str =
 	 m.created_at > $1) AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE \
 	 m.ticket_id = t.id AND (m.draft_state = 'pending' OR m.delivery = 'held')) AND NOT \
 	 EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = \
-	 'audit_wake' AND e.created_at > $2) ORDER BY (SELECT MAX(e.created_at) FROM \
-	 support_events e WHERE e.ticket_id = t.id AND e.kind = 'audit_wake') ASC NULLS \
-	 FIRST, t.updated_at ASC, t.id ASC LIMIT $3";
+	 'audit_wake' AND e.created_at > $2) AND ($4::uuid IS NULL OR t.id = $4) ORDER BY \
+	 (SELECT MAX(e.created_at) FROM support_events e WHERE e.ticket_id = t.id AND \
+	 e.kind = 'audit_wake') ASC NULLS FIRST, t.updated_at ASC, t.id ASC LIMIT $3";
 
 const OVERDUE_SQL: &str =
 	"SELECT t.id, t.updated_at FROM support_tickets t WHERE t.assignment = 'agent' AND \
@@ -347,18 +348,24 @@ struct AuditRow {
 	project_ids: Vec<Uuid>
 }
 
-fn auditable(ticket: &support_tickets::Model, now: DateTime<FixedOffset>) -> bool {
-	ticket.assignment == Some(SupportAssignment::Agent)
-		&& matches!(
-			ticket.status,
-			SupportTicketStatus::Open
-				| SupportTicketStatus::Pending
-				| SupportTicketStatus::OnHold
-		) && ticket.escalated_at.is_none()
-		&& ticket.incident_id.is_none()
-		&& ticket.greeting_hold_at.is_none()
-		&& ticket.solve_check.is_none()
-		&& !paused(ticket, now)
+async fn due_audits(
+	db: &impl ConnectionTrait,
+	now: DateTime<Utc>,
+	every: TimeDelta,
+	only: Option<Uuid>
+) -> Result<Vec<AuditRow>, DbErr> {
+	AuditRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		AUDIT_DUE_SQL,
+		[
+			(now - AUDIT_QUIET).fixed_offset().into(),
+			(now - every).fixed_offset().into(),
+			BATCH.into(),
+			only.into()
+		]
+	))
+	.all(db)
+	.await
 }
 
 /// Wakes the agent with reason `audit` on quiet tickets it owns, so it re-reads
@@ -380,17 +387,7 @@ pub(in crate::api) async fn wake_audits(state: &ApiState) -> SupportResult<bool>
 	let every = TimeDelta::hours(i64::from(agent.audit_wake_hours));
 	// ponytail: tickets in an `off` scope are skipped after the LIMIT, so more
 	// than BATCH of them at the front of the order would starve the rest.
-	let rows = AuditRow::find_by_statement(Statement::from_sql_and_values(
-		DbBackend::Postgres,
-		AUDIT_DUE_SQL,
-		[
-			(now - AUDIT_QUIET).fixed_offset().into(),
-			(now - every).fixed_offset().into(),
-			BATCH.into()
-		]
-	))
-	.all(&state.database)
-	.await?;
+	let rows = due_audits(&state.database, now, every, None).await?;
 	let due = rows
 		.into_iter()
 		.filter(|row| {
@@ -399,7 +396,7 @@ pub(in crate::api) async fn wake_audits(state: &ApiState) -> SupportResult<bool>
 		})
 		.take(AUDITS_PER_SWEEP);
 	for row in due {
-		match audit_one(state, row.id).await {
+		match audit_one(state, row.id, every).await {
 			Ok(Some(ticket)) => state
 				.support_runtime
 				.agent_events()
@@ -415,11 +412,16 @@ pub(in crate::api) async fn wake_audits(state: &ApiState) -> SupportResult<bool>
 
 async fn audit_one(
 	state: &ApiState,
-	id: Uuid
+	id: Uuid,
+	every: TimeDelta
 ) -> SupportResult<Option<support_tickets::Model>> {
 	let txn = state.database.begin().await?;
 	let ticket = lock_ticket(&txn, id).await?;
-	if !auditable(&ticket, Utc::now().fixed_offset()) {
+	// A turn, message or draft may have landed since the sweep's select.
+	if due_audits(&txn, Utc::now(), every, Some(id))
+		.await?
+		.is_empty()
+	{
 		return Ok(None);
 	}
 	events::write(

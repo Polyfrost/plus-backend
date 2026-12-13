@@ -453,7 +453,8 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 until the turn has a reply, `409 turn_stale`, `409 gathering_only`, `409 \
 			 not_agent_owned`, `403` when the agent is off for the repo's bug issues. \
 			 `key` attaches the issue to that tracked issue (`support_agent_issues`), \
-			 creating it `open` when new."
+			 creating it `open` when new, which a resolved or closed ticket refuses \
+			 (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
@@ -522,6 +523,7 @@ pub(super) async fn file(
 	link_row(&txn, ticket.id, &issue, caller.run_id).await?;
 	if let Some(key) = &key {
 		tracked::attach(&txn, ticket.id, key, issue.id).await?;
+		tracked::require_done_if_resolved(&txn, &ticket, slice::from_ref(key)).await?;
 	}
 
 	if let Some(reason) = draft_reason {
@@ -635,9 +637,10 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 open, keep it open or `on_hold` with `snooze_release` for the release that \
 			 fixes it. Five tickets linked to one issue within 24 hours raise an \
 			 incident candidate. `key` attaches the issue to that tracked issue \
-			 (`support_agent_issues`), creating it `open` when new. `409 issue_gone` \
-			 when the issue is gone from GitHub, `409 turn_stale`, `409 \
-			 gathering_only`, `409 not_agent_owned`."
+			 (`support_agent_issues`), creating it `open` when new, which a resolved or \
+			 closed ticket refuses (`409 resolved`). `409 issue_gone` when the issue is \
+			 gone from GitHub, `409 turn_stale`, `409 gathering_only`, `409 \
+			 not_agent_owned`."
 		)
 		.tag("support-agent")
 }
@@ -700,6 +703,7 @@ pub(super) async fn link(
 	let linked = link_row(&txn, ticket.id, &issue, caller.run_id).await?;
 	if let Some(key) = &key {
 		tracked::attach(&txn, ticket.id, key, issue.id).await?;
+		tracked::require_done_if_resolved(&txn, &ticket, slice::from_ref(key)).await?;
 	}
 	let reported = issue_sync::after_fix(&txn, &issue, &ticket, !linked, None).await?;
 	if !linked {

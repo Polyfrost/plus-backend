@@ -7,6 +7,7 @@ use entities::{
 	sea_orm_active_enums::{
 		SupportAuthorKind,
 		SupportChoiceOutcome,
+		SupportDeliveryKind,
 		SupportDeliveryStatus,
 		SupportResolution,
 		SupportTicketStatus
@@ -1112,6 +1113,14 @@ async fn prune_rows(state: &ApiState) -> SupportResult<bool> {
 		support_deliveries::Column::Id,
 		Condition::all()
 			.add(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
+			// Split replies need every part's row to edit or delete the message.
+			.add(
+				Condition::any()
+					.add(Expr::cust("payload->>'part' IS NULL"))
+					.add(
+						support_deliveries::Column::Kind.ne(SupportDeliveryKind::Deliver)
+					)
+			)
 			.add(
 				Condition::any()
 					.add(support_deliveries::Column::AckedAt.lte(sent_before))
