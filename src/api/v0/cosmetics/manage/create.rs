@@ -114,6 +114,8 @@ pub enum UploadError {
 	InvalidEnabled,
 	#[error("skip_player must be true or false")]
 	InvalidSkipPlayer,
+	#[error("tintable must be true or false")]
+	InvalidTintable,
 	#[error("Emotes can't be rendered without the player")]
 	EmoteNeedsPlayer,
 	#[error("The cover must be a valid PNG image")]
@@ -177,6 +179,7 @@ impl IntoResponse for UploadError {
 				| Self::AssetFromOtherGroup
 				| Self::InvalidEnabled
 				| Self::InvalidSkipPlayer
+				| Self::InvalidTintable
 				| Self::EmoteNeedsPlayer
 				| Self::InvalidCover
 				| Self::CoverDimensions(..)
@@ -380,6 +383,7 @@ struct CosmeticUploadRequest {
 	/// pets, else false). Not for emotes.
 	skip_player: Option<bool>,
 	variant_key: Option<String>,
+	tintable: Option<bool>,
 	asset_from: Option<i32>,
 	#[schemars(with = "Option<String>")]
 	cover: Option<String>,
@@ -440,6 +444,7 @@ async fn endpoint(
 	let mut asset_from = None;
 	let mut cover_data = None;
 	let mut enabled = None;
+	let mut tintable = None;
 
 	while let Some(field) = multipart.next_field().await? {
 		match field.name() {
@@ -543,6 +548,15 @@ async fn endpoint(
 			}
 			Some("skip_player") => {
 				skip_player = parse_skip_player(&field.text().await?)?;
+			}
+			Some("tintable") => {
+				let value = field.text().await?;
+				match value.trim().to_ascii_lowercase().as_str() {
+					"" => {}
+					"true" | "1" => tintable = Some(true),
+					"false" | "0" => tintable = Some(false),
+					_ => return Err(UploadError::InvalidTintable),
+				}
 			}
 			Some("enabled") => {
 				let value = field.text().await?;
@@ -731,6 +745,7 @@ async fn endpoint(
 		model_variant: Set(model_variant),
 		variant_order: Set(variant_order),
 		variant_key: Set(variant_key),
+		tintable: Set(tintable.unwrap_or(true)),
 		store_product_id: Set(store_product_id),
 		base_price: Set(price_value),
 		collection: Set(collection),
