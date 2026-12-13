@@ -1,5 +1,4 @@
 pub(in crate::api) mod color_slots;
-mod cover;
 mod definitions;
 mod effect;
 mod engine;
