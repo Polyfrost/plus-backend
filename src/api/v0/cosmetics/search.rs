@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use aide::{
 	OperationIo,
@@ -15,7 +15,7 @@ use chrono::{DateTime, FixedOffset};
 use entities::{
 	cosmetic, cosmetic_group,
 	prelude::{Cosmetic, CosmeticGroup, Tags},
-	sea_orm_active_enums::{CosmeticType, TagType},
+	sea_orm_active_enums::{CosmeticType, LinkProvider, TagType},
 	tags, tags_cosmetic,
 };
 use schemars::JsonSchema;
@@ -146,6 +146,9 @@ struct CosmeticSearchInfo {
 	cover_asset_id: Option<i32>,
 	/// Looping animation for cosmetics that move.
 	preview_url: Option<String>,
+	/// Linking this account gives it for free. Absent when it is only sold.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	unlock_link: Option<LinkProvider>,
 	created_at: DateTime<FixedOffset>,
 	/// The representative variant's tags.
 	tags: CosmeticTags,
@@ -168,6 +171,7 @@ impl CosmeticSearchInfo {
 	) -> Self {
 		CosmeticSearchInfo {
 			preview_url: preview_url(&cosmetic, previews),
+			unlock_link: cosmetic.unlock_link,
 			id: cosmetic.id,
 			name,
 			description: cosmetic.description,
@@ -254,7 +258,7 @@ fn filtered(query: &SearchQuery) -> Select<Cosmetic> {
 	let mut find = Cosmetic::find()
 		.filter(cosmetic::Column::Enabled.eq(true))
 		.filter(super::in_enabled_group())
-		.filter(super::is_sold());
+		.filter(super::is_listed());
 
 	if let Some(text) = &query.text {
 		// Match against both the variant's own name and its group's name. The
@@ -355,7 +359,7 @@ async fn load_members(
 		let cosmetics = Cosmetic::find()
 			.filter(cosmetic::Column::Enabled.eq(true))
 			.filter(super::in_enabled_group())
-			.filter(super::is_sold())
+			.filter(super::is_listed())
 			.filter(belongs)
 			.order_by_asc(cosmetic::Column::VariantOrder)
 			.order_by_asc(cosmetic::Column::Id)
@@ -500,6 +504,18 @@ async fn endpoint(
 	let prices = RegionalPrices::load(&state.database, buyer.region, &keys).await?;
 	let mut sales =
 		cosmetic_sales(&state.database, &representatives, &settings, &prices).await?;
+	// A group may be sold under a sibling's product, which the representative
+	// lacks, so ask the same condition the catalogue filter used.
+	let sold: HashSet<i32> = Cosmetic::find()
+		.select_only()
+		.column(cosmetic::Column::Id)
+		.filter(cosmetic::Column::Id.is_in(representatives.iter().map(|c| c.id)))
+		.filter(super::is_sold())
+		.into_tuple()
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.collect();
 
 	let mut results: Vec<CosmeticSearchInfo> = Vec::with_capacity(page.len());
 	for row in &page {
@@ -526,10 +542,16 @@ async fn endpoint(
 		let sale = sales.remove(&representative.id);
 		let settings = settings.remove(&Key::of_cosmetic(&representative));
 
-		let base_price = prices.list_price(
-			Key::of_cosmetic(&representative),
-			representative.base_price,
-		);
+		// Link unlocks are listed even when off sale, but without a price.
+		let (base_price, sale) = if sold.contains(&representative.id) {
+			let price = prices.list_price(
+				Key::of_cosmetic(&representative),
+				representative.base_price,
+			);
+			(price, sale)
+		} else {
+			(None, None)
+		};
 		results.push(CosmeticSearchInfo {
 			base_price,
 			..CosmeticSearchInfo::from_cosmetic(

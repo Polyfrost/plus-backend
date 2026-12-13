@@ -20,7 +20,10 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, SqlErr, sea_query::OnC
 use serde::{Deserialize, Serialize};
 
 use crate::{
-	api::{ApiState, v0::account::AuthenticatedPlayer},
+	api::{
+		ApiState,
+		v0::{account::AuthenticatedPlayer, cosmetics::grant::grant_link_unlocks},
+	},
 	commands::ServeArgs,
 	utils::pending_codes::PendingCodes,
 };
@@ -335,7 +338,7 @@ async fn link(
 	.await;
 
 	match result {
-		Ok(_) => Ok(()),
+		Ok(_) => Ok(grant_link_unlocks(state, provider, &[user_id]).await?),
 		Err(error) if matches!(error.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
 			Err(LinkError::AlreadyLinked)
 		}

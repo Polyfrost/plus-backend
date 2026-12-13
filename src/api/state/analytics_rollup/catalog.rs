@@ -191,7 +191,7 @@ fn tally(
 			TransactionProvider::AdminGrant => {
 				item.granted.insert(grant.player_id);
 			}
-			TransactionProvider::Event | TransactionProvider::GiftCode => {
+			TransactionProvider::Event | TransactionProvider::GiftCode | TransactionProvider::AccountLink => {
 				item.event.insert(grant.player_id);
 			}
 			_ => {}

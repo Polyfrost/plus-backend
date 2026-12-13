@@ -287,6 +287,12 @@ pub(super) fn is_sold() -> Condition {
 		)
 }
 
+/// Matches what the store lists: cosmetics on sale, plus those a player
+/// unlocks by linking an account.
+pub(super) fn is_listed() -> Condition {
+	Condition::any().add(is_sold()).add(cosmetic::Column::UnlockLink.is_not_null())
+}
+
 pub(super) async fn load_groups<C: ConnectionTrait>(db: &C) -> Result<Groups, DbErr> {
 	// Disabled groups are loaded too: a player who owns one of their variants
 	// keeps it, so the group is still needed to name and bucket that variant.
@@ -633,6 +639,7 @@ pub(crate) mod tests {
 			cover_asset_id: None,
 			preview_asset_id: None,
 			variant_key: None,
+			unlock_link: None,
 		}
 	}
 
