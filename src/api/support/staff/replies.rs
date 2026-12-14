@@ -99,28 +99,40 @@ const FENCE: &str = "```";
 /// more than [`MAX_PARTS`] messages stays one message.
 pub(in crate::api) fn reply_parts(content: &str) -> Vec<String> {
 	let mut parts = Vec::new();
-	let mut block: Option<String> = None;
+	let mut block: Option<(String, usize)> = None;
 	for line in content.lines() {
-		let fence =
-			line.trim_start().starts_with(FENCE) && line.matches(FENCE).count() == 1;
+		let (run, info) = fence(line);
 		match &mut block {
-			Some(code) => {
+			Some((code, open)) => {
 				code.push('\n');
 				code.push_str(line);
-				if fence {
-					parts.extend(block.take());
+				if run >= *open && info.trim().is_empty() {
+					parts.extend(block.take().map(|(code, _)| code));
 				}
 			}
-			None if fence => block = Some(line.to_owned()),
+			None if run > 0 => block = Some((line.to_owned(), run)),
 			None if line.trim().is_empty() => {}
 			None => parts.push(line.trim_end().to_owned())
 		}
 	}
-	parts.extend(block);
+	parts.extend(block.map(|(code, _)| code));
 	if parts.len() > 1 && parts.len() <= MAX_PARTS {
 		parts
 	} else {
 		vec![content.to_owned()]
+	}
+}
+
+/// The length of the backtick run that opens or closes a code block on `line`,
+/// or 0, and the text after it. A fence's info string can't hold a backtick.
+fn fence(line: &str) -> (usize, &str) {
+	let trimmed = line.trim_start();
+	let rest = trimmed.trim_start_matches('`');
+	let run = trimmed.len() - rest.len();
+	if run >= FENCE.len() && !rest.contains('`') {
+		(run, rest)
+	} else {
+		(0, rest)
 	}
 }
 
@@ -1044,6 +1056,11 @@ mod tests {
 		assert_eq!(reply_parts("one line"), ["one line"]);
 		assert_eq!(reply_parts("run `a```b` now\nok"), [
 			"run `a```b` now",
+			"ok"
+		]);
+		assert_eq!(reply_parts("see:\n````\n```\nx\n````\nok"), [
+			"see:",
+			"````\n```\nx\n````",
 			"ok"
 		]);
 		let long = "a\nb\nc\nd\ne\nf\ng";

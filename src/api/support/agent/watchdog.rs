@@ -70,11 +70,12 @@ const AUDIT_DUE_SQL: &str =
 	 (SELECT 1 FROM support_agent_turns a WHERE a.ticket_id = t.id AND a.started_at > \
 	 $1) AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE m.ticket_id = t.id AND \
 	 m.created_at > $1) AND NOT EXISTS (SELECT 1 FROM support_messages m WHERE \
-	 m.ticket_id = t.id AND (m.draft_state = 'pending' OR m.delivery = 'held')) AND NOT \
-	 EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = \
-	 'audit_wake' AND e.created_at > $2) AND ($4::uuid IS NULL OR t.id = $4) ORDER BY \
-	 (SELECT MAX(e.created_at) FROM support_events e WHERE e.ticket_id = t.id AND \
-	 e.kind = 'audit_wake') ASC NULLS FIRST, t.updated_at ASC, t.id ASC LIMIT $3";
+	 m.ticket_id = t.id AND m.deleted_at IS NULL AND (m.draft_state = 'pending' OR \
+	 m.delivery = 'held')) AND NOT EXISTS (SELECT 1 FROM support_events e WHERE \
+	 e.ticket_id = t.id AND e.kind = 'audit_wake' AND e.created_at > $2) AND ($4::uuid \
+	 IS NULL OR t.id = $4) ORDER BY (SELECT MAX(e.created_at) FROM support_events e \
+	 WHERE e.ticket_id = t.id AND e.kind = 'audit_wake') ASC NULLS FIRST, t.updated_at \
+	 ASC, t.id ASC LIMIT $3";
 
 const OVERDUE_SQL: &str =
 	"SELECT t.id, t.updated_at FROM support_tickets t WHERE t.assignment = 'agent' AND \

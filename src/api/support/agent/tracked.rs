@@ -437,11 +437,12 @@ pub(in crate::api) struct Reconciled {
 /// `snooze::wake_after`.
 ///
 /// A resolved or closed ticket refuses unfinished issues, since resolving
-/// finishes them all. An `open` issue reopens an `on_hold` ticket, ending any
-/// ticket-level snooze, and wakes an agent-owned ticket with `wake`; a ticket
-/// in an incident stays on hold, but still wakes. The wake is stored as an
-/// event so the work queue sees it after a reconnect. Pass `None` while the
-/// agent is mid-turn on the ticket, so its own change doesn't wake it again.
+/// finishes them all. An `open` issue wakes an agent-owned ticket with `wake`
+/// whatever its status, and reopens an `on_hold` ticket, ending any
+/// ticket-level snooze; a ticket in an incident stays on hold. The wake is
+/// stored as an event so the work queue sees it after a reconnect. Pass `None`
+/// while the agent is mid-turn on the ticket, so its own change doesn't wake it
+/// again.
 pub(in crate::api) async fn reconcile(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
@@ -456,7 +457,7 @@ pub(in crate::api) async fn reconcile(
 	{
 		return Err(must_be_done(key));
 	}
-	if ticket.status != SupportTicketStatus::OnHold || left.open.is_empty() {
+	if left.open.is_empty() {
 		return Ok(Reconciled {
 			ticket,
 			reopened: false,
@@ -464,7 +465,8 @@ pub(in crate::api) async fn reconcile(
 		});
 	}
 	let wake = wake.filter(|_| ticket.assignment == Some(SupportAssignment::Agent));
-	let reopen = ticket.incident_id.is_none();
+	let reopen =
+		ticket.status == SupportTicketStatus::OnHold && ticket.incident_id.is_none();
 	let ticket = if reopen {
 		let previous = ticket.status;
 		let snoozed = ticket.snoozed_until.is_some() || ticket.snooze_release.is_some();
@@ -1982,6 +1984,19 @@ mod tests {
 		assert_eq!(status(&db, in_incident).await, SupportTicketStatus::OnHold);
 		let woke = tracked_events(&db, in_incident).await;
 		assert_eq!(woke.last().expect("test step").data["wake"], WAKE_OPEN);
+
+		let pending = ticket(&db, contact, None).await;
+		run(
+			&db,
+			&format!(
+				"UPDATE support_tickets SET status = 'pending' WHERE id = '{pending}'"
+			)
+		)
+		.await;
+		let done = put(pending, TrackedState::Open).await;
+		assert!(!done.reopened);
+		assert_eq!(done.wake, Some(WAKE_OPEN));
+		assert_eq!(status(&db, pending).await, SupportTicketStatus::Pending);
 		run(
 			&db,
 			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")

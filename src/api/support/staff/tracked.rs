@@ -40,10 +40,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 agent's resolve and hold gates don't apply, but on a resolved or closed \
 			 ticket every issue must stay `done` (`409 resolved`), since resolving or \
 			 closing a ticket marks its unfinished issues `done` with the ticket's \
-			 resolution (`wont_fix` when it has none). An `open` issue on an `on_hold` \
-			 ticket reopens it, or keeps an incident's ticket on hold, and wakes the \
-			 agent with `tracked_open`. Answers the ticket's full list. Requires \
-			 `MANAGE_SUPPORT`."
+			 resolution (`wont_fix` when it has none). An `open` issue wakes the agent \
+			 with `tracked_open`, and reopens an `on_hold` ticket unless it's in an \
+			 incident. Answers the ticket's full list. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
