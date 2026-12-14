@@ -803,7 +803,7 @@ fn reply_discarded() -> SupportError {
 	)
 }
 
-async fn wait_with(
+pub(super) async fn wait_with(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	settings: &Settings,
@@ -831,6 +831,50 @@ async fn wait_with(
 	};
 	drafts::queue(db, message, json!({ "kind": ACTION, "fields": later })).await?;
 	Ok(applied)
+}
+
+/// The resolve a reply's macro makes when the agent sends it with
+/// `macro_resolve`. The macro may only resolve: tags and requests are left to
+/// the agent's own update.
+pub(super) async fn macro_resolve(
+	db: &impl ConnectionTrait,
+	settings: &Settings,
+	ticket: &support_tickets::Model,
+	actions: &MacroActions
+) -> SupportResult<Fields> {
+	let Some(resolution) = actions.resolution else {
+		return Err(SupportError::invalid(
+			"That macro doesn't resolve the ticket"
+		));
+	};
+	if !actions.tags.is_empty() || !actions.requests.is_empty() {
+		return Err(SupportError::invalid(
+			"macro_resolve takes a macro whose only action is resolving"
+		));
+	}
+	if ticket.assignment != Some(SupportAssignment::Agent) {
+		return Err(if ticket.info_gathering_since.is_some() {
+			gathering_only()
+		} else {
+			SupportError::conflict("not_agent_owned", "The agent doesn't own this ticket")
+		});
+	}
+	if resolution == SupportResolution::SelfResolved
+		&& !player_wrote(db, ticket.id).await?
+	{
+		return Err(SupportError::unprocessable(
+			"not_confirmed",
+			"self_resolved needs the player to say the problem stopped"
+		));
+	}
+	let mut fields = Fields {
+		status: Some(SupportTicketStatus::Resolved),
+		resolution: Some(resolution),
+		resolution_detail: actions.resolution_detail.clone(),
+		..Fields::default()
+	};
+	check(settings, &mut fields)?;
+	Ok(fields)
 }
 
 pub(super) async fn put(
@@ -942,10 +986,43 @@ pub(super) async fn put(
 
 #[cfg(test)]
 mod tests {
-	use entities::sea_orm_active_enums::SupportTicketStatus;
+	use entities::{
+		prelude::*,
+		sea_orm_active_enums::{
+			SupportAuthorKind,
+			SupportMessageDelivery,
+			SupportResolution,
+			SupportTicketStatus
+		},
+		support_messages,
+		support_tickets
+	};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ActiveModelTrait,
+		ConnectionTrait,
+		Database,
+		DatabaseConnection,
+		EntityTrait,
+		Set
+	};
+	use serde_json::{Value, json};
+	use tokio::sync::OnceCell;
+	use uuid::Uuid;
 
-	use super::tracked_gate;
-	use crate::api::support::agent::tracked::Open;
+	use super::{ACTION, Fields, apply_queued, macro_resolve, tracked_gate, wait_with};
+	use crate::{
+		api::{
+			settings::Settings,
+			support::{
+				SupportError,
+				agent::tracked::Open,
+				macros::MacroActions,
+				messages::{self, NewMessage}
+			}
+		},
+		utils::encryption::MessageCipher
+	};
 
 	fn open(open: &[&str], waiting: &[&str]) -> Open {
 		Open {
@@ -1005,5 +1082,150 @@ mod tests {
 			.is_ok()
 		);
 		assert!(tracked_gate(None, false, &open(&["crash"], &[])).is_ok());
+	}
+
+	fn cipher() -> MessageCipher {
+		MessageCipher::from_config("a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "a")
+			.expect("test step")
+			.expect("test step")
+	}
+
+	fn code(error: SupportError) -> &'static str {
+		match error {
+			SupportError::Unprocessable { code, .. }
+			| SupportError::Conflict { code, .. } => code,
+			SupportError::Invalid(_) => "invalid",
+			_ => "other"
+		}
+	}
+
+	const AGENT: &str = "'agent'";
+
+	fn actions(value: Value) -> MacroActions { MacroActions::read(&value) }
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	async fn scratch() -> Option<DatabaseConnection> {
+		let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
+		static MIGRATED: OnceCell<()> = OnceCell::const_new();
+		let db = Database::connect(url).await.expect("test step");
+		MIGRATED
+			.get_or_init(|| async { Migrator::up(&db, None).await.expect("test step") })
+			.await;
+		Some(db)
+	}
+
+	async fn new_ticket(
+		db: &DatabaseConnection,
+		assignment: &str
+	) -> support_tickets::Model {
+		let contact = Uuid::new_v4();
+		let id = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 assignment) VALUES ('{id}', '{contact}', 'discord', 'pending', \
+			 {assignment})"
+		))
+		.await
+		.expect("test step");
+		SupportTickets::find_by_id(id)
+			.one(db)
+			.await
+			.expect("test step")
+			.expect("test step")
+	}
+
+	async fn held_reply(
+		db: &DatabaseConnection,
+		cipher: &MessageCipher,
+		ticket: &support_tickets::Model
+	) -> support_messages::Model {
+		let message = messages::insert(db, cipher, NewMessage {
+			ticket_id: ticket.id,
+			author_kind: Some(SupportAuthorKind::Agent),
+			content: "Here you go",
+			..Default::default()
+		})
+		.await
+		.expect("test step");
+		let mut active: support_messages::ActiveModel = message.into();
+		active.delivery = Set(SupportMessageDelivery::Held);
+		active.update(db).await.expect("test step")
+	}
+
+	#[tokio::test]
+	async fn macro_resolve_takes_only_a_resolving_macro_on_an_agent_ticket() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let ticket = new_ticket(&db, AGENT).await;
+		let resolves = actions(json!({ "status": "resolved", "resolution": "answered" }));
+		let fields = macro_resolve(&db, &settings, &ticket, &resolves)
+			.await
+			.expect("test step");
+		assert_eq!(fields.status, Some(SupportTicketStatus::Resolved));
+		assert_eq!(fields.resolution, Some(SupportResolution::Answered));
+		let reply_only = actions(json!({}));
+		let tagged = actions(
+			json!({ "status": "resolved", "resolution": "answered", "tags": ["refund"] })
+		);
+		for other in [reply_only, tagged] {
+			let error = macro_resolve(&db, &settings, &ticket, &other)
+				.await
+				.expect_err("refused");
+			assert_eq!(code(error), "invalid");
+		}
+		let staff = new_ticket(&db, "NULL").await;
+		let error = macro_resolve(&db, &settings, &staff, &resolves)
+			.await
+			.expect_err("refused");
+		assert_eq!(code(error), "not_agent_owned");
+	}
+
+	#[tokio::test]
+	async fn a_held_macro_reply_resolves_only_once_it_goes_out() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let cipher = cipher();
+		let ticket = new_ticket(&db, AGENT).await;
+		let resolves = actions(json!({ "status": "resolved", "resolution": "answered" }));
+		let fields = macro_resolve(&db, &settings, &ticket, &resolves)
+			.await
+			.expect("test step");
+		let held = held_reply(&db, &cipher, &ticket).await;
+		let waited = wait_with(
+			&db,
+			&cipher,
+			&settings,
+			ticket.clone(),
+			&fields,
+			&held,
+			Uuid::new_v4()
+		)
+		.await
+		.expect("test step");
+		assert_eq!(waited.ticket.status, SupportTicketStatus::Pending);
+		let held = SupportMessages::find_by_id(held.id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let queued = held
+			.draft_actions
+			.as_ref()
+			.and_then(|value| value.pointer("/actions/0"))
+			.cloned()
+			.expect("queued");
+		assert_eq!(queued["kind"], ACTION);
+		let fields: Fields =
+			serde_json::from_value(queued["fields"].clone()).expect("test step");
+		let applied = apply_queued(&db, &cipher, &settings, ticket, fields, None)
+			.await
+			.expect("test step");
+		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
+		assert_eq!(applied.ticket.resolution, Some(SupportResolution::Answered));
 	}
 }

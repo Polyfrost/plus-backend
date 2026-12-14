@@ -48,15 +48,17 @@ use crate::{
 				handoff::{self, Handoff, Outcome, hand_off},
 				require_on,
 				tickets::checked_text,
-				turns::hold_turn
+				turns::hold_turn,
+				update
 			},
 			contacts,
 			events,
 			guardrails::{self, Target},
 			held::LINK_APPROVAL,
 			kb::{article_for_link, cutoff, is_fresh},
-			macros::fill_player,
+			macros::{MacroActions, fill_player},
 			messages::{self, NewMessage},
+			player::announce_messages,
 			settings::SupportAgentSettings,
 			staff::{
 				events::StaffEvent,
@@ -69,13 +71,17 @@ use crate::{
 
 pub(super) const HELD_REPLY: &str = "held_reply";
 const GUARDRAIL: &str = "guardrail";
+const APPLIED: &str = "applied";
+const WAITING: &str = "waiting";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct AgentReply {
 	turn_id: Uuid,
 	content: String,
 	macro_id: Option<Uuid>,
-	article_id: Option<Uuid>
+	article_id: Option<Uuid>,
+	#[serde(default)]
+	macro_resolve: bool
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -85,7 +91,9 @@ pub(super) struct Replied {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	held: Option<&'static str>,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
-	approval_ids: Vec<Uuid>
+	approval_ids: Vec<Uuid>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	macro_resolve: Option<&'static str>
 }
 
 pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
@@ -109,7 +117,13 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 goes out as one Discord message per line, spaced like typing (blank lines \
 			 dropped, a code block kept whole, the persona name on the first, the \
 			 Solved buttons on the last). It's still one reply: one stored message, one \
-			 hold or draft, and one message in game."
+			 hold or draft, and one message in game. `macro_resolve: true` with a \
+			 `macro_id` whose only action is resolving resolves the ticket with the \
+			 macro's resolution in the same write as the reply (`macro_resolve: \
+			 applied`). A held reply or a draft carries the resolve and applies it only \
+			 once it goes out (`macro_resolve: waiting`); it's dropped with the reply. \
+			 The resolve passes the same checks as `updateSupportAgentTicket`, and the \
+			 reply fails with it."
 		)
 		.tag("support-agent")
 }
@@ -315,6 +329,20 @@ pub(super) async fn reply(
 			));
 		}
 	}
+	let resolve = match (&picked, body.macro_resolve) {
+		(Some(found), true) => Some(
+			update::macro_resolve(
+				&txn,
+				&settings,
+				&held.ticket,
+				&MacroActions::read(&found.actions)
+			)
+			.await?
+		),
+		(None, true) =>
+			return Err(SupportError::invalid("macro_resolve needs a macro_id")),
+		(_, false) => None
+	};
 	let article_id = match (body.article_id, picked.and_then(|found| found.kb_url)) {
 		(Some(id), _) => Some(id),
 		(None, Some(link)) => {
@@ -350,6 +378,18 @@ pub(super) async fn reply(
 		active.draft_actions =
 			Set(Some(json!({ "turn_id": held.turn.id, "actions": [] })));
 		let message = active.update(&txn).await?;
+		if let Some(fields) = &resolve {
+			update::wait_with(
+				&txn,
+				cipher,
+				&settings,
+				ticket.clone(),
+				fields,
+				&message,
+				caller.run_id
+			)
+			.await?;
+		}
 		events::write(
 			&txn,
 			ticket.id,
@@ -368,7 +408,8 @@ pub(super) async fn reply(
 				message_id: message.id,
 				delivery: "draft",
 				held: None,
-				approval_ids: Vec::new()
+				approval_ids: Vec::new(),
+				macro_resolve: resolve.is_some().then_some(WAITING)
 			})
 		));
 	}
@@ -409,6 +450,18 @@ pub(super) async fn reply(
 			let message = active.update(&txn).await?;
 			let approval_ids =
 				open_approvals(&txn, ticket.id, message.id, links, agent).await?;
+			if let Some(fields) = &resolve {
+				update::wait_with(
+					&txn,
+					cipher,
+					&settings,
+					ticket.clone(),
+					fields,
+					&message,
+					caller.run_id
+				)
+				.await?;
+			}
 			txn.commit().await?;
 			announce_approvals(&state, &ticket, &message, &approval_ids);
 			Ok((
@@ -417,12 +470,13 @@ pub(super) async fn reply(
 					message_id: message.id,
 					delivery: "held",
 					held: Some(LINK_APPROVAL),
-					approval_ids
+					approval_ids,
+					macro_resolve: resolve.is_some().then_some(WAITING)
 				})
 			))
 		}
 		Check::Clean => {
-			let sent = send_reply(&txn, cipher, ticket, Reply {
+			let mut sent = send_reply(&txn, cipher, ticket, Reply {
 				author_kind: SupportAuthorKind::Agent,
 				author_user_id: None,
 				header: None,
@@ -433,15 +487,41 @@ pub(super) async fn reply(
 				keep_status: false
 			})
 			.await?;
+			let lines = match resolve.clone() {
+				Some(fields) => {
+					let applied = update::apply(
+						&txn,
+						cipher,
+						&settings,
+						sent.ticket.clone(),
+						fields,
+						Some(caller.run_id)
+					)
+					.await?;
+					sent.ticket = applied.ticket;
+					applied.lines
+				}
+				None => Vec::new()
+			};
 			txn.commit().await?;
 			after_reply(&state, &sent).await;
+			if !lines.is_empty() {
+				state
+					.support_runtime
+					.staff_events()
+					.messages(&sent.ticket, lines.iter());
+				if let Some(user) = &sent.user {
+					announce_messages(&state, user, &sent.ticket, lines).await;
+				}
+			}
 			Ok((
 				StatusCode::CREATED,
 				Json(Replied {
 					message_id: sent.message.id,
 					delivery: "sent",
 					held: None,
-					approval_ids: Vec::new()
+					approval_ids: Vec::new(),
+					macro_resolve: resolve.is_some().then_some(APPLIED)
 				})
 			))
 		}
