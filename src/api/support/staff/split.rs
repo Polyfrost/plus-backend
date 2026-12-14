@@ -824,7 +824,7 @@ pub(super) async fn merge(
 		&txn,
 		active.update(&txn).await?,
 		Some(me),
-		tracked::WAKE_OPEN
+		Some(tracked::WAKE_OPEN)
 	)
 	.await?;
 	let target = reconciled.ticket.clone();

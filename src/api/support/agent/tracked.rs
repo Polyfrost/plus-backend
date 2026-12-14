@@ -419,26 +419,6 @@ pub(in crate::api) async fn unfinished(
 	})
 }
 
-/// Refuses an agent write that leaves any of `keys` unfinished on a resolved or
-/// closed ticket: the resolve gate only runs when the ticket moves.
-pub(in crate::api) async fn require_done_if_resolved(
-	db: &impl ConnectionTrait,
-	ticket: &support_tickets::Model,
-	keys: &[String]
-) -> SupportResult<()> {
-	if !matches!(
-		ticket.status,
-		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
-	) {
-		return Ok(());
-	}
-	let left = unfinished(db, ticket.id).await?;
-	match keys.iter().find(|key| left.not_done.contains(key)) {
-		Some(key) => Err(must_be_done(key)),
-		None => Ok(())
-	}
-}
-
 fn must_be_done(key: &str) -> SupportError {
 	SupportError::conflict(
 		"resolved",
@@ -457,13 +437,16 @@ pub(in crate::api) struct Reconciled {
 /// `snooze::wake_after`.
 ///
 /// A resolved or closed ticket refuses unfinished issues, since resolving
-/// finishes them all. An `open` issue reopens an `on_hold` ticket and wakes the
-/// agent with `wake`; a ticket in an incident stays on hold, but still wakes.
+/// finishes them all. An `open` issue reopens an `on_hold` ticket, ending any
+/// ticket-level snooze, and wakes an agent-owned ticket with `wake`; a ticket
+/// in an incident stays on hold, but still wakes. The wake is stored as an
+/// event so the work queue sees it after a reconnect. Pass `None` while the
+/// agent is mid-turn on the ticket, so its own change doesn't wake it again.
 pub(in crate::api) async fn reconcile(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	actor: Option<i32>,
-	wake: &'static str
+	wake: Option<&'static str>
 ) -> SupportResult<Reconciled> {
 	let left = unfinished(db, ticket.id).await?;
 	if matches!(
@@ -480,38 +463,61 @@ pub(in crate::api) async fn reconcile(
 			wake: None
 		});
 	}
-	if ticket.incident_id.is_some() {
-		return Ok(Reconciled {
-			ticket,
-			reopened: false,
-			wake: Some(wake)
-		});
+	let wake = wake.filter(|_| ticket.assignment == Some(SupportAssignment::Agent));
+	let reopen = ticket.incident_id.is_none();
+	let ticket = if reopen {
+		let previous = ticket.status;
+		let snoozed = ticket.snoozed_until.is_some() || ticket.snooze_release.is_some();
+		let mut active: support_tickets::ActiveModel = ticket.into();
+		active.status = Set(SupportTicketStatus::Open);
+		active.pending_since = Set(None);
+		active.reminded_at = Set(None);
+		active.greeting_hold_at = Set(None);
+		active.snoozed_until = Set(None);
+		active.snooze_release = Set(None);
+		active.updated_at = Set(Utc::now().fixed_offset());
+		let ticket = active.update(db).await?;
+		if snoozed {
+			events::write(
+				db,
+				ticket.id,
+				actor,
+				snooze::EVENT_KIND,
+				json!({ "action": "ended", "reason": WAKE_OPEN })
+			)
+			.await?;
+		}
+		events::write(
+			db,
+			ticket.id,
+			actor,
+			"status",
+			json!({
+				"from": previous,
+				"to": SupportTicketStatus::Open,
+				"reason": WAKE_OPEN,
+				"keys": left.open,
+			})
+		)
+		.await?;
+		ticket
+	} else {
+		ticket
+	};
+	if let Some(wake) = wake {
+		events::write(
+			db,
+			ticket.id,
+			actor,
+			EVENT_KIND,
+			json!({ "action": "woke", "keys": left.open, "wake": wake })
+		)
+		.await?;
 	}
-	let previous = ticket.status;
-	let mut active: support_tickets::ActiveModel = ticket.into();
-	active.status = Set(SupportTicketStatus::Open);
-	active.pending_since = Set(None);
-	active.reminded_at = Set(None);
-	active.greeting_hold_at = Set(None);
-	active.updated_at = Set(Utc::now().fixed_offset());
-	let ticket = active.update(db).await?;
-	events::write(
-		db,
-		ticket.id,
-		actor,
-		"status",
-		json!({
-			"from": previous,
-			"to": SupportTicketStatus::Open,
-			"reason": WAKE_OPEN,
-			"keys": left.open,
-		})
-	)
-	.await?;
 	Ok(Reconciled {
 		ticket,
-		reopened: true,
-		wake: Some(wake)
+		reopened: reopen,
+		wake
 	})
 }
 
@@ -563,18 +569,20 @@ pub(in crate::api) async fn finish_all(
 	Ok(())
 }
 
+/// Attaches `issue_id` to the tracked issue `key`, creating it `open` when new,
+/// then reconciles the ticket. The agent is mid-turn, so nothing wakes.
 pub(in crate::api) async fn attach(
 	db: &impl ConnectionTrait,
-	ticket_id: Uuid,
+	ticket: support_tickets::Model,
 	key: &str,
 	issue_id: Uuid
-) -> SupportResult<()> {
+) -> SupportResult<Reconciled> {
 	let attached = db
 		.execute(Statement::from_sql_and_values(
 			DbBackend::Postgres,
 			ATTACH,
 			[
-				ticket_id.into(),
+				ticket.id.into(),
 				key.into(),
 				issue_id.into(),
 				(MAX_PER_TICKET as i64).into()
@@ -585,7 +593,7 @@ pub(in crate::api) async fn attach(
 	if attached == 0 {
 		return Err(too_many());
 	}
-	Ok(())
+	reconcile(db, ticket, None, None).await
 }
 
 fn too_many() -> SupportError {
@@ -868,9 +876,10 @@ pub(in crate::api) async fn write(
 		)
 		.await?;
 	}
+	let wake = matches!(actor, Actor::Staff(_)).then_some(WAKE_OPEN);
 	Ok(Written {
 		tracked_issues: of_ticket(db, cipher, ticket_id).await?,
-		reconciled: reconcile(db, ticket, actor.user(), WAKE_OPEN).await?
+		reconciled: reconcile(db, ticket, actor.user(), wake).await?
 	})
 }
 
@@ -1143,10 +1152,10 @@ mod tests {
 		merge,
 		move_on_merge,
 		of_ticket,
+		reconcile,
 		release_waits,
 		remove,
 		reopen_on_release,
-		require_done_if_resolved,
 		unfinished,
 		write
 	};
@@ -1524,13 +1533,14 @@ mod tests {
 		let list = edit("hud", named).await.expect("test step");
 		assert_eq!(list[1].resolution_detail.as_deref(), Some("Sodium"));
 		let events = tracked_events(&db, ticket_id).await;
-		assert_eq!(events.len(), 3);
+		assert_eq!(events.len(), 4);
 		assert!(
 			events
 				.iter()
 				.all(|event| event.actor_user_id == Some(staff))
 		);
 		assert_eq!(events[0].data["by"], "staff");
+		assert_eq!(events[1].data["wake"], WAKE_OPEN);
 
 		remove(&db, ticket_id, "hud", actor)
 			.await
@@ -1682,6 +1692,17 @@ mod tests {
 		let incident = incident(&db).await;
 		let waiting = ticket(&db, contact, Some(incident)).await;
 		let plain = ticket(&db, contact, Some(incident)).await;
+		let mixed = ticket(&db, contact, Some(incident)).await;
+		run(
+			&db,
+			&format!(
+				"INSERT INTO support_tracked_issues (ticket_id, key, state, \
+				 snooze_release) VALUES ('{mixed}', 'hud', 'waiting_release', '{}'), \
+				 ('{mixed}', 'crash', 'open', NULL)",
+				release(project(&db).await).stored()
+			)
+		)
+		.await;
 		let change = TrackedFields {
 			snooze_release: Some(release(project(&db).await)),
 			..fields(None)
@@ -1696,13 +1717,14 @@ mod tests {
 		.await
 		.expect("test step");
 
-		for id in [waiting, plain] {
+		for id in [waiting, plain, mixed] {
 			incidents::detach(&db, load(&db, id).await, None, "staff")
 				.await
 				.expect("test step");
 		}
 		assert_eq!(status(&db, waiting).await, SupportTicketStatus::OnHold);
 		assert_eq!(status(&db, plain).await, SupportTicketStatus::Open);
+		assert_eq!(status(&db, mixed).await, SupportTicketStatus::Open);
 		run(
 			&db,
 			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")
@@ -1733,22 +1755,19 @@ mod tests {
 			)
 		)
 		.await;
-		let mut ticket = SupportTickets::find_by_id(ticket_id)
-			.one(&db)
+		let refused = reconcile(&db, load(&db, ticket_id).await, None, None)
 			.await
-			.expect("test step")
+			.err()
 			.expect("test step");
-		let keys = |key: &str| vec![key.to_owned()];
-
-		require_done_if_resolved(&db, &ticket, &keys("old"))
-			.await
-			.expect("test step");
-		let refused = require_done_if_resolved(&db, &ticket, &keys("crash"))
-			.await
-			.expect_err("test step");
 		assert_eq!(code(refused), "resolved");
-		ticket.status = SupportTicketStatus::Open;
-		require_done_if_resolved(&db, &ticket, &keys("crash"))
+		run(
+			&db,
+			&format!(
+				"UPDATE support_tickets SET status = 'open' WHERE id = '{ticket_id}'"
+			)
+		)
+		.await;
+		reconcile(&db, load(&db, ticket_id).await, None, None)
 			.await
 			.expect("test step");
 	}
@@ -1931,10 +1950,21 @@ mod tests {
 		};
 
 		let held = ticket(&db, contact, None).await;
+		run(
+			&db,
+			&format!(
+				"UPDATE support_tickets SET snoozed_until = now() + interval '1 day' \
+				 WHERE id = '{held}'"
+			)
+		)
+		.await;
 		let done = put(held, TrackedState::Open).await;
 		assert!(done.reopened);
 		assert_eq!(done.wake, Some(WAKE_OPEN));
 		assert_eq!(status(&db, held).await, SupportTicketStatus::Open);
+		assert_eq!(load(&db, held).await.snoozed_until, None);
+		let woke = tracked_events(&db, held).await;
+		assert_eq!(woke.last().expect("test step").data["wake"], WAKE_OPEN);
 
 		let waiting = ticket(&db, contact, None).await;
 		let done = put(waiting, TrackedState::WaitingPlayer).await;
@@ -1947,6 +1977,8 @@ mod tests {
 		assert!(!done.reopened);
 		assert_eq!(done.wake, Some(WAKE_OPEN));
 		assert_eq!(status(&db, in_incident).await, SupportTicketStatus::OnHold);
+		let woke = tracked_events(&db, in_incident).await;
+		assert_eq!(woke.last().expect("test step").data["wake"], WAKE_OPEN);
 		run(
 			&db,
 			&format!("DELETE FROM support_contacts WHERE id = '{contact}'")

@@ -103,7 +103,11 @@ fn clean_key(raw: &str) -> SupportResult<String> {
 			 @ + ( )"
 		));
 	}
+	// Placeholders like `<email>` become `(email)`, which passes the charset, so
+	// a key from search results reads back as-is.
 	let key = redaction::redact(raw)
+		.replace('<', "(")
+		.replace('>', ")")
 		.split_whitespace()
 		.collect::<Vec<_>>()
 		.join("-");
@@ -335,7 +339,11 @@ mod tests {
 		);
 		assert_eq!(
 			clean_key("crash for a@b.com").ok().as_deref(),
-			Some("crash-for-<email>")
+			Some("crash-for-(email)")
+		);
+		assert_eq!(
+			clean_key("crash-for-(email)").ok().as_deref(),
+			Some("crash-for-(email)")
 		);
 		assert_eq!(
 			clean_key("java.lang.NullPointerException: Foo.bar(Foo.java:12)")

@@ -521,14 +521,14 @@ pub(super) async fn file(
 	})
 	.await?;
 	link_row(&txn, ticket.id, &issue, caller.run_id).await?;
-	if let Some(key) = &key {
-		tracked::attach(&txn, ticket.id, key, issue.id).await?;
-		tracked::require_done_if_resolved(&txn, &ticket, slice::from_ref(key)).await?;
-	}
+	let before = ticket.clone();
+	let ticket = match &key {
+		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		None => ticket
+	};
 
 	if let Some(reason) = draft_reason {
 		issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
-		let before = ticket.clone();
 		let (ticket, drafted) = match &act {
 			Act::Draft(draft) => {
 				drafts::queue(
@@ -553,6 +553,7 @@ pub(super) async fn file(
 		));
 	}
 	txn.commit().await?;
+	after_hold(&state, &before, &ticket).await;
 
 	let filed = github
 		.create_issue(
@@ -701,13 +702,13 @@ pub(super) async fn link(
 		return Err(issue_gone().into());
 	}
 	let linked = link_row(&txn, ticket.id, &issue, caller.run_id).await?;
-	if let Some(key) = &key {
-		tracked::attach(&txn, ticket.id, key, issue.id).await?;
-		tracked::require_done_if_resolved(&txn, &ticket, slice::from_ref(key)).await?;
-	}
+	let before = ticket.clone();
+	let ticket = match &key {
+		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		None => ticket
+	};
 	let reported = issue_sync::after_fix(&txn, &issue, &ticket, !linked, None).await?;
 	if !linked {
-		let before = ticket.clone();
 		let mut fire = Vec::new();
 		let (ticket, drafted) = match &act {
 			Act::Draft(draft) if has_effect(&issue) => {
@@ -737,7 +738,6 @@ pub(super) async fn link(
 		return Ok(Json(AgentIssueResult::of(&issue, false, drafted)));
 	}
 	issue_event(&txn, ticket.id, "linked", &issue, caller.run_id).await?;
-	let before = ticket.clone();
 	let mut fire = Vec::new();
 	let (ticket, drafted) = match &act {
 		Act::Draft(draft) => {

@@ -47,6 +47,7 @@ use crate::{
 		ApiState,
 		support::{
 			SupportResult,
+			agent::tracked,
 			alerts::{self, INCIDENT_FIX_UNREACHED},
 			contacts,
 			copy,
@@ -339,7 +340,7 @@ pub(in crate::api) async fn detach(
 	ticket: support_tickets::Model,
 	actor: Option<i32>,
 	by: &str
-) -> Result<support_tickets::Model, DbErr> {
+) -> SupportResult<support_tickets::Model> {
 	if ticket.incident_id.is_none() {
 		return Ok(ticket);
 	}
@@ -349,20 +350,27 @@ pub(in crate::api) async fn detach(
 	);
 	let ticket = leave(db, ticket, actor, by).await?;
 	if person_owned {
-		return ownership::release(db, ticket, actor, "release", Some("incident_detach"))
-			.await;
+		return Ok(ownership::release(
+			db,
+			ticket,
+			actor,
+			"release",
+			Some("incident_detach")
+		)
+		.await?);
 	}
 	Ok(ticket)
 }
 
 /// Takes the ticket out of its incident and reopens it unless it still waits on
-/// a snooze or a tracked release. Who owns it doesn't change.
+/// a snooze or a tracked release with no tracked issue left `open`. Who owns it
+/// doesn't change.
 pub(in crate::api) async fn leave(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	actor: Option<i32>,
 	by: &str
-) -> Result<support_tickets::Model, DbErr> {
+) -> SupportResult<support_tickets::Model> {
 	let Some(incident_id) = ticket.incident_id else {
 		return Ok(ticket);
 	};
@@ -399,7 +407,11 @@ pub(in crate::api) async fn leave(
 		)
 		.await?;
 	}
-	Ok(ticket)
+	Ok(
+		tracked::reconcile(db, ticket, actor, Some(tracked::WAKE_OPEN))
+			.await?
+			.ticket
+	)
 }
 
 pub(in crate::api) async fn after_join(state: &ApiState, joined: &Joined) {
@@ -408,9 +420,10 @@ pub(in crate::api) async fn after_join(state: &ApiState, joined: &Joined) {
 		runtime.stream().wake();
 	}
 	runtime.staff_events().ticket_updated(&joined.ticket);
-	runtime
-		.staff_events()
-		.messages(&joined.ticket, joined.released.iter().chain(&joined.message));
+	runtime.staff_events().messages(
+		&joined.ticket,
+		joined.released.iter().chain(&joined.message)
+	);
 	rules::spawn_for_rows(state, joined.ticket.id, &joined.released);
 	runtime
 		.agent_events()

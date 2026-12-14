@@ -153,7 +153,7 @@ pub(super) async fn end_tracked(
 	version: &str,
 	reason: &'static str
 ) -> SupportResult<Ended> {
-	let done = tracked::reconcile(db, ticket, None, WAKE_RELEASE).await?;
+	let done = tracked::reconcile(db, ticket, None, None).await?;
 	let wake = (done.ticket.assignment == Some(SupportAssignment::Agent))
 		.then_some(WAKE_RELEASE);
 	let mut data = json!({ "action": "ended", "reason": reason, "key": key });
