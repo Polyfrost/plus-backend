@@ -1292,19 +1292,14 @@ pub(in crate::api) async fn send_incident_fix(
 		incident.id,
 		"fix_sent"
 	);
-	snooze::wake_after(
-		state,
-		ticket,
-		sent.reopened.then_some(tracked::WAKE_OPEN),
-		sent.reopened
-	)
-	.await;
+	snooze::wake_after(state, ticket, sent.wake, sent.reopened).await;
 	Ok(true)
 }
 
 pub(in crate::api) struct FixSent {
 	pub(in crate::api) delivered: Delivered,
-	pub(in crate::api) reopened: bool
+	pub(in crate::api) reopened: bool,
+	pub(in crate::api) wake: Option<&'static str>
 }
 
 /// Sends the incident's fix to the locked `ticket` once and resolves it. A
@@ -1341,6 +1336,7 @@ pub(in crate::api) async fn fix_ticket(
 		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
 	);
 	let mut reopened = false;
+	let mut wake = None;
 	if live
 		&& tracked::unfinished(db, delivered.ticket.id)
 			.await?
@@ -1357,10 +1353,10 @@ pub(in crate::api) async fn fix_ticket(
 		)
 		.await?;
 	} else if live {
-		let held = delivered.ticket.status == SupportTicketStatus::OnHold;
-		delivered.ticket =
-			incidents::leave(db, delivered.ticket.clone(), None, "fix").await?;
-		reopened = held && delivered.ticket.status == SupportTicketStatus::Open;
+		let left = incidents::leave(db, delivered.ticket.clone(), None, "fix").await?;
+		delivered.ticket = left.ticket;
+		reopened = left.reopened;
+		wake = left.wake;
 	}
 	events::write(
 		db,
@@ -1376,7 +1372,8 @@ pub(in crate::api) async fn fix_ticket(
 	.await?;
 	Ok(Some(FixSent {
 		delivered,
-		reopened
+		reopened,
+		wake
 	}))
 }
 

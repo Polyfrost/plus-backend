@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use sea_orm::{
 	ConnectionTrait,
 	DbBackend,
+	DbErr,
 	FromQueryResult,
 	Statement,
 	TransactionTrait,
@@ -52,10 +53,10 @@ struct Row {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(in crate::api) struct Finding {
-	key: String,
-	ticket_id: Option<Uuid>,
-	finding: String,
-	created_at: DateTime<FixedOffset>
+	pub(in crate::api) key: String,
+	pub(in crate::api) ticket_id: Option<Uuid>,
+	pub(in crate::api) finding: String,
+	pub(in crate::api) created_at: DateTime<FixedOffset>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -171,6 +172,38 @@ async fn rows(
 	))
 	.all(db)
 	.await?)
+}
+
+/// Findings follow a merged contact, since deleting the old one cascades.
+pub(in crate::api) async fn move_contact(
+	db: &impl ConnectionTrait,
+	from: Uuid,
+	to: Uuid
+) -> Result<(), DbErr> {
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"UPDATE support_findings SET contact_id = $1 WHERE contact_id = $2",
+		[to.into(), from.into()]
+	))
+	.await?;
+	Ok(())
+}
+
+pub(in crate::api) async fn of_contact(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact_id: Uuid
+) -> SupportResult<Vec<Finding>> {
+	rows(
+		db,
+		"SELECT key, ticket_id, content, created_at FROM support_findings WHERE \
+		 contact_id = $1 ORDER BY id",
+		vec![contact_id.into()]
+	)
+	.await?
+	.into_iter()
+	.map(|row| opened(cipher, row))
+	.collect()
 }
 
 pub(in crate::api) async fn of_ticket(

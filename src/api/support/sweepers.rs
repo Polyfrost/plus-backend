@@ -1108,30 +1108,41 @@ async fn prune_rows(state: &ApiState) -> SupportResult<bool> {
 	let now = Utc::now();
 	let db = &state.database;
 	let sent_before = days_before(now, retention.sent_delivery_days);
+	let expired = Condition::all()
+		.add(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
+		.add(
+			Condition::any()
+				.add(support_deliveries::Column::AckedAt.lte(sent_before))
+				.add(
+					Condition::all()
+						.add(support_deliveries::Column::AckedAt.is_null())
+						.add(support_deliveries::Column::CreatedAt.lte(sent_before))
+				)
+		);
+	let split_part = Condition::all()
+		.add(Expr::cust("payload->>'part' IS NOT NULL"))
+		.add(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver));
 	prune::<SupportDeliveries>(
 		db,
 		support_deliveries::Column::Id,
-		Condition::all()
-			.add(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
-			// Split replies need every part's row to edit or delete the message.
-			.add(
-				Condition::any()
-					.add(Expr::cust("payload->>'part' IS NULL"))
-					.add(
-						support_deliveries::Column::Kind.ne(SupportDeliveryKind::Deliver)
-					)
-			)
-			.add(
-				Condition::any()
-					.add(support_deliveries::Column::AckedAt.lte(sent_before))
-					.add(
-						Condition::all()
-							.add(support_deliveries::Column::AckedAt.is_null())
-							.add(support_deliveries::Column::CreatedAt.lte(sent_before))
-					)
-			)
+		expired.clone().add(split_part.clone().not())
 	)
 	.await?;
+	// A split reply keeps every part's row so deleting it reaches each Discord
+	// message, but only the part number and message ID past retention.
+	SupportDeliveries::update_many()
+		.col_expr(
+			support_deliveries::Column::Payload,
+			Expr::cust(
+				"jsonb_build_object('part', payload->'part', 'discord_message_id', \
+				 payload->'discord_message_id')"
+			)
+		)
+		.filter(expired.add(split_part).add(Expr::cust(
+			"payload - 'part' - 'discord_message_id' <> '{}'::jsonb"
+		)))
+		.exec(db)
+		.await?;
 	prune::<SupportReadLog>(
 		db,
 		support_read_log::Column::Id,

@@ -1717,11 +1717,14 @@ mod tests {
 		.await
 		.expect("test step");
 
+		let mut wakes = Vec::new();
 		for id in [waiting, plain, mixed] {
-			incidents::detach(&db, load(&db, id).await, None, "staff")
+			let left = incidents::detach(&db, load(&db, id).await, None, "staff")
 				.await
 				.expect("test step");
+			wakes.push(left.wake);
 		}
+		assert_eq!(wakes, [None, None, Some(WAKE_OPEN)]);
 		assert_eq!(status(&db, waiting).await, SupportTicketStatus::OnHold);
 		assert_eq!(status(&db, plain).await, SupportTicketStatus::Open);
 		assert_eq!(status(&db, mixed).await, SupportTicketStatus::Open);
