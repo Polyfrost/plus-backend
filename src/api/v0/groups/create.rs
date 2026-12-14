@@ -121,7 +121,8 @@ fn claim_doc(op: TransformOperation) -> TransformOperation {
 			"Claims ownership of the eagerly-created Special Chat group (see \
 			 GET /special-chat), turning it into an ordinary group chat you \
 			 own. No new Special Chat group is created for that player afterwards. \
-			 Only works on that specific group.",
+			 Only works on that specific group. A delegate acting as the player \
+			 may convert it too; it is then owned by a Special Chat account in it.",
 		)
 		.tag("groups")
 }
@@ -335,22 +336,36 @@ async fn open_dm(
 #[tracing::instrument(level = "debug", skip(state))]
 async fn claim(
 	State(state): State<ApiState>,
-	ChatPlayer { player, .. }: ChatPlayer,
+	ChatPlayer { player, actual_id }: ChatPlayer,
 	Path(id): Path<i32>,
 ) -> Result<Json<GroupSummary>, GroupError> {
-	if !state.special_chat_targets.contains(&player.minecraft_uuid) {
+	let is_target = state.special_chat_targets.contains(&player.minecraft_uuid);
+	// A delegate converts on staff's behalf; players themselves can't.
+	if !is_target && actual_id == player.id {
 		return Err(GroupError::NotSpecialChatAccount);
 	}
 
 	require_membership(&state, id, player.id).await?;
 	let group = load_group(&state, id).await?;
-	if group.kind != GroupKind::Group || group.owner_id.is_some() || group.name.is_some()
-	{
+	if !is_special(&group) {
 		return Err(GroupError::NotSpecialChatGroup);
 	}
 
+	// Always owned by a Special Chat account, so the player gets no new Special Chat.
+	let owner_id = if is_target {
+		player.id
+	} else {
+		User::find()
+			.filter(user::Column::Id.is_in(member_ids(&state, id).await?))
+			.filter(user::Column::MinecraftUuid.is_in(state.special_chat_targets.clone()))
+			.one(&state.database)
+			.await?
+			.ok_or(GroupError::NotSpecialChatGroup)?
+			.id
+	};
+
 	let mut active: groups::ActiveModel = group.into();
-	active.owner_id = Set(Some(player.id));
+	active.owner_id = Set(Some(owner_id));
 	let group = active.update(&state.database).await?;
 
 	Ok(Json(summarize(&state, group, player.id).await?))
