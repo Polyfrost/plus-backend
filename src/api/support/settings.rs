@@ -418,9 +418,6 @@ pub(crate) struct SupportAgentSettings {
 	pub(crate) pacing: AgentPacing,
 	pub(crate) quiet_window_secs: u64,
 	pub(crate) watchdog_minutes: u64,
-	/// How often the agent re-reads each quiet ticket it owns, waking with
-	/// reason `audit`. `0` turns it off.
-	pub(crate) audit_wake_hours: u32,
 	pub(crate) turn_lock_secs: u64,
 	pub(crate) pause_minutes: u64,
 	pub(crate) error_trip: u32,
@@ -589,7 +586,6 @@ impl Default for SupportAgentSettings {
 			pacing: AgentPacing::default(),
 			quiet_window_secs: 3 * MINUTE,
 			watchdog_minutes: 10,
-			audit_wake_hours: 24,
 			turn_lock_secs: 5 * MINUTE,
 			pause_minutes: 30,
 			error_trip: 5,
@@ -850,10 +846,6 @@ impl SupportAgentSettings {
 			(
 				durations.iter().all(|&secs| secs > 0 && secs <= MAX_SECS),
 				"support_agent durations must be positive and at most 10 years"
-			),
-			(
-				self.audit_wake_hours <= 720,
-				"support_agent.audit_wake_hours must be at most 720"
 			),
 			(
 				self.error_trip > 0,
@@ -1320,10 +1312,6 @@ mod tests {
 		agent.caps.replies_per_ticket = Some(10);
 		agent.caps.ownership_days = Some(5);
 		assert!(agent.validate().is_ok());
-		agent.audit_wake_hours = 0;
-		assert!(agent.validate().is_ok());
-		agent.audit_wake_hours = 721;
-		assert!(agent.validate().is_err());
 	}
 
 	#[test]

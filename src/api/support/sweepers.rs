@@ -166,7 +166,6 @@ async fn run_clocks(state: &ApiState) -> bool {
 	enqueued |= logged("claim releases", ownership::sweep(state).await);
 	enqueued |= logged("agent pauses", pause::sweep(state).await);
 	enqueued |= logged("agent watchdog", watchdog::sweep(state, *BOOTED).await);
-	enqueued |= logged("agent audit wakes", watchdog::wake_audits(state).await);
 	enqueued |= logged("link approvals", approvals::expire(state).await);
 	logged("agent pacing", pacing::refresh(state).await.map(|()| false));
 	enqueued

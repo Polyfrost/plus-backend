@@ -225,14 +225,12 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `solve_check` with the player's `choice` when a player presses Solved and \
 			 the check starts, on any ticket, `wake` with `reason` (`hand_back`, \
 			 `category_pick`, `snooze_end`, `release`, `resume`, `discarded`, \
-			 `test_build_outcome`, `tracked_open` or `audit`) when the agent gets a \
+			 `test_build_outcome` or `tracked_open`) when the agent gets a \
 			 ticket, a snooze or staff pause ends, staff discard the agent's draft or \
 			 held reply, a test build result reopens the ticket, a tracked issue turns \
 			 `open` on a ticket on hold (`tracked_open`: a staff edit, a merge, or an \
-			 incident fix that leaves tracked issues unfinished), or a quiet ticket the \
-			 agent owns is due its re-read (`audit`, once per \
-			 `support_agent.audit_wake_hours` after two hours with no message and no \
-			 turn), and `incident_updated` with \
+			 incident fix that leaves tracked issues unfinished), and \
+			 `incident_updated` with \
 			 `incident_id` and `action` (`join`, `detach`, `fixed`, `fix_sent`, \
 			 `update`) for agent-owned tickets in an incident, and `audit` with \
 			 `event_id` and `kind` when the daily audit finds a problem on an \
