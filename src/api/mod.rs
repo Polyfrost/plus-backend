@@ -91,8 +91,8 @@ fn init_openapi_spec<'a>(
 			version.label()
 		))
 		.license(License {
-			name: "PolyForm Shield License 1.0.0".to_string(),
-			url: Some("https://polyformproject.org/licenses/shield/1.0.0/".to_string()),
+			name: "GNU Affero General Public License v3.0".to_string(),
+			url: Some("https://www.gnu.org/licenses/agpl-3.0.html".to_string()),
 			..Default::default()
 		})
 		.tos("https://polyfrost.org/legal/terms/")

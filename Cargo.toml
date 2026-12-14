@@ -52,7 +52,7 @@ name = "plus-backend"
 version = "0.1.0"
 edition.workspace = true
 repository.workspace = true
-license-file = "LICENSE.md"
+license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
