@@ -324,8 +324,8 @@ async fn insert_member(
 	user_id: i32,
 ) -> Result<(), DbErr> {
 	PartyMembers::insert(new_membership(party.id, user_id))
-		.exec_without_returning(db)
-		.await?;
+	.exec_without_returning(db)
+	.await?;
 
 	if let Some(group_id) = party.chat_group_id {
 		GroupMembers::insert(group_members::ActiveModel {
