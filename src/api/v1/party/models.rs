@@ -223,7 +223,50 @@ pub enum PartyLeftReason {
 	Expired,
 }
 
+impl Party {
+	/// The party as `viewer` may see it: other members' server keys are redacted by
+	/// [`MemberState::seen_by`].
+	pub(in crate::api) fn seen_by(mut self, viewer: Uuid) -> Self {
+		let own = self
+			.members
+			.iter()
+			.find(|member| member.player == viewer)
+			.and_then(|member| member.state.clone());
+		for member in &mut self.members {
+			if member.player != viewer {
+				member.state =
+					member.state.take().map(|state| state.seen_by(own.as_ref()));
+			}
+		}
+		self
+	}
+}
+
+impl MemberLocation {
+	pub(super) fn server_key(&self) -> Option<&str> {
+		(self.kind == LocationKind::Server)
+			.then_some(self.key.as_deref())
+			.flatten()
+	}
+}
+
 impl MemberState {
+	/// This state as another party member sees it. A server key is an unsalted hash of the
+	/// address, so it only goes out when the member shares the address anyway, or when it
+	/// equals the viewer's own key. Clients that only compare keys keep working.
+	pub(in crate::api) fn seen_by(&self, viewer: Option<&MemberState>) -> MemberState {
+		let mut seen = self.clone();
+		let location = &mut seen.location;
+		if location.kind == LocationKind::Server
+			&& location.display.is_none()
+			&& location.server_key()
+				!= viewer.and_then(|viewer| viewer.location.server_key())
+		{
+			location.key = None;
+		}
+		seen
+	}
+
 	pub(in crate::api) fn validate(&self) -> Result<(), &'static str> {
 		if self
 			.location
@@ -376,5 +419,45 @@ mod tests {
 
 		destination.address = Some("play.example.com".to_string());
 		assert!(destination.validate().is_ok());
+	}
+
+	fn on_server(key: &str, display: Option<&str>) -> MemberState {
+		let mut state = state(Vec::new(), false);
+		state.location = MemberLocation {
+			kind: LocationKind::Server,
+			key: Some(key.to_string()),
+			display: display.map(str::to_string),
+		};
+		state
+	}
+
+	#[test]
+	fn hidden_server_key_only_goes_to_members_on_that_server() {
+		let hidden = on_server("a", None);
+		let here = hidden.seen_by(Some(&on_server("a", None)));
+		assert_eq!(here.location.key.as_deref(), Some("a"));
+
+		let elsewhere = hidden.seen_by(Some(&on_server("b", Some("b.example.com"))));
+		assert_eq!(elsewhere.location.key, None);
+		assert_eq!(hidden.seen_by(None).location.key, None);
+	}
+
+	#[test]
+	fn shared_server_keeps_its_key() {
+		let shared =
+			on_server("a", Some("a.example.com")).seen_by(Some(&on_server("b", None)));
+		assert_eq!(shared.location.key.as_deref(), Some("a"));
+	}
+
+	#[test]
+	fn a_key_is_never_matched_against_a_missing_one() {
+		let menu = state(Vec::new(), false);
+		assert_eq!(on_server("a", None).seen_by(Some(&menu)).location.key, None);
+		let mut keyless = on_server("a", None);
+		keyless.location.key = None;
+		assert_eq!(
+			on_server("a", None).seen_by(Some(&keyless)).location.key,
+			None
+		);
 	}
 }

@@ -1,10 +1,15 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
 use entities::user;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::roster::{lookup_party_id, member_uuids};
+use super::{
+	models::{LocationKind, MemberState},
+	roster::{lookup_party_id, member_uuids},
+};
 use crate::api::{
 	ApiState,
 	v0::websocket::{
@@ -183,6 +188,7 @@ fn sanitize_label(label: &str) -> Result<Option<String>, &'static str> {
 async fn party_recipients(
 	state: &ApiState,
 	player: &user::Model,
+	same_place: bool,
 ) -> Result<Vec<Uuid>, WebsocketError> {
 	let party = lookup_party_id(state, player.minecraft_uuid, Some(player.id))
 		.await?
@@ -192,10 +198,39 @@ async fn party_recipients(
 		None => member_uuids(state, party).await?,
 	};
 
+	if same_place {
+		let states = state.party.states_of(&members).await;
+		return Ok(at_place_of(player.minecraft_uuid, &members, &states));
+	}
 	Ok(members
 		.into_iter()
 		.filter(|member| *member != player.minecraft_uuid)
 		.collect())
+}
+
+/// Members on the same server or hosted world as `sender`, by their unredacted states.
+fn at_place_of(
+	sender: Uuid,
+	members: &[Uuid],
+	states: &HashMap<Uuid, MemberState>,
+) -> Vec<Uuid> {
+	let place = |member: &Uuid| {
+		let location = &states.get(member)?.location;
+		matches!(
+			location.kind,
+			LocationKind::Server | LocationKind::HostedWorld
+		)
+		.then_some(location.key.as_deref())
+		.flatten()
+	};
+	let Some(here) = place(&sender) else {
+		return Vec::new();
+	};
+	members
+		.iter()
+		.filter(|member| **member != sender && place(member) == Some(here))
+		.copied()
+		.collect()
 }
 
 pub(in crate::api) async fn send_ping(
@@ -210,7 +245,7 @@ pub(in crate::api) async fn send_ping(
 
 	let from = player.minecraft_uuid;
 	let sent_at = Utc::now().timestamp_millis();
-	for member in party_recipients(state, player).await? {
+	for member in party_recipients(state, player, true).await? {
 		send_to_owner(state, member, || ClientBoundPacket::PartyPing {
 			from,
 			sent_at,
@@ -233,7 +268,7 @@ pub(in crate::api) async fn clear_ping(
 	let id = parse_ping_id(id).map_err(WebsocketError::InvalidPing)?;
 
 	let from = player.minecraft_uuid;
-	for member in party_recipients(state, player).await? {
+	for member in party_recipients(state, player, false).await? {
 		send_to_owner(state, member, || ClientBoundPacket::PartyPingCleared {
 			id,
 			from,
@@ -267,7 +302,7 @@ pub(in crate::api) async fn reply_to_ping(
 
 	let from = player.minecraft_uuid;
 	let sent_at = Utc::now().timestamp_millis();
-	for member in party_recipients(state, player).await? {
+	for member in party_recipients(state, player, true).await? {
 		send_to_owner(state, member, || ClientBoundPacket::PartyPingReply {
 			id,
 			owner,
@@ -279,4 +314,46 @@ pub(in crate::api) async fn reply_to_ping(
 	}
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::api::v1::party::models::{MemberLocation, MemberVoice};
+
+	fn at(kind: LocationKind, key: Option<&str>) -> MemberState {
+		MemberState {
+			location: MemberLocation {
+				kind,
+				key: key.map(str::to_string),
+				display: None,
+			},
+			voice: MemberVoice::default(),
+			svc_connected: false,
+			scene: None,
+		}
+	}
+
+	#[test]
+	fn pings_only_reach_members_at_the_senders_place() {
+		let [sender, here, elsewhere, menu, offline] =
+			std::array::from_fn(|_| Uuid::new_v4());
+		let members = [sender, here, elsewhere, menu, offline];
+		let mut states = HashMap::from([
+			(sender, at(LocationKind::Server, Some("a"))),
+			(here, at(LocationKind::Server, Some("a"))),
+			(elsewhere, at(LocationKind::Server, Some("b"))),
+			(menu, at(LocationKind::Menu, None)),
+		]);
+		assert_eq!(at_place_of(sender, &members, &states), vec![here]);
+
+		states.insert(sender, at(LocationKind::HostedWorld, Some("session:x")));
+		states.insert(elsewhere, at(LocationKind::HostedWorld, Some("session:x")));
+		assert_eq!(at_place_of(sender, &members, &states), vec![elsewhere]);
+
+		states.insert(sender, at(LocationKind::Menu, None));
+		states.insert(menu, at(LocationKind::Menu, None));
+		assert!(at_place_of(sender, &members, &states).is_empty());
+		assert!(at_place_of(offline, &members, &states).is_empty());
+	}
 }

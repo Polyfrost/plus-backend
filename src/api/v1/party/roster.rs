@@ -183,6 +183,16 @@ pub(super) async fn party_view(
 	state: &ApiState,
 	party: &parties::Model,
 ) -> Result<Party, DbErr> {
+	let mut view = stateless_view(state, party).await?;
+	fill_states(state, &mut view).await;
+	Ok(view)
+}
+
+/// The party without member states or a transport, which [`fill_states`] adds.
+async fn stateless_view(
+	state: &ApiState,
+	party: &parties::Model,
+) -> Result<Party, DbErr> {
 	let members = members_of(&state.database, party.id).await?;
 	let players = members
 		.iter()
@@ -197,8 +207,6 @@ pub(super) async fn party_view(
 			.map(|(_, user)| user.minecraft_uuid)
 			.collect::<HashSet<_>>()
 	};
-	let mut states = state.party.states_of(&players).await;
-	let transport = transport_for(state, states.values());
 
 	let leader = match members.iter().find(|(_, user)| user.id == party.leader_id) {
 		Some((_, user)) => user.minecraft_uuid,
@@ -222,18 +230,30 @@ pub(super) async fn party_view(
 		chat_group_id: party.chat_group_id,
 		voice: PartyVoice {
 			room_name: room_name(party.id),
-			transport,
+			transport: VoiceTransport::P2p,
 			rtc_available: state.eos.is_some(),
 		},
 		members: members
 			.into_iter()
 			.map(|(membership, user)| {
 				let online = online.contains(&user.minecraft_uuid);
-				let state = states.remove(&user.minecraft_uuid).filter(|_| online);
-				member_view(membership, user, online, state)
+				member_view(membership, user, online, None)
 			})
 			.collect(),
 	})
+}
+
+async fn fill_states(state: &ApiState, view: &mut Party) {
+	let players = view
+		.members
+		.iter()
+		.map(|member| member.player)
+		.collect::<Vec<_>>();
+	let mut states = state.party.states_of(&players).await;
+	view.voice.transport = transport_for(state, states.values());
+	for member in &mut view.members {
+		member.state = states.remove(&member.player).filter(|_| member.online);
+	}
 }
 
 pub(super) fn member_view(
@@ -264,14 +284,17 @@ pub(super) async fn broadcast(
 		return Ok(None);
 	};
 
-	let view = party_view(state, &party).await?;
+	let mut view = stateless_view(state, &party).await?;
+	let _fanout = state.party.fanout_lock().await;
+	fill_states(state, &mut view).await;
 	state
 		.party
 		.record_sent_transport(party.id, view.voice.transport)
 		.await;
 	for member in &view.members {
+		let seen = view.clone().seen_by(member.player);
 		send_to_owner(state, member.player, || ClientBoundPacket::PartyUpdated {
-			party: view.clone(),
+			party: seen.clone(),
 		})
 		.await;
 	}
@@ -750,33 +773,33 @@ pub(in crate::api) async fn apply_member_state(
 }
 
 async fn flush_state(state: &ApiState, party: Uuid, player: Uuid) {
-	let Some(roster) = state.party.roster(party).await else {
+	let fanout = state.party.fanout_lock().await;
+	let Some((roster, states, moved)) = state.party.snapshot(party, player).await else {
 		return;
 	};
 
-	let states = state.party.states_of(&roster).await;
 	let transport = transport_for(state, states.values());
-	if state.party.transport_changed(party, transport).await {
-		broadcast_or_log(state, party).await;
-	} else {
-		forward_state(state, party, player).await;
+	if moved || state.party.transport_changed(party, transport).await {
+		drop(fanout);
+		if let Err(error) = broadcast(state, party).await {
+			warn!("Unable to push party {party} to its members: {error}");
+			if moved {
+				state.party.restore_move(player).await;
+			}
+		}
+		return;
 	}
-}
 
-async fn forward_state(state: &ApiState, party: Uuid, player: Uuid) {
-	let Some(member_state) = state.party.state_of(player).await else {
+	let Some(member_state) = states.get(&player) else {
 		return;
 	};
-	let Some(roster) = state.party.roster(party).await else {
-		return;
-	};
-
 	for other in roster.into_iter().filter(|other| *other != player) {
+		let seen = member_state.seen_by(states.get(&other));
 		send_to_owner(state, other, || {
 			ClientBoundPacket::PartyMemberStateChanged {
 				party_id: party,
 				player,
-				state: member_state.clone(),
+				state: seen.clone(),
 			}
 		})
 		.await;
