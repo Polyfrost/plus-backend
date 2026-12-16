@@ -44,7 +44,7 @@ use crate::api::{
 	v0::{
 		account::AuthenticatedPlayer,
 		social::{are_friends, is_blocked_either_way},
-		websocket::{send_to_owner, structs::ClientBoundPacket},
+		websocket::{send_to_owner_connections, structs::ClientBoundPacket},
 	},
 };
 
@@ -218,10 +218,10 @@ async fn notify(
 			status,
 		};
 		if let Some(sender) = uuids.get(&invite.sender_id) {
-			send_to_owner(state, *sender, packet).await;
+			send_to_owner_connections(&state.realtime, *sender, packet).await;
 		}
 		if include_recipient && let Some(recipient) = uuids.get(&invite.recipient_id) {
-			send_to_owner(state, *recipient, packet).await;
+			send_to_owner_connections(&state.realtime, *recipient, packet).await;
 		}
 	}
 
@@ -406,7 +406,7 @@ async fn invite(
 		.await?
 		.pop()
 		.ok_or(PartyError::InviteNotFound)?;
-	send_to_owner(&state, target.minecraft_uuid, || {
+	send_to_owner_connections(&state.realtime, target.minecraft_uuid, || {
 		ClientBoundPacket::PartyInviteReceived {
 			invite: view.clone(),
 		}
