@@ -526,7 +526,14 @@ mod tests {
 		for access in [TokenAccess::Player, TokenAccess::SpecialChat] {
 			let (tx, rx) = mpsc::unbounded_channel();
 			let subscriptions = Default::default();
-			let connection = RealtimeConnection { owner, tx, subscriptions, kind: ClientKind::Game, access };
+			let connection = RealtimeConnection {
+				owner,
+				tx,
+				subscriptions,
+				kind: ClientKind::Game,
+				access,
+				features: Default::default(),
+			};
 			let id = Uuid::new_v4();
 			rt.connections.write().await.insert(id, connection);
 			rt.connections_by_owner.write().await.entry(owner).or_default().insert(id);
