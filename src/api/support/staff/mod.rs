@@ -2,11 +2,12 @@ pub(in crate::api) mod access;
 mod agent_settings;
 pub(in crate::api) mod attachments;
 mod contacts;
-mod crashes;
+pub(in crate::api) mod crashes;
 mod escalation;
 pub(in crate::api) mod events;
 pub(in crate::api::support) mod exports;
 mod handover;
+mod images;
 mod incidents;
 pub(in crate::api::support) mod issue_admin;
 pub(in crate::api::support) mod issues;
@@ -18,6 +19,7 @@ mod ownership;
 pub(in crate::api) mod pause;
 mod privacy;
 pub(in crate::api::support) mod projects;
+pub(in crate::api::support) mod public_name;
 mod release_notes;
 mod releases;
 pub(in crate::api) mod replies;
@@ -29,7 +31,7 @@ mod screening;
 mod server;
 mod split;
 mod stats;
-mod test_builds;
+pub(in crate::api::support) mod test_builds;
 pub(in crate::api) mod tickets;
 pub(in crate::api) mod views;
 
@@ -37,6 +39,7 @@ use aide::axum::{
 	ApiRouter,
 	routing::{delete_with, get_with, post_with, put_with}
 };
+use axum::extract::DefaultBodyLimit;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -285,6 +288,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				.put_with(notify::put_status, notify::put_status_doc)
 		)
 		.api_route(
+			"/admin/support/me/public-name",
+			get_with(public_name::get, public_name::get_doc)
+				.put_with(public_name::put, public_name::put_doc)
+		)
+		.api_route(
 			"/admin/support/staff",
 			get_with(roster::list, roster::list_doc)
 		)
@@ -419,4 +427,12 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				.delete_with(server::delete_example, server::delete_example_doc)
 		)
 		.merge(issue_admin::router())
+		.merge(
+			ApiRouter::new()
+				.api_route(
+					"/admin/support/tickets/{id}/images",
+					post_with(images::upload, images::upload_doc)
+				)
+				.layer(DefaultBodyLimit::max(images::BODY_LIMIT))
+		)
 }

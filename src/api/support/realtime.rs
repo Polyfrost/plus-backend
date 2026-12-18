@@ -8,6 +8,7 @@ use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
 		SupportAttachmentKind,
+		SupportAttachmentStorage,
 		SupportAuthorKind,
 		SupportChannel,
 		SupportRequestKind,
@@ -44,7 +45,7 @@ use crate::api::{
 	support::{player::SupportClient, tickets},
 	v0::{
 		account::{ClientKind, TokenAccess},
-		websocket::structs::ClientBoundPacket
+		websocket::{send_to_impersonations, structs::ClientBoundPacket}
 	}
 };
 
@@ -70,18 +71,25 @@ pub struct PlayerAttachment {
 	pub file_name: String,
 	pub content_type: String,
 	pub size_bytes: i64,
-	pub gone: bool
+	pub gone: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub url: Option<String>
 }
 
 impl From<&support_attachments::Model> for PlayerAttachment {
 	fn from(value: &support_attachments::Model) -> Self {
+		let viewable = value.gone_at.is_none()
+			&& value.storage == SupportAttachmentStorage::Stored
+			&& value.s3_key.is_some()
+			&& value.content_type.starts_with("image/");
 		Self {
 			id: value.id,
 			kind: value.kind,
 			file_name: value.file_name.clone(),
 			content_type: value.content_type.clone(),
 			size_bytes: value.size_bytes,
-			gone: value.gone_at.is_some()
+			gone: value.gone_at.is_some(),
+			url: viewable.then(|| format!("/v1/support/attachments/{}/content", value.id))
 		}
 	}
 }
@@ -111,6 +119,7 @@ pub struct SupportPacketMessage {
 	pub merged_into_id: Option<Uuid>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub article: Option<PlayerArticle>,
+	pub offers_fix: bool,
 	pub created_at: DateTime<FixedOffset>
 }
 
@@ -191,7 +200,6 @@ pub(super) fn ticket_updated(
 		ticket_id: ticket.id,
 		status: ticket.status,
 		resolution: ticket.resolution,
-		slot: ticket.slot,
 		unread,
 		escalated_at: ticket.escalated_at
 	}
@@ -242,6 +250,10 @@ async fn send(
 		if wanted && connection.access == TokenAccess::Player {
 			delivered |= connection.tx.send(make()).is_ok();
 		}
+	}
+	drop(connections);
+	if target == Target::Any {
+		send_to_impersonations(&state.realtime, owner, make).await;
 	}
 	delivered
 }

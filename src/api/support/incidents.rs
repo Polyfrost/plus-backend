@@ -60,7 +60,8 @@ use crate::{
 			rules::{self, Facts, Mods, RuleMatch},
 			solve_check,
 			staff::views::open_json,
-			tickets::{self, Release}
+			tickets::{self, Release},
+			tracker::{attach_later, touch_incident_issues}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -308,7 +309,7 @@ async fn join_with(
 			),
 			_ => (incident.public_message.clone(), json!([]))
 		};
-		discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+		discord::say(db, cipher, &route.discord_user_id, Say {
 			message_id: Some(message.id),
 			components,
 			..Say::text(Some(ticket.id), &content)
@@ -387,7 +388,30 @@ pub(in crate::api) async fn detach(
 	Ok(ticket)
 }
 
+pub(in crate::api) fn touch_tracker(url: Option<&str>) {
+	if let Some((repo, number)) = url.and_then(issue_ref) {
+		attach_later(&repo, i32::try_from(number).ok());
+	}
+}
+
+pub(in crate::api) async fn touch_incident(state: &ApiState, incident_id: Uuid) {
+	touch_incident_issues(state, incident_id).await;
+	match SupportIncidents::find_by_id(incident_id)
+		.one(&state.database)
+		.await
+	{
+		Ok(incident) => touch_tracker(
+			incident
+				.and_then(|incident| incident.github_issue_url)
+				.as_deref()
+		),
+		Err(error) =>
+			tracing::warn!(error = %error, "couldn't load an incident for the issue tracker"),
+	}
+}
+
 pub(in crate::api) async fn after_join(state: &ApiState, joined: &Joined) {
+	touch_incident(state, joined.incident_id).await;
 	let runtime = &state.support_runtime;
 	if joined.discord {
 		runtime.stream().wake();
@@ -419,6 +443,7 @@ pub(in crate::api) async fn after_detach(
 	ticket: &support_tickets::Model,
 	incident_id: Uuid
 ) {
+	touch_incident(state, incident_id).await;
 	let runtime = &state.support_runtime;
 	runtime.staff_events().ticket_updated(ticket);
 	runtime
@@ -644,7 +669,7 @@ pub(in crate::api) async fn offer_banner(
 	let Some(incident) = banner_for(db, ticket, text).await? else {
 		return Ok(false);
 	};
-	discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+	discord::say(db, cipher, &route.discord_user_id, Say {
 		components: banner_components(ticket.id, incident.id),
 		..Say::text(Some(ticket.id), &banner_text(&incident))
 	})
@@ -817,7 +842,6 @@ pub(in crate::api) enum Pressed {
 pub(in crate::api) async fn press(
 	state: &ApiState,
 	contact_id: Uuid,
-	slot: i16,
 	ticket_id: Uuid,
 	incident_id: Uuid,
 	mine: bool
@@ -829,9 +853,7 @@ pub(in crate::api) async fn press(
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(Pressed::Older);
 	};
-	if ticket.contact_id != contact_id
-		|| ticket.slot != Some(slot)
-		|| ticket.status == SupportTicketStatus::Closed
+	if ticket.contact_id != contact_id || ticket.status == SupportTicketStatus::Closed
 	{
 		return Ok(Pressed::Older);
 	}
@@ -1087,6 +1109,11 @@ pub(in crate::api) async fn settle_fix_ask(
 		.exec(db)
 		.await?;
 	Ok(())
+}
+
+pub(in crate::api) fn normalize_issue_url(url: &str) -> Option<String> {
+	issue_ref(url)
+		.map(|(repo, number)| format!("https://github.com/{repo}/issues/{number}"))
 }
 
 #[derive(Debug, Deserialize)]

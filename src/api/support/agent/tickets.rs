@@ -26,6 +26,8 @@ use entities::{
 	support_attachments,
 	support_issues,
 	support_messages,
+	support_projects,
+	support_release_watches,
 	support_requests,
 	support_ticket_issues,
 	support_tickets
@@ -73,7 +75,8 @@ use crate::{
 			screening::{Item, Known, Seen, filter, summary_attachment},
 			settings::AgentMode,
 			staff::views::{open_json, user_names},
-			tickets
+			tickets,
+			tracker::{approved_workaround, approved_workaround_on, fingerprints}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -87,6 +90,7 @@ const STAFF_BITS: u64 = perm::VIEW_SUPPORT
 	| perm::MANAGE_SUPPORT_RULES
 	| perm::ASSIGN_SUPPORT;
 const MAX_REASON: usize = 32;
+const OTHER_REASON: &str = "other";
 
 const WORK_SQL: &str =
 	"SELECT t.id, t.number, t.category, t.project_ids, w.waiting_since, k.woke_at, \
@@ -123,8 +127,10 @@ const MATCHING_ISSUE_SQL: &str =
 	 t.id <> $2 AND i.state = 'open' AND i.number IS NOT NULL AND i.gone_at IS NULL AND \
 	 ($3::text IS NULL OR t.log_summary ->> 'suspected_mod' IS NULL OR \
 	 lower(t.log_summary ->> 'suspected_mod') = lower($3::text)) AND NOT EXISTS (SELECT \
-	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) GROUP \
-	 BY i.id ORDER BY count(*) DESC, max(l.created_at) DESC LIMIT 1";
+	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) AND NOT \
+	 EXISTS (SELECT 1 FROM issue_fingerprints f JOIN github_issues g ON g.id = f.issue_id \
+	 WHERE g.support_issue_id = i.id AND f.fingerprint = $4::text AND f.removed_at IS NOT \
+	 NULL) GROUP BY i.id ORDER BY count(*) DESC, max(l.created_at) DESC LIMIT 1";
 
 #[derive(Debug, FromQueryResult)]
 struct WorkRow {
@@ -169,8 +175,9 @@ pub(super) fn work_doc(op: TransformOperation) -> TransformOperation {
 			 covered (`reason: wake`) and agent-owned tickets with an audit finding no \
 			 finished turn has covered (`reason: audit`), oldest first. Plain \
 			 acknowledgements don't count as waiting, except during a Solved check. \
-			 `ready_at` is when the quiet window after the player's last message ends; \
-			 a turn started before it answers `429 quiet_window`. Read it after a \
+			 `ready_at` is when the quiet window after the player's last message ends, \
+			 or when that message was sent if it already looks complete; a turn \
+			 started before it answers `429 quiet_window`. Read it after a \
 			 reconnect; the event stream is the normal wake-up."
 		)
 		.tag("support-agent")
@@ -299,18 +306,34 @@ pub(super) struct AgentIssue {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct AgentMatchingIssue {
-	issue_id: Uuid,
-	repo: String,
-	number: Option<i32>,
+	pub(super) issue_id: Option<Uuid>,
+	pub(super) repo: String,
+	pub(super) number: Option<i32>,
 	title: String,
 	state: SupportIssueState,
 	signatures: Vec<String>,
-	fingerprint: Option<String>
+	fingerprint: Option<String>,
+	workaround: Option<String>
 }
 
 #[derive(Debug, FromQueryResult)]
 struct MatchRow {
 	id: Uuid
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AgentTicketProject {
+	id: Uuid,
+	slug: String,
+	name: String
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AgentReleaseWatch {
+	id: Uuid,
+	project_id: Uuid,
+	mod_id: Option<String>,
+	version: String
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -324,6 +347,8 @@ pub(super) struct AgentTicketView {
 	persona: Option<String>,
 	category: Option<String>,
 	project_ids: Vec<Uuid>,
+	projects: Vec<AgentTicketProject>,
+	linked: bool,
 	language: Option<String>,
 	priority: i16,
 	tags: Vec<String>,
@@ -336,6 +361,7 @@ pub(super) struct AgentTicketView {
 	paused_until: Option<DateTime<FixedOffset>>,
 	incident: Option<AgentIncident>,
 	requests: Vec<AgentRequest>,
+	release_watches: Vec<AgentReleaseWatch>,
 	issues: Vec<AgentIssue>,
 	matching_issue: Option<AgentMatchingIssue>,
 	attachments: Vec<AgentAttachment>,
@@ -357,27 +383,52 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 an open issue linked to another ticket whose log summary has exactly the \
 			 same matched `signatures` (and the same suspected mod when both name one), \
 			 set when the ticket has signatures and no open linked issue yet. A crash \
-			 fingerprint linked to an open filed issue matches too, with `fingerprint` \
-			 set. `409 not_agent_owned` when the agent can't act on the ticket, `403` \
-			 when its mode is `off`."
+			 fingerprint in an open issue's fingerprint set, or linked to an open filed \
+			 issue and not marked \"not this bug\" there, matches too, with \
+			 `fingerprint` set. `issue_id` is null for a GitHub issue support hasn't \
+			 filed or linked yet; link it by `repo` and `number`. Its `workaround` is \
+			 the issue's staff-approved workaround for the bug-filed reply, or null. \
+			 `projects` names the ticket's projects, `linked` says whether the player \
+			 linked a Minecraft account, and `release_watches` lists the watches that \
+			 haven't fired yet, with the ids `remove_release_watch` takes. `409 \
+			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
+			 mode is `off`."
 		)
 		.tag("support-agent")
 }
 
-async fn matching_issue(
+pub(super) async fn matching_issue(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
-	summary: Option<&Value>
+	summary: Option<&Value>,
+	repos: &[String]
 ) -> SupportResult<Option<AgentMatchingIssue>> {
 	let Some(summary) = summary else {
 		return Ok(None);
 	};
-	if let Some(fingerprint) = crashes::of_summary(Some(summary))
-		&& let Some(issue) = crashes::open_issue(db, fingerprint).await?
-		&& issue.number.is_some()
+	let fingerprint = crashes::of_summary(Some(summary));
+	if let Some(fingerprint) = fingerprint
+		&& let Some(found) = fingerprints::matching_issue(db, fingerprint, repos).await?
 	{
 		return Ok(Some(AgentMatchingIssue {
-			issue_id: issue.id,
+			workaround: approved_workaround_on(db, found.id).await?,
+			issue_id: found.support_issue_id,
+			repo: found.repo,
+			number: Some(found.number),
+			title: found.title,
+			state: SupportIssueState::Open,
+			signatures: Vec::new(),
+			fingerprint: Some(fingerprint.to_owned())
+		}));
+	}
+	if let Some(fingerprint) = fingerprint
+		&& let Some(issue) = crashes::open_issue(db, fingerprint).await?
+		&& issue.number.is_some()
+		&& !fingerprints::removed_from(db, issue.id, fingerprint).await?
+	{
+		return Ok(Some(AgentMatchingIssue {
+			workaround: approved_workaround(db, issue.id).await?,
+			issue_id: Some(issue.id),
 			repo: issue.repo,
 			number: issue.number,
 			title: issue.title,
@@ -406,25 +457,31 @@ async fn matching_issue(
 	let Some(row) = MatchRow::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		MATCHING_ISSUE_SQL,
-		[json!(signatures).into(), ticket_id.into(), suspected.into()]
+		[
+			json!(signatures).into(),
+			ticket_id.into(),
+			suspected.into(),
+			fingerprint.map(str::to_ascii_lowercase).into()
+		]
 	))
 	.one(db)
 	.await?
 	else {
 		return Ok(None);
 	};
-	Ok(SupportIssues::find_by_id(row.id)
-		.one(db)
-		.await?
-		.map(|issue| AgentMatchingIssue {
-			issue_id: issue.id,
-			repo: issue.repo,
-			number: issue.number,
-			title: issue.title,
-			state: issue.state,
-			signatures,
-			fingerprint: None
-		}))
+	let Some(issue) = SupportIssues::find_by_id(row.id).one(db).await? else {
+		return Ok(None);
+	};
+	Ok(Some(AgentMatchingIssue {
+		workaround: approved_workaround(db, issue.id).await?,
+		issue_id: Some(issue.id),
+		repo: issue.repo,
+		number: issue.number,
+		title: issue.title,
+		state: issue.state,
+		signatures,
+		fingerprint: None
+	}))
 }
 
 fn open_text(
@@ -677,8 +734,38 @@ pub(super) async fn get(
 	{
 		None
 	} else {
-		matching_issue(db, ticket.id, log_summary.as_ref()).await?
+		let repos = state.settings.get().support.github_repos.clone();
+		matching_issue(db, ticket.id, log_summary.as_ref(), &repos).await?
 	};
+	let projects = if ticket.project_ids.is_empty() {
+		Vec::new()
+	} else {
+		SupportProjects::find()
+			.filter(support_projects::Column::Id.is_in(ticket.project_ids.clone()))
+			.all(db)
+			.await?
+			.into_iter()
+			.map(|project| AgentTicketProject {
+				id: project.id,
+				slug: project.slug,
+				name: project.name
+			})
+			.collect()
+	};
+	let release_watches = SupportReleaseWatches::find()
+		.filter(support_release_watches::Column::TicketId.eq(ticket.id))
+		.filter(support_release_watches::Column::FiredAt.is_null())
+		.order_by_asc(support_release_watches::Column::CreatedAt)
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|watch| AgentReleaseWatch {
+			id: watch.id,
+			project_id: watch.project_id,
+			mod_id: watch.mod_id,
+			version: watch.version
+		})
+		.collect();
 	let owner = match ticket.assignment {
 		Some(SupportAssignment::Agent) => AgentOwner::Agent,
 		Some(_) if ticket.assignee_id.is_some() => AgentOwner::Staff,
@@ -694,6 +781,8 @@ pub(super) async fn get(
 		persona: Some(persona::name(&ticket).to_owned()),
 		category: ticket.category.clone(),
 		project_ids: ticket.project_ids.clone(),
+		projects,
+		linked: contact.user_id.is_some(),
 		language: ticket.language.clone(),
 		priority: ticket.priority,
 		tags: ticket.tags.clone(),
@@ -710,6 +799,7 @@ pub(super) async fn get(
 		paused_until: ticket.agent_paused_until,
 		incident,
 		requests,
+		release_watches,
 		issues,
 		matching_issue,
 		attachments: attachments
@@ -810,7 +900,9 @@ pub(super) async fn note(
 pub(super) struct AgentHandoff {
 	turn_id: Uuid,
 	reason: String,
-	summary: String
+	summary: String,
+	#[serde(default)]
+	detail: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -826,7 +918,10 @@ pub(super) fn handoff_doc(op: TransformOperation) -> TransformOperation {
 			"Ends agent ownership: the ticket goes Up for grabs with the `needs_human` \
 			 tag, `summary` is kept as an internal handoff note, and the player gets \
 			 the handoff line (a system line when the agent hasn't replied yet). \
-			 `reason` is a short snake_case code. `409 turn_stale` when the turn no \
+			 `reason` is a short snake_case code; any other text is kept as `detail` \
+			 with reason `other`. `detail` is an optional plain reason staff see as \
+			 the ticket's `handoff_detail`, cut at 500 characters. `409 turn_stale` \
+			 when the turn no \
 			 longer holds the ticket, `409 gathering_only` during info-gathering, `409 \
 			 not_agent_owned` when the agent doesn't own it."
 		)
@@ -849,11 +944,14 @@ pub(super) async fn handoff(
 ) -> SupportResult<Json<HandedOff>> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	if !valid_reason(&body.reason) {
-		return Err(SupportError::invalid(
-			"reason must be a snake_case code of up to 32 characters"
-		));
-	}
+	let (reason, detail) = if valid_reason(&body.reason) {
+		(body.reason.as_str(), handoff::detail(body.detail.as_deref()))
+	} else {
+		(
+			OTHER_REASON,
+			handoff::detail(body.detail.as_deref().or(Some(body.reason.as_str())))
+		)
+	};
 	let summary = checked_text(&body.summary, settings.support.limits.max_message_chars)?;
 	let txn = state.database.begin().await?;
 	let ticket = hold(&txn, &settings, path.id, body.turn_id).await?;
@@ -868,11 +966,11 @@ pub(super) async fn handoff(
 		});
 	}
 	let outcome = hand_off(&txn, cipher, ticket, Handoff {
-		reason: &body.reason,
+		reason,
 		note: Some(summary),
 		run_id: Some(caller.run_id),
 		turn_id: Some(body.turn_id),
-		extra: json!({ "by": "agent" })
+		extra: json!({ "by": "agent", "detail": detail })
 	})
 	.await?;
 	txn.commit().await?;

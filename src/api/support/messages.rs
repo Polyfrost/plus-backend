@@ -35,10 +35,13 @@ use crate::{
 	api::support::{
 		SupportResult,
 		copy,
+		guardrails,
 		kb,
 		outcomes,
 		persona,
-		realtime::{PlayerArticle, PlayerAttachment, SupportPacketMessage}
+		realtime::{PlayerArticle, PlayerAttachment, SupportPacketMessage},
+		settings::SupportAgentSettings,
+		staff::public_name
 	},
 	utils::encryption::MessageCipher
 };
@@ -57,10 +60,10 @@ pub(super) struct NewMessage<'a> {
 	pub(super) macro_id: Option<Uuid>,
 	pub(super) article_id: Option<Uuid>,
 	pub(super) discord_message_id: Option<String>,
-	pub(super) discord_slot: Option<i16>,
 	pub(super) idempotency_key: Option<String>,
 	pub(super) agent_run_id: Option<Uuid>,
 	pub(super) awaiting_choice: bool,
+	pub(super) offers_fix: bool,
 	pub(super) choice_id: Option<Uuid>,
 	pub(super) queued_at: Option<DateTime<FixedOffset>>,
 	pub(super) created_at: Option<DateTime<FixedOffset>>
@@ -100,10 +103,10 @@ pub(super) async fn insert(
 		macro_id: Set(message.macro_id),
 		article_id: Set(message.article_id),
 		discord_message_id: Set(message.discord_message_id),
-		discord_slot: Set(message.discord_slot),
 		idempotency_key: Set(message.idempotency_key),
 		delivery: Set(SupportMessageDelivery::Sent),
 		awaiting_choice: Set(message.awaiting_choice),
+		offers_fix: Set(message.offers_fix),
 		choice_id: Set(message.choice_id),
 		created_at: Set(message
 			.created_at
@@ -306,13 +309,15 @@ pub(super) async fn views(
 	let names: HashMap<i32, String> = if staff_ids.is_empty() {
 		HashMap::new()
 	} else {
-		User::find()
-			.filter(user::Column::Id.is_in(staff_ids))
+		let mut names: HashMap<i32, String> = User::find()
+			.filter(user::Column::Id.is_in(staff_ids.clone()))
 			.all(db)
 			.await?
 			.into_iter()
 			.map(|user| (user.id, super::contacts::display_name(&user)))
-			.collect()
+			.collect();
+		names.extend(public_name::public_names(db, staff_ids).await?);
+		names
 	};
 
 	rows.into_iter()
@@ -350,13 +355,17 @@ pub(super) async fn views(
 				content,
 				deleted,
 				edited_at: row.edited_at,
-				attachments: attachments.remove(&row.id).unwrap_or_default(),
+				attachments: attachments
+					.remove(&row.id)
+					.filter(|_| !deleted || row.author_kind == SupportAuthorKind::Contact)
+					.unwrap_or_default(),
 				idempotency_key: row.idempotency_key,
 				merged_into_id: merged_into.get(&row.id).copied(),
 				article: row
 					.article_id
 					.filter(|_| !deleted)
 					.and_then(|id| articles.get(&id).cloned()),
+				offers_fix: row.offers_fix && !deleted,
 				created_at: row.created_at
 			})
 		})
@@ -487,17 +496,90 @@ pub(super) fn reads_like_fix(content: &str) -> bool {
 		.any(|phrase| words.windows(phrase.len()).any(|window| window == *phrase))
 }
 
+fn discord_markup_len(rest: &str) -> Option<usize> {
+	let end = rest.find('>')?;
+	let inner = &rest[1..end];
+	let id_only = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+	let markup = if let Some(id) = inner
+		.strip_prefix("@!")
+		.or_else(|| inner.strip_prefix("@&"))
+		.or_else(|| inner.strip_prefix('@'))
+		.or_else(|| inner.strip_prefix('#'))
+	{
+		id_only(id)
+	} else if let Some(stamp) = inner.strip_prefix("t:") {
+		stamp
+			.split(':')
+			.next()
+			.is_some_and(|number| id_only(number.trim_start_matches('-')))
+	} else {
+		let emoji = inner.strip_prefix("a:").unwrap_or(inner);
+		emoji.strip_prefix(':').unwrap_or(emoji).rsplit_once(':').is_some_and(
+			|(name, id)| {
+				!name.is_empty()
+					&& name.chars().all(|c| c.is_alphanumeric() || c == '_')
+					&& id_only(id)
+			}
+		)
+	};
+	markup.then_some(end + 1)
+}
+
+fn without_discord_markup(line: &str) -> String {
+	let mut out = String::with_capacity(line.len());
+	let mut rest = line;
+	while let Some(start) = rest.find('<') {
+		out.push_str(&rest[..start]);
+		rest = &rest[start..];
+		match discord_markup_len(rest) {
+			Some(len) => {
+				out.push(' ');
+				rest = &rest[len..];
+			}
+			None => {
+				out.push('<');
+				rest = &rest[1..];
+			}
+		}
+	}
+	out.push_str(rest);
+	out
+}
+
+fn is_link(word: &str) -> bool {
+	let lower = word
+		.trim_start_matches(['<', '(', '['])
+		.to_lowercase();
+	lower.contains("://") || lower.starts_with("www.") || lower == "@everyone" || lower == "@here"
+}
+
+fn readable(line: &str) -> String {
+	without_discord_markup(line)
+		.split_whitespace()
+		.filter(|word| !is_link(word))
+		.collect::<Vec<_>>()
+		.join(" ")
+}
+
 pub(super) fn subject_from(content: &str) -> String {
 	let line = content
 		.lines()
-		.map(str::trim)
-		.find(|line| !line.is_empty())
-		.unwrap_or("");
+		.map(readable)
+		.find(|line| line.chars().any(char::is_alphanumeric))
+		.unwrap_or_default();
 	let subject: String = line.chars().take(120).collect();
 	if subject.is_empty() {
-		"New ticket".to_owned()
+		copy::NEW_TICKET_SUBJECT.to_owned()
 	} else {
 		subject
+	}
+}
+
+pub(super) fn subject_for(content: &str, agent: &SupportAgentSettings) -> String {
+	if guardrails::has_phrase(content, &agent.self_harm_keywords) {
+		copy::NEW_TICKET_SUBJECT.to_owned()
+	} else {
+		subject_from(content)
 	}
 }
 
@@ -536,5 +618,13 @@ mod tests {
 		assert_eq!(subject_from("\n  Game crashes\nmore"), "Game crashes");
 		assert_eq!(subject_from(&"a".repeat(200)).chars().count(), 120);
 		assert_eq!(subject_from("   "), "New ticket");
+		assert_eq!(subject_from("https://example.com/x"), "New ticket");
+		assert_eq!(subject_from("<@1582034545883095322>"), "New ticket");
+		assert_eq!(
+			subject_from("<@!12> hi <#34> <:pepe:56> game crashes https://x.y"),
+			"hi game crashes"
+		);
+		assert_eq!(subject_from("https://x.y\nCrash on start"), "Crash on start");
+		assert_eq!(subject_from("a <b> c"), "a <b> c");
 	}
 }

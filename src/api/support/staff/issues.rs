@@ -55,6 +55,7 @@ use crate::{
 			staff::{
 				TicketPath,
 				access::{ManageGate, Need, StaffGate, SupportStaff},
+				public_name,
 				tickets::solved_lines
 			},
 			tickets
@@ -256,7 +257,8 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 and the repo's own bug label (`bug` when it has none), and links the \
 			 ticket to the new `support_issues` row. Once \
 			 filed, an unsolved ticket resolves as `bug_filed` and the player is told \
-			 on Discord and in game. `repo` must be on `support.github_repos`. `422 \
+			 on Discord and in game. `repo` must be on `support.github_repos` or be a support project's \
+			 `github_repo`. `422 \
 			 personal_data` names the field to fix. `409 issue_filing` while another \
 			 filing for the same ticket is still running. `503 github_not_configured` \
 			 while the GitHub app isn't set up. When GitHub refuses or is down, the \
@@ -282,20 +284,7 @@ pub(super) async fn file(
 	if !github.configured() {
 		return Err(IssueError::NotConfigured);
 	}
-	let settings = state.settings.get();
-	let requested = body.repo.trim();
-	let repo = settings
-		.support
-		.github_repos
-		.iter()
-		.find(|repo| repo.eq_ignore_ascii_case(requested))
-		.cloned()
-		.ok_or_else(|| {
-			SupportError::unprocessable(
-				"repo_not_allowed",
-				"That repository isn't on the support allowlist"
-			)
-		})?;
+	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
 
 	let db = &state.database;
@@ -654,7 +643,7 @@ pub(super) async fn resolve_filed(
 	let ticket =
 		tickets::resolve(db, ticket, resolution, None, Some(staff.user.id), "staff")
 			.await?;
-	let name = contacts::display_name(&staff.user);
+	let name = public_name::shown_name(db, &staff.user).await?;
 	let (in_game, on_discord, rating) = solved_lines(resolution, &name);
 	let line = messages::system_line(db, cipher, ticket.id, &in_game).await?;
 	discord::solved_line(db, cipher, contact, &ticket, on_discord, rating).await?;

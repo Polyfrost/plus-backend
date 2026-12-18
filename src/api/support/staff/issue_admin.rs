@@ -946,12 +946,7 @@ async fn answer_duplicate(
 	issue_id: Uuid,
 	target: IssueTarget
 ) -> Result<(), IssueError> {
-	let repo = issue_sync::allowed_repo(state, &target.repo).ok_or_else(|| {
-		SupportError::unprocessable(
-			"repo_not_allowed",
-			"That repository isn't on the support allowlist"
-		)
-	})?;
+	let repo = issue_sync::require_repo(state, &target.repo).await?;
 	let key = IssueRef {
 		repo: repo.clone(),
 		number: target.number
@@ -1041,12 +1036,7 @@ pub(super) async fn file_draft(
 	let Some(_guard) = FilingGuard::take(issue.id) else {
 		return Err(filing_now().into());
 	};
-	let repo = issue_sync::allowed_repo(&state, &issue.repo).ok_or_else(|| {
-		SupportError::unprocessable(
-			"repo_not_allowed",
-			"That repository isn't on the support allowlist"
-		)
-	})?;
+	let repo = issue_sync::require_repo(&state, &issue.repo).await?;
 	let fields: IssueFields =
 		serde_json::from_value(issue.fields.clone()).map_err(|_| {
 			SupportError::invalid("The draft's fields are incomplete. Edit them first.")
@@ -1304,12 +1294,7 @@ pub(super) async fn link_existing(
 	let issue_id = match (body.issue_id, body.repo.as_deref(), body.number) {
 		(Some(issue_id), ..) => issue_id,
 		(None, Some(repo), Some(number)) => {
-			let repo = issue_sync::allowed_repo(&state, repo).ok_or_else(|| {
-				SupportError::unprocessable(
-					"repo_not_allowed",
-					"That repository isn't on the support allowlist"
-				)
-			})?;
+			let repo = issue_sync::require_repo(&state, repo).await?;
 			let key = IssueRef {
 				repo: repo.clone(),
 				number
@@ -1494,9 +1479,13 @@ pub(super) async fn unlink(
 		json!({ "action": "unlinked", "issue_id": path.id })
 	)
 	.await?;
+	let issue = SupportIssues::find_by_id(path.id).one(&txn).await?;
 	txn.commit().await?;
 	count_comment::kick();
 	state.support_runtime.staff_events().ticket_updated(&ticket);
+	if let Some(issue) = issue {
+		issue_sync::tracker_attach(&issue.repo, issue.number);
+	}
 	Ok(StatusCode::NO_CONTENT)
 }
 

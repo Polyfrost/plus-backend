@@ -59,7 +59,8 @@ use crate::{
 		snooze::SnoozeRelease,
 		staff::{
 			access::{Ownership, owner_of, ownership_of},
-			handover::{self, HandoverRequest}
+			handover::{self, HandoverRequest},
+			public_name
 		}
 	},
 	utils::encryption::{CipherError, MessageCipher}
@@ -70,6 +71,10 @@ const ACTIVITY_SQL: &str = concat!(
 	"(SELECT CASE WHEN e.kind = 'handoff' THEN e.data->>'reason' END ",
 	"FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($2) ",
 	"ORDER BY e.id DESC LIMIT 1) AS handoff_reason, ",
+	"(SELECT CASE WHEN e.kind = 'handoff' THEN ",
+	"COALESCE(e.data->>'detail', e.data->>'problem') END ",
+	"FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($2) ",
+	"ORDER BY e.id DESC LIMIT 1) AS handoff_detail, ",
 	"(SELECT max(m.created_at) FROM support_messages m WHERE m.ticket_id = t.id ",
 	"AND NOT m.internal AND m.deleted_at IS NULL AND m.delivery = 'sent' ",
 	"AND (m.draft_state IS NULL OR m.draft_state = 'sent')) AS last_activity_at, ",
@@ -103,6 +108,7 @@ pub(in crate::api) struct StaffRef {
 struct ActivityRow {
 	id: Uuid,
 	handoff_reason: Option<String>,
+	handoff_detail: Option<String>,
 	last_activity_at: Option<DateTime<FixedOffset>>,
 	agent_replies: Option<i64>
 }
@@ -115,7 +121,6 @@ pub(in crate::api) struct StaffTicketSummary {
 	pub(in crate::api) status: SupportTicketStatus,
 	pub(in crate::api) category: Option<String>,
 	pub(in crate::api) source: SupportChannel,
-	pub(in crate::api) slot: Option<i16>,
 	pub(in crate::api) ownership: Ownership,
 	pub(in crate::api) assignee_id: Option<i32>,
 	pub(in crate::api) assignee_name: Option<String>,
@@ -154,6 +159,7 @@ pub(in crate::api) struct StaffTicketSummary {
 	pub(in crate::api) owner_away: bool,
 	pub(in crate::api) releases_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) handoff_reason: Option<String>,
+	pub(in crate::api) handoff_detail: Option<String>,
 	pub(in crate::api) last_activity_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) last_agent_action: Option<SupportTurnOutcome>,
 	pub(in crate::api) agent_typing: bool,
@@ -174,7 +180,6 @@ impl StaffTicketSummary {
 			status: ticket.status,
 			category: ticket.category.clone(),
 			source: ticket.source,
-			slot: ticket.slot,
 			ownership: ownership_of(ticket),
 			assignee_id: ticket.assignee_id,
 			assignee_name: None,
@@ -214,6 +219,7 @@ impl StaffTicketSummary {
 			owner_away: false,
 			releases_at: None,
 			handoff_reason: None,
+			handoff_detail: None,
 			last_activity_at: None,
 			last_agent_action: None,
 			agent_typing: false,
@@ -366,6 +372,7 @@ pub(in crate::api) async fn summaries(
 			if let Some(row) = activity.get(&ticket.id) {
 				if summary.ownership == Ownership::UpForGrabs {
 					summary.handoff_reason = row.handoff_reason.clone();
+					summary.handoff_detail = row.handoff_detail.clone();
 				}
 				summary.last_activity_at = row.last_activity_at;
 				summary.agent_replies = row.agent_replies.unwrap_or(0);
@@ -481,6 +488,7 @@ pub(in crate::api) struct StaffMessage {
 	pub(in crate::api) author_kind: SupportAuthorKind,
 	pub(in crate::api) author_user_id: Option<i32>,
 	pub(in crate::api) author_name: Option<String>,
+	pub(in crate::api) author_account_name: Option<String>,
 	pub(in crate::api) channel: SupportChannel,
 	pub(in crate::api) content: String,
 	pub(in crate::api) internal: bool,
@@ -490,6 +498,7 @@ pub(in crate::api) struct StaffMessage {
 	pub(in crate::api) draft_state: Option<SupportDraftState>,
 	pub(in crate::api) draft_actions: Option<Value>,
 	pub(in crate::api) awaiting_choice: bool,
+	pub(in crate::api) offers_fix: bool,
 	pub(in crate::api) on_discord: bool,
 	pub(in crate::api) attachment_ids: Vec<Uuid>,
 	pub(in crate::api) created_at: DateTime<FixedOffset>,
@@ -569,7 +578,8 @@ pub(in crate::api) async fn staff_messages(
 	} else {
 		maintainers_of(db, ticket).await?
 	};
-	let names = user_names(db, staff_authors).await?;
+	let names = user_names(db, staff_authors.iter().copied()).await?;
+	let shown = public_name::public_names(db, staff_authors).await?;
 	let mut flags = open_flags(db, rows.iter().map(|row| row.id).collect()).await?;
 	let merged_into = if rows
 		.iter()
@@ -592,9 +602,17 @@ pub(in crate::api) async fn staff_messages(
 				&& row
 					.author_user_id
 					.is_some_and(|id| maintainers.contains(&id));
-			let author_name = match row.author_kind {
+			let author_account_name = match row.author_kind {
 				SupportAuthorKind::Staff =>
 					row.author_user_id.and_then(|id| names.get(&id)).cloned(),
+				_ => None
+			};
+			let author_name = match row.author_kind {
+				SupportAuthorKind::Staff => row
+					.author_user_id
+					.and_then(|id| shown.get(&id))
+					.cloned()
+					.or_else(|| author_account_name.clone()),
 				SupportAuthorKind::Agent => ticket.persona.clone(),
 				_ => None
 			};
@@ -604,6 +622,7 @@ pub(in crate::api) async fn staff_messages(
 				author_kind: row.author_kind,
 				author_user_id: row.author_user_id,
 				author_name,
+				author_account_name,
 				channel: row.channel,
 				content: cipher.decrypt(&row.content)?,
 				internal: row.internal,
@@ -613,6 +632,7 @@ pub(in crate::api) async fn staff_messages(
 				draft_state: row.draft_state,
 				draft_actions: open_json(cipher, row.draft_actions)?,
 				awaiting_choice: row.awaiting_choice,
+				offers_fix: row.offers_fix,
 				on_discord: row.discord_message_id.is_some(),
 				attachment_ids: files.remove(&row.id).unwrap_or_default(),
 				created_at: row.created_at,

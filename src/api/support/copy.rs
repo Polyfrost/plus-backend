@@ -12,6 +12,7 @@ pub(crate) const BUG_FILED_SOLVED: &str = "Solved for now: bug filed. You'll hea
                                            when the fix ships. Reply if anything \
                                            changes.";
 pub(crate) const PENDING_REMINDER: &str = "Still need help? Reply here.";
+pub(crate) const NEW_TICKET_SUBJECT: &str = "New ticket";
 pub(crate) const GREETING_ONLY: &str = "What do you need help with? Describe the \
                                         problem and attach a log if the game crashed.";
 pub(crate) const RATING_THANKS: &str = "Thanks for letting us know.";
@@ -30,9 +31,9 @@ pub(crate) const PANEL_FIELDS: &[(&str, &str)] = &[
 		"Any issues that happen inside the launcher/app of OneClient"
 	)
 ];
-pub(crate) const PANEL_FOOTER: &str = "Press the button and one of our support bots \
-                                       will DM you. Tell it what's wrong there, and \
-                                       that opens your ticket.";
+pub(crate) const PANEL_FOOTER: &str = "Press the button and our support bot will DM \
+                                       you. Tell it what's wrong there, and that \
+                                       opens your ticket.";
 pub(crate) const OPEN_A_TICKET: &str = "Open a ticket";
 pub(crate) const NOT_A_QUESTION: &str = "Not a question";
 pub(crate) const CANNOT_DM_PRESS: &str = "I couldn't DM you. Turn on Direct Messages \
@@ -42,9 +43,7 @@ pub(crate) const POINTER_REPLY: &str = "Need help with this? Open a ticket and t
                                         support team will take a look. Advice in chat \
                                         is often out of date or incorrect.";
 
-pub(crate) fn check_dms(slot: i16) -> String {
-	format!("Check your DMs. {} just messaged you.", bot_name(slot))
-}
+pub(crate) const CHECK_DMS: &str = "Check your DMs. Polyfrost Support just messaged you.";
 
 pub(crate) fn pointer_not_yours(name: &str) -> String {
 	format!(
@@ -76,7 +75,6 @@ pub(crate) fn alt_unsolved(limit: u32) -> String {
 }
 pub(crate) const ALT_PRESS: &str =
 	"Link your Minecraft account to open a ticket, then press Open a ticket again.";
-pub(crate) const WAITING_FOR_SLOT: &str = "Waiting for a free support bot on Discord.";
 pub(crate) const ACCEPTED_TYPES: &str = "Save logs as .log, .txt or .json and pictures \
                                          as .png, .jpg, .webp or .gif, then send them \
                                          again.";
@@ -108,9 +106,58 @@ pub(crate) const AUTOMATIC_REPLY: &str = "Automatic reply";
 pub(crate) const AUTO_REPLY_FOOTER: &str = "A person will still read this if you reply.";
 pub(crate) const POLYFROST_TEAM: &str = "Polyfrost team";
 
-pub(crate) fn bot_name(slot: i16) -> String { format!("Polyfrost Support {slot}") }
+pub(crate) const AI_ASSISTANT: &str = "AI assistant";
+pub(crate) const NEW_TICKET: &str = "New ticket";
+pub(crate) const NEW_TICKET_NEXT: &str =
+	"Got it. Send your next message here and it opens a new ticket.";
+pub(crate) const SWITCH_CLOSED: &str =
+	"That ticket is closed now. Pick another one, or press New ticket.";
+pub(crate) const STATUS_WAITING_FOR_SUPPORT: &str = "Waiting for support";
+pub(crate) const STATUS_WAITING_FOR_YOU: &str = "Waiting for you";
+pub(crate) const STATUS_ON_HOLD: &str = "On hold";
+pub(crate) const STATUS_SOLVED: &str = "Solved";
 
-pub(crate) fn short_bot_name(slot: i16) -> String { format!("Support {slot}") }
+pub(crate) fn ticket_tag(number: i64, category: Option<&str>) -> String {
+	match category {
+		Some(category) => format!("#{number} · {}", category_label(category)),
+		None => format!("#{number}")
+	}
+}
+
+pub(crate) fn card_ticket(number: i64, category: Option<&str>) -> String {
+	format!("Ticket {}", ticket_tag(number, category))
+}
+
+pub(crate) fn card_follow_up(footer: &str, previous: i64) -> String {
+	format!("{footer} · following up on #{previous}")
+}
+
+pub(crate) fn replying_in(number: i64, category: Option<&str>) -> String {
+	format!("Replying in: {}", ticket_tag(number, category))
+}
+
+pub(crate) fn switcher_text(open: usize) -> String {
+	format!(
+		"You have {open} tickets open here. Your messages go to the one picked below. \
+		 Pick another to switch."
+	)
+}
+
+pub(crate) fn switched(number: i64, category: Option<&str>) -> String {
+	format!(
+		"Now replying in {}. Your next messages go there.",
+		ticket_tag(number, category)
+	)
+}
+
+pub(crate) fn open_tickets_dm(numbers: &[i64]) -> String {
+	let list = join_numbers(numbers);
+	format!(
+		"You have {} open tickets, {list}. That's the most you can have open at once. \
+		 Pick one from the menu to add to it, or wait until one is solved.",
+		numbers.len()
+	)
+}
 
 pub(crate) fn candidate_detail(numbers: &[i64]) -> String {
 	let list = numbers
@@ -313,15 +360,12 @@ pub(crate) fn open_tickets_in_game(numbers: &[i64]) -> String {
 	)
 }
 
-pub(crate) fn open_tickets_press(tickets: &[(i64, i16)]) -> String {
-	let list = tickets
-		.iter()
-		.map(|(number, slot)| format!("#{number} with {}", short_bot_name(*slot)))
-		.collect::<Vec<_>>()
-		.join(", ");
+pub(crate) fn open_tickets_press(numbers: &[i64]) -> String {
 	format!(
-		"You already have {} open tickets. Reply to one of them: {list}.",
-		tickets.len()
+		"You already have {} open tickets, {}. Reply to one of them in your DM with \
+		 Polyfrost Support.",
+		numbers.len(),
+		join_numbers(numbers)
 	)
 }
 
@@ -354,20 +398,12 @@ pub(crate) fn reopened(number: i64) -> String {
 	format!("Ticket #{number} is open again.")
 }
 
-pub(crate) fn slot_switch(number: i64) -> String {
-	format!("This chat is now about ticket #{number}.")
+pub(crate) fn old_ticket_note(number: i64) -> String {
+	format!("About your old ticket #{number}:")
 }
 
 pub(crate) fn old_ticket(number: i64, content: &str) -> String {
 	format!("About your old ticket #{number}: {content}")
-}
-
-pub(crate) fn blocked_bot(number: i64, slot: i16) -> String {
-	format!(
-		"You have a reply on ticket #{number} from {}, but we can't message you there. \
-		 Unblock it to see the reply.",
-		bot_name(slot)
-	)
 }
 
 pub(crate) fn discord_linked(name: &str) -> String {
@@ -385,17 +421,14 @@ pub(crate) fn discord_unlinked_in_game(name: &str) -> String {
 	format!("You unlinked Discord @{name}. The team has been told.")
 }
 
-pub(crate) fn staff_author(name: &str) -> String { format!("{name} · {POLYFROST_TEAM}") }
-
-pub(crate) fn ticket_number_line(number: i64, previous: Option<i64>) -> String {
-	match previous {
-		Some(previous) => format!("-# Ticket #{number}, following up on #{previous}"),
-		None => format!("-# Ticket #{number}")
-	}
-}
-
 pub(crate) fn welcome_link_line() -> &'static str {
 	"Play with PolyPlus? Link your Minecraft account so your tickets show in game too."
+}
+
+pub(crate) const PICK_CATEGORY: &str = "Pick a category";
+
+pub(crate) fn category_picked(label: &str) -> String {
+	format!("Got it: {label}. You can change it from the menu above.")
 }
 
 pub(crate) fn category_label(category: &str) -> &str {
@@ -556,34 +589,15 @@ pub(crate) fn merged_in_game(number: i64) -> String {
 	)
 }
 
-pub(crate) fn merged_on_discord(number: i64, slot: Option<i16>) -> String {
-	match slot {
-		Some(slot) => format!(
-			"{}\n{MERGED_BODY} Reply in your DM with {} from now on.",
-			merged_heading(number),
-			bot_name(slot)
-		),
-		None => merged_in_game(number)
-	}
-}
-
-pub(crate) fn go_to_ticket(number: i64) -> String { format!("Go to #{number}") }
-
 pub(crate) fn moved_to_new_ticket(name: &str, count: usize, number: i64) -> String {
 	let messages = if count == 1 { "message" } else { "messages" };
 	format!("{name} moved {count} {messages} to a new ticket, #{number}")
 }
 
-pub(crate) fn moved_to_new_ticket_discord(
-	name: &str,
-	count: usize,
-	number: i64,
-	slot: i16
-) -> String {
+pub(crate) fn moved_to_new_ticket_discord(name: &str, count: usize, number: i64) -> String {
 	format!(
-		"{}. You'll get replies about it from {}.",
-		moved_to_new_ticket(name, count, number),
-		bot_name(slot)
+		"{}. Replies about it come here too.",
+		moved_to_new_ticket(name, count, number)
 	)
 }
 
@@ -643,6 +657,10 @@ pub(crate) fn test_build_bad(file: &str, project: &str, version: Option<&str>) -
 }
 
 pub(crate) const TEST_BUILD_TEAM: &str = "The Polyfrost team";
+
+pub(crate) fn known_workaround(workaround: &str) -> String {
+	format!("While the developers work on a fix, this may help: {workaround}")
+}
 
 pub(crate) fn incident_fixed(project: &str, version: &str) -> String {
 	format!(
@@ -711,55 +729,46 @@ pub(crate) const SPARK_MANUAL: &str =
 	 --timeout 60` while it lags, with menus closed, and play like you normally do. \
 	 After 60 seconds spark posts a link in chat. Send that link here.";
 
-pub(crate) const REQUEST_LATEST_LOG: &str =
-	"Please attach your `latest.log` file to this DM.\n{{os}}\n{{windows \
-	 oneclient}}\nPress Win+R, paste `%APPDATA%\\Polyfrost\\OneClient\\clusters` and \
-	 press Enter. Open your instance's folder, then `logs`.\n{{windows vanilla}}\nPress \
-	 Win+R, paste `%APPDATA%\\.minecraft\\logs` and press Enter.\n{{macos \
-	 oneclient}}\nIn Finder, press Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/clusters`. Open your instance's folder, then \
-	 `logs`.\n{{macos vanilla}}\nIn Finder, press Cmd+Shift+G and paste \
-	 `~/Library/Application Support/minecraft/logs`.\n{{linux oneclient}}\nOpen \
-	 `~/.local/share/Polyfrost/OneClient/clusters`, then your instance's folder, then \
-	 `logs`.\n{{linux vanilla}}\nOpen `~/.minecraft/logs`.\n{{/os}}";
+pub(crate) const ATTACH_THESE: &str = "Please attach these to this DM:";
 
-pub(crate) const REQUEST_CRASH_REPORT: &str =
-	"Please attach the newest file from your `crash-reports` folder to this \
-	 DM.\n{{os}}\n{{windows oneclient}}\nPress Win+R, paste \
-	 `%APPDATA%\\Polyfrost\\OneClient\\clusters` and press Enter. Open your instance's \
-	 folder, then `crash-reports`.\n{{windows vanilla}}\nPress Win+R, paste \
-	 `%APPDATA%\\.minecraft\\crash-reports` and press Enter.\n{{macos oneclient}}\nIn \
-	 Finder, press Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/clusters`. Open your instance's folder, then \
-	 `crash-reports`.\n{{macos vanilla}}\nIn Finder, press Cmd+Shift+G and paste \
-	 `~/Library/Application Support/minecraft/crash-reports`.\n{{linux \
-	 oneclient}}\nOpen `~/.local/share/Polyfrost/OneClient/clusters`, then your \
-	 instance's folder, then `crash-reports`.\n{{linux vanilla}}\nOpen \
-	 `~/.minecraft/crash-reports`.\n{{/os}}";
+pub(crate) fn attach_one(file: &str) -> String {
+	format!("Please attach {file} to this DM.")
+}
 
-pub(crate) const REQUEST_HS_ERR: &str =
-	"Please attach the newest `hs_err_pid` file to this DM.\n{{os}}\n{{windows \
-	 oneclient}}\nPress Win+R, paste `%APPDATA%\\Polyfrost\\OneClient\\clusters` and \
-	 press Enter. Open your instance's folder, then `crash-reports`.\n{{windows \
-	 vanilla}}\nPress Win+R, paste `%APPDATA%\\.minecraft` and press Enter.\n{{macos \
-	 oneclient}}\nIn Finder, press Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/clusters`. Open your instance's folder, then \
-	 `crash-reports`.\n{{macos vanilla}}\nIn Finder, press Cmd+Shift+G and paste \
-	 `~/Library/Application Support/minecraft`.\n{{linux oneclient}}\nOpen \
-	 `~/.local/share/Polyfrost/OneClient/clusters`, then your instance's folder, then \
-	 `crash-reports`.\n{{linux vanilla}}\nOpen `~/.minecraft`.\n{{/os}}";
+pub(crate) const FILE_LATEST_LOG: &str = "your `latest.log` from the `logs` folder";
+pub(crate) const FILE_CRASH_REPORT: &str = "the newest file in the `crash-reports` folder";
+pub(crate) const FILE_HS_ERR: &str =
+	"the newest `hs_err_pid` file, in the game folder or its `crash-reports` folder";
+pub(crate) const FILE_LAUNCHER_LOG: &str = "your launcher's newest log file";
 
-pub(crate) const REQUEST_LAUNCHER_LOG: &str =
-	"Please attach your launcher's newest log file to this DM.\n{{os}}\n{{windows \
-	 oneclient}}\nPress Win+R, paste `%APPDATA%\\Polyfrost\\OneClient\\logs` and press \
-	 Enter.\n{{windows vanilla}}\nPress Win+R, paste `%APPDATA%\\.minecraft` and press \
-	 Enter. The file is `launcher_log.txt`.\n{{macos oneclient}}\nIn Finder, press \
-	 Cmd+Shift+G and paste `~/Library/Application \
-	 Support/Polyfrost/OneClient/logs`.\n{{macos vanilla}}\nIn Finder, press \
-	 Cmd+Shift+G and paste `~/Library/Application Support/minecraft`. The file is \
-	 `launcher_log.txt`.\n{{linux oneclient}}\nOpen \
-	 `~/.local/share/Polyfrost/OneClient/logs`.\n{{linux vanilla}}\nOpen \
-	 `~/.minecraft`. The file is `launcher_log.txt`.\n{{/os}}";
+pub(crate) const OPEN_GAME_FOLDER: &str = "To open your game folder:";
+pub(crate) const OPEN_LAUNCHER_LOGS: &str = "To find the launcher's log:";
+
+pub(crate) const OPEN_PATH_WINDOWS: &str = "Press Win+R, paste the path and press Enter.";
+pub(crate) const OPEN_PATH_MACOS: &str = "In Finder, press Cmd+Shift+G and paste the path.";
+pub(crate) const OPEN_PATH_LINUX: &str = "Open the path in your file manager.";
+
+pub(crate) const PATH_GAME_ONECLIENT: [&str; 3] = [
+	"`%APPDATA%\\Polyfrost\\OneClient\\clusters`, then your instance's folder",
+	"`~/Library/Application Support/Polyfrost/OneClient/clusters`, then your instance's \
+	 folder",
+	"`~/.local/share/Polyfrost/OneClient/clusters`, then your instance's folder"
+];
+pub(crate) const PATH_GAME_VANILLA: [&str; 3] = [
+	"`%APPDATA%\\.minecraft`",
+	"`~/Library/Application Support/minecraft`",
+	"`~/.minecraft`"
+];
+pub(crate) const PATH_LAUNCHER_ONECLIENT: [&str; 3] = [
+	"`%APPDATA%\\Polyfrost\\OneClient\\logs`",
+	"`~/Library/Application Support/Polyfrost/OneClient/logs`",
+	"`~/.local/share/Polyfrost/OneClient/logs`"
+];
+pub(crate) const PATH_LAUNCHER_VANILLA: [&str; 3] = [
+	"`launcher_log.txt` in `%APPDATA%\\.minecraft`",
+	"`launcher_log.txt` in `~/Library/Application Support/minecraft`",
+	"`launcher_log.txt` in `~/.minecraft`"
+];
 
 pub(crate) const REQUEST_MOD_LIST: &str = "Please send us your mod list. Your \
                                            `latest.log` lists every mod, so attaching \
@@ -805,9 +814,9 @@ mod tests {
 		assert_eq!(join_numbers(&[4821]), "#4821");
 		assert_eq!(join_numbers(&[4821, 4830, 4833]), "#4821, #4830 and #4833");
 		assert_eq!(
-			open_tickets_press(&[(4900, 1), (4903, 2), (4911, 3)]),
-			"You already have 3 open tickets. Reply to one of them: #4900 with Support \
-			 1, #4903 with Support 2, #4911 with Support 3."
+			open_tickets_press(&[4900, 4903, 4911]),
+			"You already have 3 open tickets, #4900, #4903 and #4911. Reply to one of \
+			 them in your DM with Polyfrost Support."
 		);
 	}
 

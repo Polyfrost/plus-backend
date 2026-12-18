@@ -35,7 +35,7 @@ use crate::api::{
 		choices::Settled,
 		intake::Landing,
 		staff::{
-			access::{APPEAL, READ_ANY, ReadGate, StaffGate, SupportStaff},
+			access::{APPEAL, READ_ANY, StaffGate, SupportStaff},
 			views::StaffTicketSummary
 		},
 		tickets
@@ -46,6 +46,7 @@ const CAPACITY: usize = 1024;
 const RECHECK: Duration = Duration::from_secs(60);
 pub(in crate::api) const TICKET_REMOVED: &str = "ticket_removed";
 pub(in crate::api) const REMOVED_AUDIENCE: &str = "maintainer_ids";
+const STREAM_ANY: u64 = READ_ANY | perm::MANAGE_ISSUES;
 
 #[derive(Debug, Clone)]
 pub(in crate::api) struct StaffEvent {
@@ -165,8 +166,8 @@ impl StaffEvents {
 				self.messages(&added.ticket, &added.lines);
 			}
 			Landing::FollowUp(follow_up) => {
-				for closed in follow_up.displaced.iter().chain(&follow_up.previous) {
-					self.ticket_updated(closed);
+				if let Some(previous) = &follow_up.previous {
+					self.ticket_updated(previous);
 				}
 				let opening = &follow_up.opening;
 				self.ticket_created(&opening.ticket);
@@ -180,9 +181,6 @@ impl StaffEvents {
 	}
 
 	pub(in crate::api::support) fn settled(&self, settled: &Settled) {
-		for closed in &settled.closed {
-			self.ticket_updated(closed);
-		}
 		for opened in &settled.opened {
 			self.ticket_created(&opened.ticket);
 			self.messages(&opened.ticket, &opened.rows);
@@ -208,8 +206,23 @@ fn ticket_event(name: &'static str, ticket: &support_tickets::Model) -> StaffEve
 }
 
 async fn may_see(state: &ApiState, staff: &SupportStaff, event: &StaffEvent) -> bool {
+	if event.data.pointer("/alert/kind").and_then(Value::as_str)
+		== Some(alerts::ISSUE_ALERT)
+		&& let Some(target) = event
+			.data
+			.pointer("/alert/data/user_id")
+			.and_then(Value::as_i64)
+	{
+		return target == i64::from(staff.user.id);
+	}
 	if matches!(event.name, "feed_upsert" | "feed_remove") && !staff.full_view() {
 		return false;
+	}
+	if let Some(alert) = event.data.get("alert")
+		&& let Some(kind) = alert.get("kind").and_then(Value::as_str)
+		&& kind == alerts::ADMIN_ALERT
+	{
+		return alerts::shown_to(staff, kind, alert.get("data").unwrap_or(&Value::Null));
 	}
 	if staff.full_view() {
 		return staff.sees_appeals()
@@ -257,7 +270,7 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 with `{ticket}`, and `message` with the ticket and message IDs, author and \
 			 flags but no content. `feed_upsert` carries one feed item shaped like an \
 			 item of `GET /admin/support/feed`, and `feed_remove` carries `{kind, \
-			 ticket_id}` or `{kind, id}`. `handover_request` carries `{ticket_id, \
+			 ticket_id}` or `{kind, id, alert}`. `handover_request` carries `{ticket_id, \
 			 number, request_id, requester_id, owner_id}`, and `handover_kept` the same \
 			 fields when the owner keeps the ticket. `test_build_updated` carries \
 			 `{test_build_id, ticket_id, number, project_id, bad, released_at, \
@@ -266,8 +279,9 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 approval_ids}` or `{action: decided, reply_sent}`. `resync` means updates \
 			 were dropped, so reload the queue and the feed. Only tickets the caller \
 			 can see are sent. Permissions are checked again every minute, and the \
-			 stream ends once the caller loses access. Requires `VIEW_SUPPORT` or \
-			 `SUPPORT_DEV`."
+			 stream ends once the caller loses access. Requires `VIEW_SUPPORT`, \
+			 `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_ISSUES`; `MANAGE_ISSUES` \
+			 alone gets only the issue alerts sent to the caller."
 		)
 		.tag("support")
 }
@@ -289,7 +303,7 @@ async fn still_staff(state: &ApiState, staff: &mut SupportStaff) -> bool {
 		}
 	};
 	let bits = union(&roles);
-	if !has(bits, perm::ADMINISTRATOR) && bits & READ_ANY == 0 {
+	if !has(bits, perm::ADMINISTRATOR) && bits & STREAM_ANY == 0 {
 		return false;
 	}
 	staff.bits = bits;
@@ -305,7 +319,7 @@ struct Listener {
 
 pub(super) async fn events(
 	State(state): State<ApiState>,
-	StaffGate(staff): ReadGate
+	StaffGate(staff): StaffGate<STREAM_ANY>
 ) -> Response {
 	let listener = Listener {
 		receiver: state.support_runtime.staff_events().subscribe(),

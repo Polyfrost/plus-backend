@@ -75,7 +75,9 @@ pub(super) struct AgentReply {
 	turn_id: Uuid,
 	content: String,
 	macro_id: Option<Uuid>,
-	article_id: Option<Uuid>
+	article_id: Option<Uuid>,
+	#[serde(default)]
+	offers_fix: bool
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -94,7 +96,7 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"One reply per turn (`409 already_replied`). In `send` mode the reply goes \
 			 to the player after the guardrails: a mention, a request for secrets, \
-			 money wording, or a build page that isn't this ticket's keeps the reply as \
+			 a promise of money, items or a refund, or a build page that isn't this ticket's keeps the reply as \
 			 an internal note and hands the ticket off (`409 guardrail`). A link off \
 			 the allowlist holds the reply for staff approval and answers `delivery: \
 			 held` with `held: link_approval` and `approval_ids`. In `shadow` and \
@@ -102,10 +104,13 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 the turn's later actions wait with it. `409 turn_stale` when the turn no \
 			 longer holds the ticket, `422 too_long` over the message limit. \
 			 `article_id` attaches a help article to the reply, kept on a draft until \
-			 it's sent; `422 stale_article` when the article is older than the fresh \
-			 cutoff. Without `article_id`, a `macro_id` whose Knowledgebase link points \
+			 it's sent; an article older than the fresh cutoff is left off and the \
+			 reply goes out without it. Without `article_id`, a `macro_id` whose Knowledgebase link points \
 			 at a fresh article attaches that article. `{{player}}` in `content` becomes \
-			 the player's name."
+			 the player's name. `offers_fix` marks a reply that gives the player a fix \
+			 or a step that should solve the problem; on Discord it carries the It's \
+			 fixed and I fixed it myself buttons. Leave it false for questions and \
+			 requests."
 		)
 		.tag("support-agent")
 }
@@ -299,20 +304,16 @@ pub(super) async fn reply(
 		None => None
 	};
 	let fresh_since = cutoff(settings.support_kb.fresh_since);
+	let mut asked = None;
 	if let Some(article_id) = body.article_id {
 		let article = SupportKbArticles::find_by_id(article_id)
 			.one(&txn)
 			.await?
 			.ok_or_else(|| SupportError::invalid("Unknown help article"))?;
-		if !is_fresh(&article, fresh_since) {
-			return Err(SupportError::unprocessable(
-				"stale_article",
-				"That help article is out of date"
-			));
-		}
+		asked = Some(is_fresh(&article, fresh_since).then_some(article.id));
 	}
-	let article_id = match (body.article_id, picked.and_then(|found| found.kb_url)) {
-		(Some(id), _) => Some(id),
+	let article_id = match (asked, picked.and_then(|found| found.kb_url)) {
+		(Some(id), _) => id,
 		(None, Some(link)) => {
 			let articles = SupportKbArticles::find().all(&txn).await?;
 			article_for_link(&articles, &link)
@@ -336,6 +337,7 @@ pub(super) async fn reply(
 		macro_id: body.macro_id,
 		article_id,
 		agent_run_id: Some(caller.run_id),
+		offers_fix: body.offers_fix,
 		..Default::default()
 	};
 
@@ -421,12 +423,13 @@ pub(super) async fn reply(
 			let sent = send_reply(&txn, cipher, ticket, Reply {
 				author_kind: SupportAuthorKind::Agent,
 				author_user_id: None,
-				header: None,
+				card: None,
 				content,
 				macro_id: body.macro_id,
 				article_id,
 				agent_run_id: Some(caller.run_id),
-				keep_status: false
+				keep_status: false,
+				offers_fix: body.offers_fix
 			})
 			.await?;
 			txn.commit().await?;

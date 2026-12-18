@@ -28,7 +28,6 @@ use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
-	DatabaseTransaction,
 	DbBackend,
 	DbErr,
 	EntityTrait,
@@ -285,9 +284,9 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			 choice. `409 handed_off` when the backend handed the ticket to a person \
 			 instead (a cap, the budget, a request for a person, human-only work, \
 			 failed turns, a screening flag or cutoff). The backend screens the \
-			 ticket's player text first: when the classifier can't answer, the attempt \
-			 counts as a failed turn (not toward the circuit breaker) and answers `503 \
-			 screening_unavailable`. `429 hourly_cap` while the hourly turn cap is \
+			 ticket's player text first: when the classifier can't answer, no turn \
+			 starts and the start answers `503 screening_unavailable`; retry it later. \
+			 The watchdog hands the ticket to a person if screening stays down. `429 hourly_cap` while the hourly turn cap is \
 			 reached, and for Discord-only contacts past its linked-first share. `409 \
 			 not_agent_owned`, `409 paused`, `409 closed`, `409 greeting_hold` while a \
 			 greeting-only ticket waits for the player's next message, `403` when the \
@@ -364,6 +363,14 @@ async fn agent_stint(
 	})
 }
 
+async fn failed_twice(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<bool, DbErr> {
+	let stint = agent_stint(db, ticket).await?;
+	fanout::failed_twice(db, ticket.id, (!stint.intake).then_some(stint.since)).await
+}
+
 async fn last_reopen(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid
@@ -422,8 +429,9 @@ async fn paused_ownership(
 async fn uncovered_contact_texts(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	ticket_id: Uuid
+	ticket: &support_tickets::Model
 ) -> SupportResult<Vec<String>> {
+	let ticket_id = ticket.id;
 	let mut select = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket_id))
 		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
@@ -432,6 +440,10 @@ async fn uncovered_contact_texts(
 		.filter(support_messages::Column::DeletedAt.is_null());
 	if let Some(since) = covered_since(db, ticket_id).await? {
 		select = select.filter(support_messages::Column::CreatedAt.gt(since));
+	}
+	let stint = agent_stint(db, ticket).await?;
+	if !stint.intake {
+		select = select.filter(support_messages::Column::CreatedAt.gt(stint.since));
 	}
 	let mut texts = Vec::new();
 	for row in select.all(db).await? {
@@ -444,9 +456,9 @@ async fn asks_for_person(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
-	ticket_id: Uuid
+	ticket: &support_tickets::Model
 ) -> SupportResult<Option<&'static str>> {
-	Ok(uncovered_contact_texts(db, cipher, ticket_id)
+	Ok(uncovered_contact_texts(db, cipher, ticket)
 		.await?
 		.iter()
 		.find_map(|text| guardrails::person_reason(text, agent)))
@@ -532,7 +544,7 @@ async fn stop_for(
 	if checking_only {
 		return Ok(None);
 	}
-	if let Some(reason) = asks_for_person(db, cipher, agent, ticket.id).await? {
+	if let Some(reason) = asks_for_person(db, cipher, agent, ticket).await? {
 		return Ok(Some(Stop::HandOff(reason)));
 	}
 	if guardrails::human_only_category(ticket.category.as_deref(), agent) {
@@ -811,7 +823,7 @@ async fn mark_data_loss(
 	if ticket.assignment != Some(SupportAssignment::Agent) {
 		return Ok((ticket, false));
 	}
-	let seen = uncovered_contact_texts(db, cipher, ticket.id)
+	let seen = uncovered_contact_texts(db, cipher, &ticket)
 		.await?
 		.iter()
 		.any(|text| guardrails::data_loss(text, agent));
@@ -896,64 +908,6 @@ fn handed_off(reason: &str) -> SupportError {
 	)
 }
 
-async fn screening_failed(
-	state: &ApiState,
-	txn: DatabaseTransaction,
-	ticket: support_tickets::Model,
-	run_id: Uuid,
-	expired: bool
-) -> SupportResult<(StatusCode, Json<TurnStarted>)> {
-	let cipher = state.support_runtime.cipher()?;
-	let now = Utc::now().fixed_offset();
-	SupportAgentTurns::insert(support_agent_turns::ActiveModel {
-		id: Set(Uuid::now_v7()),
-		ticket_id: Set(ticket.id),
-		run_id: Set(run_id),
-		model: Set(None),
-		prompt_version: Set(None),
-		started_at: Set(now),
-		ended_at: Set(Some(now)),
-		outcome: Set(Some(SupportTurnOutcome::Error)),
-		tokens_in: Set(0),
-		tokens_out: Set(0),
-		cost_usd: Set(0.0),
-		key_ref: Set(None),
-		log_bytes: Set(0),
-		failed: Set(true),
-		replied: Set(false),
-		screening_error: Set(true),
-		canary_id: Set(None),
-		main_model: Set(None)
-	})
-	.exec_without_returning(&txn)
-	.await?;
-	let handed = if fanout::failed_twice(&txn, ticket.id).await? {
-		Some(
-			hand_off(&txn, cipher, ticket, Handoff {
-				reason: "agent_error",
-				note: None,
-				run_id: None,
-				turn_id: None,
-				extra: json!({ "by": "backend", "screening_error": true })
-			})
-			.await?
-		)
-	} else {
-		None
-	};
-	txn.commit().await?;
-	if expired {
-		fanout::check_breaker(state).await;
-	}
-	match handed {
-		Some(outcome) => {
-			handoff::after(state, &outcome).await;
-			Err(handed_off("agent_error"))
-		}
-		None => Err(SupportError::ScreeningUnavailable)
-	}
-}
-
 fn hourly_refused() -> SupportError {
 	SupportError::refused(
 		"hourly_cap",
@@ -1016,7 +970,7 @@ pub(super) async fn start(
 	}
 	let pick = pacing::pick(&txn, agent, Some(&ticket), now).await?;
 	let mut stop = stop_for(&txn, cipher, agent, &ticket, &contact, &pick, now).await?;
-	if stop.is_none() && expired && fanout::failed_twice(&txn, ticket.id).await? {
+	if stop.is_none() && expired && failed_twice(&txn, &ticket).await? {
 		stop = Some(Stop::HandOff("agent_error"));
 	}
 	if let Some(stop) = stop {
@@ -1056,7 +1010,11 @@ pub(super) async fn start(
 		});
 	}
 	if caught_up.pending > 0 {
-		return screening_failed(&state, txn, ticket, caller.run_id, expired).await;
+		txn.commit().await?;
+		if expired {
+			fanout::check_breaker(&state).await;
+		}
+		return Err(SupportError::ScreeningUnavailable);
 	}
 	let waiting = triage::waiting(
 		&txn,
@@ -1104,7 +1062,8 @@ pub(super) async fn start(
 		replied: Set(false),
 		screening_error: Set(false),
 		canary_id: Set(assigned.canary_id),
-		main_model: Set(None)
+		main_model: Set(None),
+		skip_breaker: Set(false)
 	})
 	.exec_without_returning(&txn)
 	.await?;
@@ -1117,7 +1076,7 @@ pub(super) async fn start(
 		state
 			.support_runtime
 			.stream()
-			.typing(route.slot, &route.discord_user_id);
+			.typing(&route.discord_user_id);
 	}
 	if let Some(user_id) = contact.user_id {
 		match User::find_by_id(user_id).one(&state.database).await {
@@ -1169,7 +1128,11 @@ pub(super) struct EndTurn {
 	main_model: Option<String>,
 	prompt_version: Option<String>,
 	#[serde(default)]
-	screening_error: bool
+	screening_error: bool,
+	#[serde(default)]
+	skip_breaker: bool,
+	#[serde(default)]
+	detail: Option<String>
 }
 
 pub(super) fn end_doc(op: TransformOperation) -> TransformOperation {
@@ -1190,10 +1153,39 @@ pub(super) fn end_doc(op: TransformOperation) -> TransformOperation {
 			 `support_agent.error_trip` failed \
 			 turns in a row across all tickets turn the agent off. Set \
 			 `screening_error` when the turn failed because screening couldn't answer: \
-			 it still counts for the ticket but not toward the circuit breaker. `409 \
-			 turn_stale` when the turn already ended."
+			 it still counts for the ticket but not toward the circuit breaker. Set \
+			 `skip_breaker` when the turn failed for a reason outside the agent, such \
+			 as a backend tool that answered too slowly: it also counts for the ticket \
+			 but not toward the circuit breaker. \
+			 `detail` is an optional plain reason for a failed turn, such as a model \
+			 refusal; it's kept as a `turn_error` event and becomes the handoff's \
+			 `detail` when the failure hands the ticket off. `409 turn_stale` when \
+			 the turn already ended."
 		)
 		.tag("support-agent")
+}
+
+const TURN_ERROR: &str = "turn_error";
+
+async fn last_turn_error(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> SupportResult<Option<String>> {
+	let since = TimeDelta::hours(1);
+	Ok(SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq(TURN_ERROR))
+		.filter(support_events::Column::CreatedAt.gt(Utc::now() - since))
+		.order_by_desc(support_events::Column::Id)
+		.one(db)
+		.await?
+		.and_then(|event| {
+			event
+				.data
+				.get("detail")
+				.and_then(serde_json::Value::as_str)
+				.map(str::to_owned)
+		}))
 }
 
 fn label(value: Option<String>) -> SupportResult<Option<String>> {
@@ -1234,6 +1226,7 @@ pub(super) async fn end(
 	);
 	let screening_error =
 		body.screening_error && body.outcome == SupportTurnOutcome::Error;
+	let skip_breaker = body.skip_breaker && body.outcome == SupportTurnOutcome::Error;
 	let failed = body.outcome == SupportTurnOutcome::Error || now - started_at > lock;
 	let outcome = if failed {
 		SupportTurnOutcome::Error
@@ -1248,6 +1241,7 @@ pub(super) async fn end(
 	active.prompt_version = Set(prompt_version);
 	active.failed = Set(failed);
 	active.screening_error = Set(screening_error);
+	active.skip_breaker = Set(skip_breaker);
 	active.update(&txn).await?;
 	txn.commit().await?;
 	if drafts::of_turn(&state.database, path.id, path.turn_id)
@@ -1308,15 +1302,29 @@ pub(super) async fn end(
 	if failed {
 		let txn = state.database.begin().await?;
 		let ticket = lock_ticket(&txn, path.id).await?;
+		let detail = match handoff::detail(body.detail.as_deref()) {
+			Some(detail) => {
+				events::write(
+					&txn,
+					ticket.id,
+					None,
+					TURN_ERROR,
+					json!({ "turn_id": path.turn_id, "detail": detail })
+				)
+				.await?;
+				Some(detail)
+			}
+			None => last_turn_error(&txn, ticket.id).await?
+		};
 		let handed =
-			if may_act(&ticket, now) && fanout::failed_twice(&txn, ticket.id).await? {
+			if may_act(&ticket, now) && failed_twice(&txn, &ticket).await? {
 				Some(
 					hand_off(&txn, cipher, ticket, Handoff {
 						reason: "agent_error",
 						note: None,
 						run_id: None,
 						turn_id: Some(path.turn_id),
-						extra: json!({ "by": "backend" })
+						extra: json!({ "by": "backend", "detail": detail })
 					})
 					.await?
 				)
