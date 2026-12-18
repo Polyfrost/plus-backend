@@ -416,6 +416,7 @@ pub(in crate::api) async fn leave(
 		})
 	)
 	.await?;
+	left.ticket = tracked::reconcile(db, left.ticket, actor, None).await?.ticket;
 	Ok(left)
 }
 

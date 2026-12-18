@@ -68,6 +68,7 @@ use crate::{
 				handoff::{self, Handoff, Outcome, hand_off},
 				pacing::{self, Pick},
 				require_on,
+				tracked,
 				triage::{self, covered_since}
 			},
 			alerts,
@@ -83,6 +84,7 @@ use crate::{
 			realtime,
 			screening::{self, SCREENED},
 			settings::SupportAgentSettings,
+			snooze,
 			solve_check::{self, By, Choice, Solved},
 			tickets
 		},
@@ -459,22 +461,17 @@ async fn over_caps(
 	now: DateTime<Utc>
 ) -> Result<Option<&'static str>, DbErr> {
 	let caps = &agent.caps;
-	if let Some(cap) = caps.replies_per_ticket {
-		let replies = SupportMessages::find()
-			.filter(support_messages::Column::TicketId.eq(ticket.id))
-			.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
-			.filter(support_messages::Column::Internal.eq(false))
-			.filter(
-				support_messages::Column::Delivery.ne(SupportMessageDelivery::Dropped)
-			)
-			.count(db)
-			.await?;
-		if replies >= u64::from(cap) {
-			return Ok(Some("cap"));
-		}
+	let replies = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
+		.filter(support_messages::Column::Internal.eq(false))
+		.filter(support_messages::Column::Delivery.ne(SupportMessageDelivery::Dropped))
+		.count(db)
+		.await?;
+	if replies >= u64::from(caps.replies_per_ticket) {
+		return Ok(Some("cap"));
 	}
-	if let Some(days) = caps.ownership_days
-		&& ticket.assignment == Some(SupportAssignment::Agent)
+	if ticket.assignment == Some(SupportAssignment::Agent)
 		&& ticket.status != SupportTicketStatus::Resolved
 		&& ticket.escalated_at.is_none()
 		&& ticket.incident_id.is_none()
@@ -484,7 +481,7 @@ async fn over_caps(
 			.await?
 			.map_or(given, |reopened| reopened.max(given));
 		let paused = paused_ownership(db, ticket.id, since).await?;
-		if now.fixed_offset() - since - paused > TimeDelta::days(i64::from(days)) {
+		if now.fixed_offset() - since - paused > TimeDelta::days(i64::from(caps.ownership_days)) {
 			return Ok(Some("cap"));
 		}
 	}
@@ -700,7 +697,7 @@ async fn back_to_pending(
 		.filter(support_messages::Column::CreatedAt.gt(started_at))
 		.count(db)
 		.await?;
-	if newer > 0 {
+	if newer > 0 || tracked::unfinished(db, ticket.id).await?.owes_work() {
 		return Ok(None);
 	}
 	let now = Utc::now().fixed_offset();
@@ -1291,7 +1288,26 @@ pub(super) async fn end(
 		} else {
 			None
 		};
+		let settled = if handed.is_none() {
+			let ticket = lock_ticket(&txn, path.id).await?;
+			if matches!(
+				ticket.status,
+				SupportTicketStatus::Open
+					| SupportTicketStatus::Pending
+					| SupportTicketStatus::OnHold
+			) {
+				Some(tracked::reconcile(&txn, ticket, None, None).await?)
+			} else {
+				None
+			}
+		} else {
+			None
+		};
 		txn.commit().await?;
+		if let Some(settled) = &settled {
+			snooze::wake_after(&state, &settled.ticket, None, settled.reopened).await;
+			state.support_runtime.staff_events().ticket_updated(&settled.ticket);
+		}
 		if let Some(ticket) = ended {
 			state.support_runtime.staff_events().ticket_updated(&ticket);
 		}

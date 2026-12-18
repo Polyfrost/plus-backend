@@ -41,8 +41,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 ticket every issue must stay `done` (`409 resolved`), since resolving or \
 			 closing a ticket marks its unfinished issues `done` with the ticket's \
 			 resolution (`wont_fix` when it has none). An `open` issue wakes the agent \
-			 with `tracked_open`, and reopens an `on_hold` ticket unless it's in an \
-			 incident. Answers the ticket's full list. Requires `MANAGE_SUPPORT`."
+			 with `tracked_open`, and reopens a `pending` or `on_hold` ticket (an \
+			 `on_hold` one unless it's in an incident). Answers the ticket's full \
+			 list. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }

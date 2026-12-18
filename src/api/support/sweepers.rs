@@ -5,6 +5,7 @@ use entities::{
 	github_webhook_deliveries,
 	prelude::*,
 	sea_orm_active_enums::{
+		SupportAssignment,
 		SupportAuthorKind,
 		SupportChoiceOutcome,
 		SupportDeliveryKind,
@@ -59,6 +60,7 @@ use crate::{
 				pacing,
 				quality,
 				regression,
+				tracked,
 				watchdog
 			},
 			bridge::announce_settled,
@@ -76,6 +78,7 @@ use crate::{
 			screening,
 			settings::{SupportAgentSettings, SupportClockSettings},
 			slots,
+			snooze,
 			solve_check::{self, By, Check, Choice},
 			staff::{exports, pause},
 			tickets
@@ -204,15 +207,13 @@ fn pending_step(
 	reminded: bool,
 	replied_at: DateTime<Utc>
 ) -> Option<PendingStep> {
-	let passed = |since: DateTime<Utc>, secs: Option<u64>| {
-		secs.is_some_and(|secs| since <= before(now, secs))
-	};
+	let passed = |since: DateTime<Utc>, secs: u64| since <= before(now, secs);
 	match pending_since {
 		Some(since) if passed(since, clocks.pending_resolve_secs) =>
 			Some(PendingStep::NoReply),
 		_ if passed(replied_at, clocks.pending_hard_limit_secs) =>
 			Some(PendingStep::HardLimit),
-		Some(since) if !reminded && passed(since, Some(clocks.pending_reminder_secs)) =>
+		Some(since) if !reminded && passed(since, clocks.pending_reminder_secs) =>
 			Some(PendingStep::Remind),
 		_ => None
 	}
@@ -438,9 +439,10 @@ async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
 	let clocks = &settings.support.clocks;
 	let now = Utc::now();
 	let due = Condition::any()
-		.add_option(clocks.pending_resolve_secs.map(|secs| {
-			support_tickets::Column::PendingSince.lte(before(now, secs).fixed_offset())
-		}))
+		.add(
+			support_tickets::Column::PendingSince
+				.lte(before(now, clocks.pending_resolve_secs).fixed_offset())
+		)
 		.add(
 			Condition::all()
 				.add(support_tickets::Column::RemindedAt.is_null())
@@ -449,9 +451,11 @@ async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
 						.lte(before(now, clocks.pending_reminder_secs).fixed_offset())
 				)
 		)
-		.add_option(clocks.pending_hard_limit_secs.map(|secs| {
-			Expr::cust_with_values(REPLY_AT_SQL, [before(now, secs).fixed_offset()])
-		}));
+		.add(Expr::cust_with_values(REPLY_AT_SQL, [before(
+			now,
+			clocks.pending_hard_limit_secs
+		)
+		.fixed_offset()]));
 	let ids = ticket_ids(
 		&state.database,
 		waiting_on_contact().add(due),
@@ -501,6 +505,18 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	) else {
 		return Ok(false);
 	};
+	if step != PendingStep::Remind
+		&& ticket.assignment == Some(SupportAssignment::Agent)
+		&& ticket.solve_check.is_none()
+		&& tracked::unfinished(&txn, ticket.id).await?.owes_work()
+	{
+		let settled =
+			tracked::reconcile(&txn, ticket, None, Some(tracked::WAKE_OPEN)).await?;
+		txn.commit().await?;
+		state.support_runtime.staff_events().ticket_updated(&settled.ticket);
+		snooze::wake_after(state, &settled.ticket, settled.wake, settled.reopened).await;
+		return Ok(true);
+	}
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
 	};
@@ -565,11 +581,7 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		PendingStep::HardLimit => {
 			let cause = cause_line(cipher, &settings.support_agent, &ticket);
 			let line = copy::no_reply_hard_limit_line(
-				settings
-					.support
-					.clocks
-					.pending_hard_limit_secs
-					.unwrap_or_default()
+				settings.support.clocks.pending_hard_limit_secs
 			);
 			resolve_no_reply(&txn, state, &who, ticket, "hard_limit", &line, cause)
 				.await?
@@ -601,9 +613,7 @@ fn solve_step(
 			_ => None
 		};
 	};
-	let passed = |since: DateTime<Utc>, secs: Option<u64>| {
-		secs.is_some_and(|secs| since <= before(now, secs))
-	};
+	let passed = |since: DateTime<Utc>, secs: u64| since <= before(now, secs);
 	let replied_at = replied_at.max(asked_at.with_timezone(&Utc));
 	match pending_since {
 		Some(since) if passed(since, clocks.pending_resolve_secs) =>
@@ -637,24 +647,23 @@ async fn sweep_solve_checks(state: &ApiState) -> SupportResult<bool> {
 	let now = Utc::now();
 	let asked = Expr::cust(ASKED_SQL);
 	let mut due = Condition::any()
-		.add_option(clocks.pending_resolve_secs.map(|secs| {
+		.add(
 			Condition::all().add(asked.clone()).add(
 				support_tickets::Column::PendingSince
-					.lte(before(now, secs).fixed_offset())
+					.lte(before(now, clocks.pending_resolve_secs).fixed_offset())
 			)
-		}))
-		.add_option(clocks.pending_hard_limit_secs.map(|secs| {
+		)
+		.add(
 			Condition::all()
-				.add(asked.clone())
-				.add(Expr::cust_with_values(REPLY_AT_SQL, [
-					before(now, secs).fixed_offset()
-				]))
-		}));
+				.add(asked)
+				.add(Expr::cust_with_values(REPLY_AT_SQL, [before(
+					now,
+					clocks.pending_hard_limit_secs
+				)
+				.fixed_offset()]))
+		);
 	if let Some(cutoff) = watchdog_cutoff(now, &settings.support_agent) {
 		due = due.add(Expr::cust_with_values(UNASKED_SQL, [cutoff.fixed_offset()]));
-	}
-	if due.is_empty() {
-		return Ok(false);
 	}
 	let ids = ticket_ids(
 		&state.database,
@@ -1186,41 +1195,9 @@ mod tests {
 		now - TimeDelta::hours(hours)
 	}
 
-	fn all_on() -> SupportClockSettings {
-		SupportClockSettings {
-			pending_reminder_secs: 24 * 60 * 60,
-			pending_resolve_secs: Some(36 * 60 * 60),
-			pending_hard_limit_secs: Some(14 * 24 * 60 * 60),
-			..SupportClockSettings::default()
-		}
-	}
-
-	#[test]
-	fn by_default_a_quiet_player_gets_one_nudge_and_no_close() {
-		let clocks = SupportClockSettings::default();
-		let now = Utc::now();
-		let old = hours_ago(now, 24 * 365);
-		assert_eq!(
-			pending_step(now, &clocks, Some(hours_ago(now, 71)), false, old),
-			None
-		);
-		assert_eq!(
-			pending_step(now, &clocks, Some(hours_ago(now, 72)), false, old),
-			Some(PendingStep::Remind)
-		);
-		assert_eq!(pending_step(now, &clocks, Some(old), true, old), None);
-		assert_eq!(pending_step(now, &clocks, None, false, old), None);
-		let asked = Check {
-			choice: Choice::Fixed,
-			asked_at: Some(old.fixed_offset()),
-			started_at: Some(old.fixed_offset())
-		};
-		assert_eq!(solve_step(now, &clocks, &asked, Some(old), old, None), None);
-	}
-
 	#[test]
 	fn pending_clocks_follow_the_spec_order() {
-		let clocks = all_on();
+		let clocks = SupportClockSettings::default();
 		let now = Utc::now();
 		let step = |since: Option<i64>, reminded: bool, replied: i64| {
 			pending_step(
@@ -1240,7 +1217,7 @@ mod tests {
 
 	#[test]
 	fn the_hard_limit_runs_even_when_the_player_never_saw_the_reply() {
-		let clocks = all_on();
+		let clocks = SupportClockSettings::default();
 		let now = Utc::now();
 		assert_eq!(
 			pending_step(now, &clocks, None, false, hours_ago(now, 24 * 14)),
@@ -1259,7 +1236,7 @@ mod tests {
 
 	#[test]
 	fn solved_checks_wait_for_the_question_then_run_their_own_clock() {
-		let clocks = all_on();
+		let clocks = SupportClockSettings::default();
 		let now = Utc::now();
 		let check = |asked: Option<i64>, started: i64| Check {
 			choice: Choice::Fixed,
@@ -1269,11 +1246,25 @@ mod tests {
 		let watchdog = Some(hours_ago(now, 1));
 		let old_reply = hours_ago(now, 24 * 30);
 		assert_eq!(
-			solve_step(now, &clocks, &check(None, 2), None, old_reply, watchdog),
+			solve_step(
+				now,
+				&clocks,
+				&check(None, 2),
+				None,
+				old_reply,
+				watchdog
+			),
 			Some(SolveStep::NoTurn)
 		);
 		assert_eq!(
-			solve_step(now, &clocks, &check(None, 0), None, old_reply, watchdog),
+			solve_step(
+				now,
+				&clocks,
+				&check(None, 0),
+				None,
+				old_reply,
+				watchdog
+			),
 			None
 		);
 		assert_eq!(

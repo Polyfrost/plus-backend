@@ -412,6 +412,26 @@ fn tracked_gate(
 			)
 		));
 	}
+	if moving == Some(SupportTicketStatus::Pending) {
+		if !tracked.open.is_empty() {
+			return Err(SupportError::unprocessable(
+				"issues_open",
+				format!(
+					"Tracked issues are still open: {}. An open issue keeps the ticket \
+					 open: answer it, or set it waiting_player or waiting_release, before \
+					 setting the ticket pending",
+					tracked.open.join(", ")
+				)
+			));
+		}
+		if tracked.release_only {
+			return Err(SupportError::unprocessable(
+				"issues_waiting_release",
+				"Every unfinished tracked issue waits on a release. Put the ticket \
+				 on_hold instead: it wakes with the release"
+			));
+		}
+	}
 	if holding && !tracked.open.is_empty() {
 		return Err(SupportError::unprocessable(
 			"issues_open",
@@ -1032,7 +1052,8 @@ mod tests {
 				.chain(waiting)
 				.map(|key| (*key).to_owned())
 				.collect(),
-			release_wait: !waiting.is_empty()
+			release_wait: !waiting.is_empty(),
+			release_only: open.is_empty() && !waiting.is_empty()
 		}
 	}
 
@@ -1082,6 +1103,14 @@ mod tests {
 			.is_ok()
 		);
 		assert!(tracked_gate(None, false, &open(&["crash"], &[])).is_ok());
+	}
+
+	#[test]
+	fn pending_needs_no_open_issue_and_not_only_release_waits() {
+		let pending = Some(SupportTicketStatus::Pending);
+		assert!(tracked_gate(pending, false, &open(&["crash"], &[])).is_err());
+		assert!(tracked_gate(pending, false, &open(&[], &["hud"])).is_err());
+		assert!(tracked_gate(pending, false, &open(&[], &[])).is_ok());
 	}
 
 	fn cipher() -> MessageCipher {

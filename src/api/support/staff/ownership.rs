@@ -320,8 +320,8 @@ pub(super) fn takeover_doc(op: TransformOperation) -> TransformOperation {
 			 `solved_choice` on the `takeover` event: if the agent hadn't asked its \
 			 question yet, the ticket goes back to `open` with a note for you; if it \
 			 had, it stays `pending` and the pending clocks start now, resolving with \
-			 the player's choice when they run out (only while the no-reply clocks are \
-			 on). `409 closed` on a closed ticket, `429 claim_limit` as for claims. \
+			 the player's choice when they run out. `409 closed` on a closed ticket, \
+			 `429 claim_limit` as for claims. \
 			 Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
