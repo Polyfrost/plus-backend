@@ -1,4 +1,3 @@
-use entities::support_tickets;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -9,7 +8,9 @@ pub(super) const CARD: &str = "card";
 pub(super) const STAFF_ACCENT: u32 = 0x2639DD;
 pub(super) const AGENT_ACCENT: u32 = 0x8A63F2;
 pub(super) const SYSTEM_ACCENT: u32 = 0x4E5058;
+pub(super) const SUPPRESS_EMBEDS: u64 = 1 << 2;
 const TEXT_LIMIT: usize = 4000;
+const PLAIN_LIMIT: usize = 2000;
 const COMPONENT_LIMIT: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +65,10 @@ pub(super) struct Card {
 	pub(super) number: Option<i64>,
 	pub(super) category: Option<String>,
 	pub(super) previous: Option<i64>,
-	pub(super) files: Vec<CardFile>
+	pub(super) files: Vec<CardFile>,
+	/// Sent as a normal message. Discord can't turn a card into one or back, so
+	/// edits follow what the message was sent as.
+	pub(super) plain: bool
 }
 
 impl Card {
@@ -103,15 +107,34 @@ impl Card {
 		}
 	}
 
-	pub(super) fn on_ticket(mut self, ticket: &support_tickets::Model) -> Self {
-		self.number = Some(ticket.number);
-		self.category = ticket.category.clone();
-		self
-	}
-
 	pub(super) fn with_note(mut self, note: impl Into<String>) -> Self {
 		self.note = Some(note.into());
 		self
+	}
+
+	pub(super) fn fits_plain(&self, body: &str) -> bool {
+		self.compose(body).chars().count() <= PLAIN_LIMIT
+	}
+
+	fn compose(&self, body: &str) -> String {
+		let header = match (self.author, &self.name, &self.label) {
+			(Some(Author::Agent), _, Some(label)) =>
+				(label != copy::AI_ASSISTANT).then(|| format!("-# {label}")),
+			(_, Some(name), Some(label)) =>
+				Some(format!("**{}** · {label}", escape_name(name))),
+			_ => self.header()
+		};
+		[
+			self.note.clone(),
+			header,
+			Some(body.trim_end().to_owned()),
+			self.footer()
+		]
+		.into_iter()
+		.flatten()
+		.filter(|part| !part.is_empty())
+		.collect::<Vec<_>>()
+		.join("\n")
 	}
 
 	pub(super) fn to_value(&self) -> Value {
@@ -129,6 +152,9 @@ impl Card {
 			if let Some(value) = value {
 				card[key] = json!(value);
 			}
+		}
+		if self.plain {
+			card["plain"] = json!(true);
 		}
 		if let Some(number) = self.number {
 			card["number"] = json!(number);
@@ -162,6 +188,7 @@ impl Card {
 			number: value.get("number").and_then(Value::as_i64),
 			category: text("category"),
 			previous: value.get("previous").and_then(Value::as_i64),
+			plain: value.get("plain").and_then(Value::as_bool) == Some(true),
 			files: value
 				.get("files")
 				.and_then(Value::as_array)
@@ -236,11 +263,17 @@ fn fit(body: &str, room: usize) -> String {
 
 pub(super) fn replace(card: &Card, body: &str, rows: &Value) -> BotReply {
 	BotReply {
-		components: Some(render(card, body, rows)),
-		flags: Some(COMPONENTS_V2),
+		content: Some(plain(card, body)),
+		components: Some(rows.clone()),
 		update: true,
 		..BotReply::default()
 	}
+}
+
+// shortcut: an edit that grows past 2,000 characters is cut, send the rest as a
+// second message if staff run into it.
+pub(super) fn plain(card: &Card, body: &str) -> String {
+	fit(&card.compose(body), PLAIN_LIMIT)
 }
 
 pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
@@ -304,4 +337,42 @@ pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
 		"accent_color": author.accent(),
 		"components": inner,
 	}])
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{Card, plain};
+
+	#[test]
+	fn plain_messages_keep_the_text_and_who_wrote_it() {
+		assert_eq!(plain(&Card::system(), "Hello"), "Hello");
+		assert_eq!(plain(&Card::agent("Frost", None), "Hello"), "Hello");
+		assert_eq!(
+			plain(
+				&Card::agent("Frost", Some("Frost, an AI".to_owned())),
+				"Hello"
+			),
+			"-# Frost, an AI\nHello"
+		);
+		let card = Card {
+			number: Some(7),
+			..Card::staff("A_b")
+		};
+		assert_eq!(
+			plain(&card, "Hello"),
+			"**A\\_b** · Polyfrost team\nHello\n-# Ticket #7"
+		);
+	}
+
+	#[test]
+	fn plain_survives_storage_and_long_text_stays_a_card() {
+		let card = Card {
+			plain: true,
+			..Card::system()
+		};
+		assert!(Card::from_value(Some(&card.to_value())).plain);
+		assert!(!Card::from_value(Some(&Card::system().to_value())).plain);
+		assert!(card.fits_plain(&"a".repeat(2000)));
+		assert!(!card.fits_plain(&"a".repeat(2001)));
+	}
 }

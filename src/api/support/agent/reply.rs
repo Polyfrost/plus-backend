@@ -14,8 +14,10 @@ use entities::{
 		SupportMessageDelivery
 	},
 	support_agent_turns,
+	support_contacts,
 	support_link_approvals,
 	support_messages,
+	support_requests,
 	support_test_builds,
 	support_tickets
 };
@@ -46,6 +48,7 @@ use crate::{
 				AgentTicketPath,
 				drafts::{self, draft_mode},
 				handoff::{self, Handoff, Outcome, hand_off},
+				requests,
 				require_on,
 				tickets::checked_text,
 				turns::hold_turn
@@ -57,6 +60,7 @@ use crate::{
 			kb::{article_for_link, cutoff, is_fresh},
 			macros::fill_player,
 			messages::{self, NewMessage},
+			requests as ticket_requests,
 			settings::SupportAgentSettings,
 			staff::{
 				events::StaffEvent,
@@ -274,6 +278,20 @@ async fn mark_replied(db: &impl ConnectionTrait, turn_id: Uuid) -> SupportResult
 	Ok(())
 }
 
+async fn tell_files(
+	state: &ApiState,
+	ticket: &support_tickets::Model,
+	contact: &support_contacts::Model,
+	added: &[support_requests::Model]
+) {
+	if let Err(error) =
+		ticket_requests::tell_discord(state, &state.database, ticket, contact, added)
+			.await
+	{
+		tracing::warn!(%error, "couldn't send a support request to Discord");
+	}
+}
+
 pub(super) async fn reply(
 	State(state): State<ApiState>,
 	caller: AgentCaller,
@@ -328,6 +346,7 @@ pub(super) async fn reply(
 	let filled = fill_player(&body.content, &contact.display_name);
 	let content = checked_text(&filled, max_chars)?;
 	mark_replied(&txn, held.turn.id).await?;
+	let asked_files = requests::unannounced(&txn, &held.turn).await?;
 	let ticket = held.ticket;
 	let new_message = |internal: bool| NewMessage {
 		ticket_id: ticket.id,
@@ -397,6 +416,7 @@ pub(super) async fn reply(
 				.support_runtime
 				.staff_events()
 				.message(outcome.ticket(), &message);
+			tell_files(&state, outcome.ticket(), &contact, &asked_files).await;
 			handoff::after(&state, &outcome).await;
 			Err(guardrail_failed())
 		}
@@ -409,6 +429,7 @@ pub(super) async fn reply(
 				open_approvals(&txn, ticket.id, message.id, links, agent).await?;
 			txn.commit().await?;
 			announce_approvals(&state, &ticket, &message, &approval_ids);
+			tell_files(&state, &ticket, &contact, &asked_files).await;
 			Ok((
 				StatusCode::ACCEPTED,
 				Json(Replied {
@@ -420,6 +441,14 @@ pub(super) async fn reply(
 			))
 		}
 		Check::Clean => {
+			let files_ask = ticket_requests::discord_ask(
+				&state,
+				&txn,
+				&ticket,
+				&contact,
+				&asked_files
+			)
+			.await?;
 			let sent = send_reply(&txn, cipher, ticket, Reply {
 				author_kind: SupportAuthorKind::Agent,
 				author_user_id: None,
@@ -429,7 +458,8 @@ pub(super) async fn reply(
 				article_id,
 				agent_run_id: Some(caller.run_id),
 				keep_status: false,
-				offers_fix: body.offers_fix
+				offers_fix: body.offers_fix,
+				files_ask
 			})
 			.await?;
 			txn.commit().await?;

@@ -274,7 +274,8 @@ pub(super) async fn deliver(
 		article_id: draft.article_id,
 		agent_run_id: draft.agent_run_id,
 		keep_status: false,
-		offers_fix: draft.offers_fix
+		offers_fix: draft.offers_fix,
+		files_ask: None
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();

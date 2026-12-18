@@ -62,10 +62,10 @@ use crate::{
 				TurnPath,
 				assign::{CATEGORY_PICK_VIA, INTAKE_VIA},
 				canary,
-				drafts,
 				fanout,
 				handoff::{self, Handoff, Outcome, hand_off},
 				pacing::{self, Pick},
+				requests,
 				require_on,
 				triage::{self, covered_since}
 			},
@@ -80,6 +80,7 @@ use crate::{
 			messages,
 			player::{announce_solved, announce_ticket},
 			realtime,
+			requests as ticket_requests,
 			screening::{self, SCREENED},
 			settings::SupportAgentSettings,
 			solve_check::{self, By, Choice, Solved},
@@ -819,16 +820,16 @@ async fn mark_data_loss(
 	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model
-) -> SupportResult<(support_tickets::Model, bool)> {
+) -> SupportResult<support_tickets::Model> {
 	if ticket.assignment != Some(SupportAssignment::Agent) {
-		return Ok((ticket, false));
+		return Ok(ticket);
 	}
 	let seen = uncovered_contact_texts(db, cipher, &ticket)
 		.await?
 		.iter()
 		.any(|text| guardrails::data_loss(text, agent));
 	if !seen {
-		return Ok((ticket, false));
+		return Ok(ticket);
 	}
 	let marked = SupportEvents::find()
 		.filter(support_events::Column::TicketId.eq(ticket.id))
@@ -837,11 +838,11 @@ async fn mark_data_loss(
 		.await?
 		> 0;
 	if marked {
-		return Ok((ticket, false));
+		return Ok(ticket);
 	}
 	let ticket = raise_priority(db, ticket, DATA_LOSS).await?;
 	events::write(db, ticket.id, None, DATA_LOSS, json!({ "by": "backend" })).await?;
-	Ok((ticket, true))
+	Ok(ticket)
 }
 
 pub(super) enum Stopped {
@@ -943,6 +944,9 @@ pub(super) async fn start(
 		.filter(support_agent_turns::Column::EndedAt.is_null())
 		.one(&txn)
 		.await?;
+	let contact = contacts::by_id(&txn, ticket.contact_id)
+		.await?
+		.ok_or(SupportError::NotFound)?;
 	let mut expired = false;
 	if let Some(open) = open {
 		if live(&open, now.fixed_offset(), agent) {
@@ -951,6 +955,11 @@ pub(super) async fn start(
 				"Another turn holds this ticket"
 			));
 		}
+		if !open.replied {
+			let added = requests::unannounced(&txn, &open).await?;
+			ticket_requests::tell_discord(&state, &txn, &ticket, &contact, &added)
+				.await?;
+		}
 		let mut active: support_agent_turns::ActiveModel = open.into();
 		active.ended_at = Set(Some(now.fixed_offset()));
 		active.outcome = Set(Some(SupportTurnOutcome::Error));
@@ -958,9 +967,6 @@ pub(super) async fn start(
 		active.update(&txn).await?;
 		expired = true;
 	}
-	let contact = contacts::by_id(&txn, ticket.contact_id)
-		.await?
-		.ok_or(SupportError::NotFound)?;
 	let hourly = pacing::turns_last_hour(&txn, now).await?;
 	let cap = u64::from(agent.caps.turns_per_hour);
 	let linked_first = cap * u64::from(agent.caps.linked_first_percent) / 100;
@@ -1036,9 +1042,9 @@ pub(super) async fn start(
 			(ready - now.fixed_offset()).to_std().ok()
 		));
 	}
-	let (ticket, data_loss) = mark_data_loss(&txn, cipher, agent, ticket).await?;
+	let ticket = mark_data_loss(&txn, cipher, agent, ticket).await?;
 	held::drop_held(&txn, ticket.id, "new_turn").await?;
-	let superseded = held::supersede_drafts(&txn, ticket.id).await?;
+	held::supersede_drafts(&txn, ticket.id).await?;
 	let (used_tokens, used_bytes) = ticket_usage(&txn, ticket.id).await?;
 	let budget = &agent.budget;
 	let turn_id = Uuid::now_v7();
@@ -1093,9 +1099,7 @@ pub(super) async fn start(
 				tracing::warn!(%error, "couldn't load the player for SupportTyping"),
 		}
 	}
-	if !superseded.is_empty() || data_loss {
-		state.support_runtime.staff_events().ticket_updated(&ticket);
-	}
+	state.support_runtime.staff_events().ticket_updated(&ticket);
 	let step = pacing::step();
 	Ok((
 		StatusCode::CREATED,
@@ -1198,6 +1202,31 @@ fn label(value: Option<String>) -> SupportResult<Option<String>> {
 	}
 }
 
+async fn close_out(
+	state: &ApiState,
+	turn: &support_agent_turns::Model
+) -> SupportResult<()> {
+	let db = &state.database;
+	let Some(ticket) = tickets::by_id(db, turn.ticket_id).await? else {
+		return Ok(());
+	};
+	state.support_runtime.staff_events().ticket_updated(&ticket);
+	let Some(contact) = contacts::by_id(db, ticket.contact_id).await? else {
+		return Ok(());
+	};
+	if let Some(discord_user_id) = &contact.discord_user_id {
+		state
+			.support_runtime
+			.stream()
+			.typing_stopped(discord_user_id);
+	}
+	if !turn.replied {
+		let added = requests::unannounced(db, turn).await?;
+		ticket_requests::tell_discord(state, db, &ticket, &contact, &added).await?;
+	}
+	Ok(())
+}
+
 pub(super) async fn end(
 	State(state): State<ApiState>,
 	_caller: AgentCaller,
@@ -1242,14 +1271,10 @@ pub(super) async fn end(
 	active.failed = Set(failed);
 	active.screening_error = Set(screening_error);
 	active.skip_breaker = Set(skip_breaker);
-	active.update(&txn).await?;
+	let ended = active.update(&txn).await?;
 	txn.commit().await?;
-	if drafts::of_turn(&state.database, path.id, path.turn_id)
-		.await?
-		.is_some()
-		&& let Some(ticket) = tickets::by_id(&state.database, path.id).await?
-	{
-		state.support_runtime.staff_events().ticket_updated(&ticket);
+	if let Err(error) = close_out(&state, &ended).await {
+		tracing::warn!(%error, "couldn't tell Discord a turn ended");
 	}
 	if !failed {
 		let txn = state.database.begin().await?;

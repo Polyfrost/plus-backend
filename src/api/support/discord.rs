@@ -53,7 +53,8 @@ use crate::{
 		persona,
 		requests,
 		settings::{AgentMode, SupportSettings},
-		staff::replies::MESSAGE_DELETED
+		staff::replies::MESSAGE_DELETED,
+		switcher::open_tickets
 	},
 	utils::encryption::MessageCipher
 };
@@ -188,6 +189,31 @@ impl<'a> Say<'a> {
 	}
 }
 
+async fn number_if_needed(
+	db: &impl ConnectionTrait,
+	card: &mut Card,
+	ticket: &support_tickets::Model
+) -> Result<(), DbErr> {
+	let others = open_tickets(db, ticket.contact_id)
+		.await?
+		.iter()
+		.any(|open| open.id != ticket.id);
+	if others {
+		card.number = Some(ticket.number);
+		card.category.clone_from(&ticket.category);
+	}
+	Ok(())
+}
+
+pub(super) async fn system_card(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<Card, DbErr> {
+	let mut card = Card::system();
+	number_if_needed(db, &mut card, ticket).await?;
+	Ok(card)
+}
+
 pub(super) async fn say(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -199,9 +225,9 @@ pub(super) async fn say(
 		&& let Some(ticket_id) = say.ticket_id
 		&& let Some(ticket) = SupportTickets::find_by_id(ticket_id).one(db).await?
 	{
-		card.number = Some(ticket.number);
-		card.category = ticket.category;
+		number_if_needed(db, &mut card, &ticket).await?;
 	}
+	card.plain = card.fits_plain(say.content);
 	let mut extra = say.extra;
 	extra[CARD] = card.to_value();
 	deliveries::enqueue_message(db, cipher, Outgoing {

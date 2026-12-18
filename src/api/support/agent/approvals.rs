@@ -207,7 +207,8 @@ async fn release(
 		article_id: None,
 		agent_run_id: message.agent_run_id,
 		keep_status: false,
-		offers_fix: message.offers_fix
+		offers_fix: message.offers_fix,
+		files_ask: None
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();

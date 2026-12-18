@@ -98,7 +98,10 @@ pub(in crate::api) struct Reply<'a> {
 	pub(in crate::api) article_id: Option<Uuid>,
 	pub(in crate::api) agent_run_id: Option<Uuid>,
 	pub(in crate::api) keep_status: bool,
-	pub(in crate::api) offers_fix: bool
+	pub(in crate::api) offers_fix: bool,
+	/// How to send the files asked for with this reply, shown under it on
+	/// Discord.
+	pub(in crate::api) files_ask: Option<String>
 }
 
 pub(in crate::api) struct SentReply {
@@ -237,6 +240,10 @@ async fn deliver_reply(
 	let discord_delivery = match discord::route(db, &ticket, &contact).await? {
 		Some(route) => {
 			let text = if disclose { reply.content } else { content.as_str() };
+			let text = match &reply.files_ask {
+				Some(ask) => format!("{}\n\n{ask}", text.trim_end()),
+				None => text.to_owned()
+			};
 			let components = solved_buttons(&ticket, &message);
 			let solved = components.as_array().is_some_and(|rows| !rows.is_empty());
 			let mut extra = json!({});
@@ -246,7 +253,7 @@ async fn deliver_reply(
 				components,
 				card,
 				extra,
-				..Say::text(Some(ticket.id), text)
+				..Say::text(Some(ticket.id), &text)
 			})
 			.await?;
 			if solved {
@@ -555,7 +562,8 @@ pub(super) async fn post_message(
 		article_id: body.article_id,
 		agent_run_id: None,
 		keep_status: false,
-		offers_fix: body.offers_fix
+		offers_fix: body.offers_fix,
+		files_ask: None
 	};
 	let message = insert_reply(&txn, cipher, &ticket, &reply).await?;
 	let added =
@@ -750,6 +758,11 @@ async fn change_queued(
 				let mut payload = row.payload.clone();
 				if let Some(fields) = payload.as_object_mut() {
 					let text = discord_text(cipher, &row, before, after)?;
+					let mut card = Card::from_value(fields.get(CARD));
+					if card.plain && !card.fits_plain(&text) {
+						card.plain = false;
+						fields.insert(CARD.to_owned(), card.to_value());
+					}
 					fields.insert(
 						"content".to_owned(),
 						Value::String(cipher.encrypt(&text))

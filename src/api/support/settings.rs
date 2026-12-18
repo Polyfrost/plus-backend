@@ -690,6 +690,20 @@ impl Default for SupportAgentSettings {
 }
 
 impl SupportAgentSettings {
+	/// The agent picks the category of an uncategorised ticket, so it needs one
+	/// while any category is on, even with the default mode off.
+	fn uncategorised_mode(&self) -> AgentMode {
+		if self.mode != AgentMode::Off {
+			return self.mode;
+		}
+		self.category_modes
+			.values()
+			.copied()
+			.filter(|&mode| mode != AgentMode::Off)
+			.reduce(AgentMode::stricter)
+			.unwrap_or(AgentMode::Off)
+	}
+
 	pub(crate) fn effective_mode(
 		&self,
 		category: Option<&str>,
@@ -699,7 +713,7 @@ impl SupportAgentSettings {
 			return AgentMode::Off;
 		}
 		let Some(category) = category else {
-			return self.mode;
+			return self.uncategorised_mode();
 		};
 		let base = self
 			.category_modes
@@ -727,10 +741,14 @@ impl SupportAgentSettings {
 	}
 
 	fn scope_mode(&self, category: Option<&str>, project: Option<Uuid>) -> AgentMode {
-		let base = category
-			.and_then(|category| self.category_modes.get(category))
-			.copied()
-			.unwrap_or(self.mode);
+		let base = match category {
+			Some(category) => self
+				.category_modes
+				.get(category)
+				.copied()
+				.unwrap_or(self.mode),
+			None => self.uncategorised_mode()
+		};
 		match project.and_then(|id| self.project_modes.get(&id)) {
 			Some(&project) if category.is_some() => base.stricter(project),
 			_ => base
@@ -1280,7 +1298,12 @@ mod tests {
 		agent
 			.category_modes
 			.insert("crash".to_owned(), AgentMode::Send);
-		assert_eq!(agent.effective_mode(None, &[]), AgentMode::Off);
+		assert_eq!(agent.effective_mode(None, &[]), AgentMode::Send);
+		agent
+			.category_modes
+			.insert("how_to".to_owned(), AgentMode::Draft);
+		assert_eq!(agent.effective_mode(None, &[]), AgentMode::Draft);
+		agent.category_modes.remove("how_to");
 		assert_eq!(agent.effective_mode(Some("crash"), &[]), AgentMode::Send);
 		assert_eq!(agent.effective_mode(Some("bug"), &[]), AgentMode::Off);
 		agent.project_modes.insert(project, AgentMode::Shadow);

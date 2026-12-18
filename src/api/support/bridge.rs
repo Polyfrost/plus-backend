@@ -297,8 +297,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					 connection is served. The server sends JSON items with a `type`: \
 					 `DeliverMessage`, `EditMessage`, `DeleteMessage`, \
 					 `RefreshAttachment` and `PostPanel` carry a `delivery_id`, and \
-					 each needs an ack. `DeliverMessage` and `EditMessage` carry a \
-					 whole Components V2 card in `components`, with its `flags`. `Typing` and `PointerConfigChanged` \
+					 each needs an ack. `DeliverMessage` and `EditMessage` carry \
+					 `content` and button rows in `components`, or a whole \
+					 Components V2 card in `components` when the text is over \
+					 2,000 characters; `flags` tells which. `Typing`, \
+					 `TypingStopped` and `PointerConfigChanged` \
 					 need none. The service answers each delivery with a \
 					 `SupportBridgeAck`, `{delivery_id, discord_message_id?, error?, \
 					 attachments?}`. `error` is a short code: `rate_limited`, \
@@ -1031,6 +1034,11 @@ async fn interaction(
 
 	let Some(who) = who(&state.database, &body.discord_user_id, None, false).await?
 	else {
+		if let Button::NewTicket = button {
+			return Ok(Json(InteractionResult {
+				reply: Some(BotReply::text(copy::PANEL_GREETING))
+			}));
+		}
 		return older();
 	};
 	let contact = who.contact;
