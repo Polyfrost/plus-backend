@@ -126,6 +126,7 @@ enum Released {
 }
 
 async fn release(
+	state: &ApiState,
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	settings: &Settings,
@@ -176,7 +177,7 @@ async fn release(
 			return Ok(None);
 		}
 		let delivered =
-			drafts::deliver(db, cipher, settings, ticket, message, &content, actor)
+			drafts::deliver(state, db, settings, ticket, message, &content, actor)
 				.await?;
 		return Ok(Some(Released::Draft(Box::new(delivered))));
 	}
@@ -466,6 +467,7 @@ pub(super) async fn decide(
 	.await?;
 	let number = ticket.number;
 	let sent = release(
+		&state,
 		&txn,
 		cipher,
 		&settings,
@@ -637,7 +639,7 @@ async fn expire_one(
 		json!({ "action": "expired", "message_id": message_id, "count": expired })
 	)
 	.await?;
-	let sent = release(&txn, cipher, settings, ticket, message_id, None).await?;
+	let sent = release(state, &txn, cipher, settings, ticket, message_id, None).await?;
 	txn.commit().await?;
 	let released = sent.is_some();
 	finish(state, ticket_id, sent).await;

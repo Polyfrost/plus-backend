@@ -49,6 +49,7 @@ use crate::{
 				drafts::{self, draft_mode},
 				handoff::{self, Handoff, Outcome, hand_off},
 				requests,
+				require_category,
 				require_on,
 				tickets::checked_text,
 				turns::hold_turn
@@ -98,8 +99,9 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 	op.id("supportAgentReply")
 		.summary("Reply to the player")
 		.description(
-			"One reply per turn (`409 already_replied`). In `send` mode the reply goes \
-			 to the player after the guardrails: a mention, a request for secrets, \
+			"One reply per turn (`409 already_replied`). `409 category_first` in `send` \
+			 mode when the default mode is off and the ticket has no category yet. \
+			 In `send` mode the reply goes to the player after the guardrails: a mention, a request for secrets, \
 			 a promise of money, items or a refund, or a build page that isn't this ticket's keeps the reply as \
 			 an internal note and hands the ticket off (`409 guardrail`). A link off \
 			 the allowlist holds the reply for staff approval and answers `delivery: \
@@ -312,6 +314,7 @@ pub(super) async fn reply(
 		));
 	}
 	let mode = require_on(&settings, &held.ticket)?;
+	require_category(&settings, &held.ticket, mode)?;
 	let picked = match body.macro_id {
 		Some(macro_id) => Some(
 			SupportMacros::find_by_id(macro_id)

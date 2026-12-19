@@ -34,6 +34,7 @@ use crate::api::{
 			AgentCaller,
 			AgentTicketPath,
 			drafts::{self, Act},
+			require_category,
 			require_on,
 			turns::hold_turn
 		},
@@ -65,8 +66,8 @@ pub(super) fn add_doc(op: TransformOperation) -> TransformOperation {
 			 request. Allowed while gathering info. In shadow and draft modes the \
 			 requests wait with the turn's draft (`409 reply_first` until the turn has \
 			 one). On Discord the instructions go under the turn's reply, or on their \
-			 own when the turn ends without one. `409 turn_stale` when the turn no \
-			 longer holds the ticket."
+			 own when the turn ends without one. `409 category_first` as for a \
+			 reply. `409 turn_stale` when the turn no longer holds the ticket."
 		)
 		.tag("support-agent")
 }
@@ -129,6 +130,7 @@ pub(super) async fn add(
 	let txn = state.database.begin().await?;
 	let held = hold_turn(&txn, &settings, path.id, body.turn_id).await?;
 	let mode = require_on(&settings, &held.ticket)?;
+	require_category(&settings, &held.ticket, mode)?;
 	let (added, drafted) = match drafts::act(&txn, mode, &held.turn).await? {
 		Act::Now => (
 			apply(&txn, &held.ticket, &body.kinds, Some(caller.run_id)).await?,

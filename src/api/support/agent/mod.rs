@@ -243,6 +243,25 @@ pub(super) fn require_on(
 	}
 }
 
+/// Drafts pass, because staff read them before the player does.
+pub(super) fn require_category(
+	settings: &Settings,
+	ticket: &support_tickets::Model,
+	mode: AgentMode
+) -> SupportResult<()> {
+	if mode == AgentMode::Send
+		&& settings
+			.support_agent
+			.needs_category(ticket.category.as_deref())
+	{
+		return Err(SupportError::conflict(
+			"category_first",
+			"Set the ticket's category with update_ticket first, then try again"
+		));
+	}
+	Ok(())
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct AgentTicketPath {
 	pub(super) id: Uuid

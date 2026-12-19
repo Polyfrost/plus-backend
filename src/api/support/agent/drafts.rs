@@ -64,6 +64,7 @@ use crate::{
 				turns::{data_loss_after_delivery, live, lock_ticket},
 				update
 			},
+			contacts,
 			escalation::{self, Escalated},
 			events,
 			held,
@@ -241,14 +242,15 @@ pub(super) struct Delivered {
 }
 
 pub(super) async fn deliver(
+	state: &ApiState,
 	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
 	settings: &Settings,
 	ticket: support_tickets::Model,
 	draft: support_messages::Model,
 	content: &str,
 	actor: Option<i32>
 ) -> SupportResult<Delivered> {
+	let cipher = state.support_runtime.cipher()?;
 	let actions = draft
 		.draft_actions
 		.as_ref()
@@ -265,6 +267,24 @@ pub(super) async fn deliver(
 	active.draft_state = Set(Some(SupportDraftState::Sent));
 	active.created_at = Set(Utc::now().fixed_offset());
 	let message = active.update(db).await?;
+	let kinds: Vec<SupportRequestKind> = actions
+		.iter()
+		.filter(|action| {
+			action.get("kind").and_then(Value::as_str) == Some(requests::ACTION)
+		})
+		.filter_map(|action| serde_json::from_value(action.get("kinds")?.clone()).ok())
+		.flat_map(|kinds: Vec<SupportRequestKind>| kinds)
+		.collect();
+	let mut requested = Vec::new();
+	let mut files_ask = None;
+	if !kinds.is_empty() && ticket.status != SupportTicketStatus::Closed {
+		requested = requests::apply(db, &ticket, &kinds, draft.agent_run_id).await?;
+		if let Some(contact) = contacts::by_id(db, ticket.contact_id).await? {
+			files_ask =
+				ticket_requests::discord_ask(state, db, &ticket, &contact, &requested)
+					.await?;
+		}
+	}
 	let sent = deliver_held(db, cipher, ticket, message, Reply {
 		author_kind: SupportAuthorKind::Agent,
 		author_user_id: None,
@@ -275,12 +295,11 @@ pub(super) async fn deliver(
 		agent_run_id: draft.agent_run_id,
 		keep_status: false,
 		offers_fix: draft.offers_fix,
-		files_ask: None
+		files_ask
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();
 	let mut lines = Vec::new();
-	let mut requested = Vec::new();
 	let mut kicks = Vec::new();
 	let mut fire = Vec::new();
 	let mut joins = Vec::new();
@@ -304,16 +323,6 @@ pub(super) async fn deliver(
 				.await?;
 				ticket = applied.ticket;
 				lines.extend(applied.lines);
-			}
-			Some(requests::ACTION) => {
-				let kinds: Vec<SupportRequestKind> = action
-					.get("kinds")
-					.cloned()
-					.and_then(|kinds| serde_json::from_value(kinds).ok())
-					.unwrap_or_default();
-				requested.extend(
-					requests::apply(db, &ticket, &kinds, draft.agent_run_id).await?
-				);
 			}
 			Some(releases::WATCH_ADD) => kicks.extend(
 				releases::queued_watch(db, &ticket, action, draft.agent_run_id).await?
@@ -395,7 +404,7 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 		moved,
 		..
 	} = delivered;
-	ticket_requests::announce(state, &ticket, &requested).await;
+	ticket_requests::announce_in_game(state, &ticket, &requested).await;
 	after_reply(state, &sent).await;
 	releases::after_queued(state, &kicks, &joins).await;
 	issue_sync::fire_watches(state, &fire).await;
@@ -541,8 +550,8 @@ pub(super) async fn send(
 		Check::Clean => {
 			let message_id = draft.id;
 			let delivered = deliver(
+				&state,
 				&txn,
-				cipher,
 				&settings,
 				ticket,
 				draft,

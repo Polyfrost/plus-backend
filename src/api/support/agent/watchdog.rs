@@ -41,11 +41,14 @@ use crate::{
 			agent::{
 				handoff::{self, Handoff, Outcome, hand_off},
 				pacing,
+				requests,
 				triage::{Triage, covered_since, triage},
 				turns::{lock_ticket, paused}
 			},
 			alerts,
-			messages
+			contacts,
+			messages,
+			requests as ticket_requests
 		}
 	},
 	utils::encryption::MessageCipher
@@ -306,6 +309,17 @@ async fn timeout_one(
 	.await?
 	{
 		return Ok(None);
+	}
+	if let Some(turn) = SupportAgentTurns::find()
+		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
+		.filter(support_agent_turns::Column::EndedAt.is_null())
+		.filter(support_agent_turns::Column::Replied.eq(false))
+		.one(&txn)
+		.await?
+		&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
+	{
+		let added = requests::unannounced(&txn, &turn).await?;
+		ticket_requests::tell_discord(state, &txn, &ticket, &contact, &added).await?;
 	}
 	let outcome = hand_off(&txn, cipher, ticket, Handoff {
 		reason: "agent_timeout",

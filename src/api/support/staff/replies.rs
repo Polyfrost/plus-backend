@@ -714,11 +714,23 @@ fn discord_text(
 		Some(sealed) => cipher.decrypt(sealed)?,
 		None => String::new()
 	};
-	Ok(if !before.is_empty() && delivered.contains(before) {
-		delivered.replacen(before, after, 1)
-	} else {
-		after.to_owned()
-	})
+	Ok(edited_text(&delivered, before, after))
+}
+
+/// An agent's first reply is stored with its AI disclosure on top, but Discord
+/// gets that line from the card, so the delivered text can lack it.
+fn edited_text(delivered: &str, before: &str, after: &str) -> String {
+	if !before.is_empty() && delivered.contains(before) {
+		return delivered.replacen(before, after, 1);
+	}
+	if let Some((line, body)) = before.split_once("\n\n")
+		&& !body.is_empty()
+		&& delivered.starts_with(body)
+	{
+		let after = after.strip_prefix(line).unwrap_or(after).trim_start();
+		return delivered.replacen(body, after, 1);
+	}
+	after.to_owned()
 }
 
 async fn change_queued(
@@ -972,7 +984,7 @@ pub(super) async fn delete_message(
 mod tests {
 	use entities::sea_orm_active_enums::SupportTicketStatus;
 
-	use super::next_status;
+	use super::{edited_text, next_status};
 
 	#[test]
 	fn public_replies_wait_on_the_player_except_on_hold_and_solved() {
@@ -996,5 +1008,23 @@ mod tests {
 			next_status(SupportTicketStatus::Open, true),
 			SupportTicketStatus::Open
 		);
+	}
+
+	#[test]
+	fn edits_keep_the_file_instructions() {
+		let delivered = "send your log\n\nAttach latest.log here";
+		assert_eq!(
+			edited_text(delivered, "send your log", "send the log"),
+			"send the log\n\nAttach latest.log here"
+		);
+		assert_eq!(
+			edited_text(
+				delivered,
+				"Frost is an AI.\n\nsend your log",
+				"Frost is an AI.\n\nsend the log"
+			),
+			"send the log\n\nAttach latest.log here"
+		);
+		assert_eq!(edited_text("other", "a", "b"), "b");
 	}
 }
