@@ -60,6 +60,7 @@ use crate::{
 			discord,
 			events,
 			held::LINK_APPROVAL,
+			incidents,
 			macros::MacroActions,
 			messages,
 			persona,
@@ -933,7 +934,20 @@ pub(super) async fn put(
 		fanout::release_if_off(&state, ticket.id).await;
 	}
 	if category_before.is_none() && ticket.category.is_some() {
-		rules::spawn_for_first_message(&state, ticket.id);
+		rules::run_for_first_category(&state, ticket.id).await;
+		tokio::spawn({
+			let state = state.clone();
+			async move { incidents::recheck(&state, ticket.id, None).await }
+		});
+		let solved = tickets::by_id(&state.database, ticket.id)
+			.await?
+			.is_some_and(|now| now.status == SupportTicketStatus::Resolved);
+		if solved && ticket.status != SupportTicketStatus::Resolved {
+			return Err(SupportError::conflict(
+				"closed",
+				"A rule for this category solved the ticket, so don't reply"
+			));
+		}
 	}
 	Ok(Json(Updated {
 		status: ticket.status,
