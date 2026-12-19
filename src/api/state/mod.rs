@@ -50,6 +50,7 @@ pub(in crate::api) use self::{
 };
 use uuid::Uuid;
 
+use self::persistence::flush_playtime;
 use crate::{
 	api::{
 		api_tokens::ApiTokens,
@@ -65,6 +66,7 @@ use crate::{
 			bonuses::{self, BonusCatalog},
 			cosmetics::{CachedAssetInfo, Catalog, spawn_catalog_notifier},
 			oidc::{self, AuthorizationCode, OidcSigningKey},
+			websocket::sessions_closed,
 		},
 		v1::SyncStorage,
 		v1::party::PartyRuntime,
@@ -490,6 +492,15 @@ impl ApiState {
 			database,
 			catalog_updates,
 		}))
+	}
+
+	pub(super) async fn save_pending(&self) {
+		tokio::join!(
+			self.equipment_persist.flushed(|_| true),
+			self.particle_color_persist.flushed(|_| true),
+			flush_playtime(&self.database, &self.realtime.playtime),
+			sessions_closed(),
+		);
 	}
 
 	pub(super) async fn refresh_asset_cache(
