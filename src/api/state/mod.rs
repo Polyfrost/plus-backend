@@ -12,10 +12,11 @@ use std::{
 	fs,
 	net::IpAddr,
 	ops::Deref,
-	sync::Arc,
+	sync::{Arc, atomic::AtomicU64},
 	time::Duration,
 };
 
+use axum::body::Bytes;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use entities::prelude::*;
 use migrations::{Migrator, MigratorTrait};
@@ -62,7 +63,7 @@ use crate::{
 		v0::{
 			account::links::{self, DiscordOAuth},
 			bonuses::{self, BonusCatalog},
-			cosmetics::{CachedAssetInfo, CosmeticInfo, spawn_catalog_notifier},
+			cosmetics::{CachedAssetInfo, Catalog, spawn_catalog_notifier},
 			oidc::{self, AuthorizationCode, OidcSigningKey},
 		},
 		v1::SyncStorage,
@@ -229,7 +230,10 @@ pub(super) struct ApiStateInner {
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
 	/// `/cosmetics` results keyed by their filters. Dropped on catalog changes;
 	/// the TTL picks up purchase counts for popularity sorting.
-	pub(super) cosmetics_list: Cache<String, Arc<Vec<CosmeticInfo>>>,
+	pub(super) cosmetics_list: Cache<String, Bytes>,
+	pub(super) cosmetics_catalog: Cache<u64, Arc<Catalog>>,
+	/// Part of both keys, so that a load an edit overtook is never served.
+	pub(super) catalog_generation: AtomicU64,
 	pub(super) pricing_regions: RegionCache,
 	pub(super) social_settings_limit: RateLimiter<i32>,
 	pub(super) profile_edit_limit: RateLimiter<i32>,
@@ -457,6 +461,8 @@ impl ApiState {
 				.max_capacity(COSMETICS_LIST_ENTRIES)
 				.time_to_live(COSMETICS_LIST_TTL)
 				.build(),
+			cosmetics_catalog: Cache::builder().time_to_live(COSMETICS_LIST_TTL).build(),
+			catalog_generation: AtomicU64::default(),
 			pricing_regions: RegionCache::new(),
 			social_settings_limit: lockouts.limiter(
 				"social_settings",
