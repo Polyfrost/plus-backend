@@ -53,7 +53,7 @@ use crate::{
 		persona,
 		requests,
 		settings::{AgentMode, SupportSettings},
-		staff::replies::{DISCORD_ID, MESSAGE_DELETED, PART, part_of}
+		staff::replies::MESSAGE_DELETED
 	},
 	utils::encryption::MessageCipher
 };
@@ -254,16 +254,6 @@ pub(super) fn solved_row(ticket_id: Uuid) -> Value {
 
 pub(super) const SOLVED_BUTTONS: &str = "solved_buttons";
 
-fn discord_message_of<'a>(
-	row: &'a support_deliveries::Model,
-	message: &'a support_messages::Model
-) -> Option<&'a str> {
-	match part_of(row) {
-		Some(_) => row.payload.get(DISCORD_ID).and_then(Value::as_str),
-		None => message.discord_message_id.as_deref()
-	}
-}
-
 pub(super) async fn drop_older_solved_buttons(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
@@ -290,29 +280,17 @@ pub(super) async fn drop_older_solved_buttons(
 					.one(db)
 					.await?,
 				None => None
-			} && let Some(discord_message_id) = discord_message_of(&row, &message)
+			} && let Some(discord_message_id) = message.discord_message_id.as_deref()
 		{
-			let latest = match part_of(&row) {
-				Some(_) => None,
-				None =>
-					SupportDeliveries::find()
-						.filter(support_deliveries::Column::MessageId.eq(message.id))
-						.filter(
-							support_deliveries::Column::Kind
-								.eq(SupportDeliveryKind::Edit)
-						)
-						.filter(
-							support_deliveries::Column::Status
-								.ne(SupportDeliveryStatus::Failed)
-						)
-						.filter(Expr::cust(
-							"support_deliveries.payload->>'content' IS NOT NULL"
-						))
-						.order_by_desc(support_deliveries::Column::CreatedAt)
-						.one(db)
-						.await?,
-			}
-			.unwrap_or_else(|| row.clone());
+			let latest = SupportDeliveries::find()
+				.filter(support_deliveries::Column::MessageId.eq(message.id))
+				.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Edit))
+				.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed))
+				.filter(Expr::cust("support_deliveries.payload->>'content' IS NOT NULL"))
+				.order_by_desc(support_deliveries::Column::CreatedAt)
+				.one(db)
+				.await?
+				.unwrap_or_else(|| row.clone());
 			if let Some(content) = latest.payload.get("content").cloned() {
 				deliveries::enqueue(
 					db,
@@ -605,7 +583,7 @@ pub(super) async fn resend_missed(
 				content: &text,
 				components,
 				card,
-				extra: json!({ "resend": true, PART: row.payload.get(PART) })
+				extra: json!({ "resend": true })
 			})
 			.await?;
 			let mut active: support_deliveries::ActiveModel = row.into();

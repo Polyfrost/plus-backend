@@ -4,7 +4,7 @@ use axum::{
 	extract::{Path, State},
 	http::StatusCode
 };
-use chrono::{TimeDelta, Utc};
+use chrono::Utc;
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
@@ -28,13 +28,11 @@ use sea_orm::{
 	Condition,
 	ConnectionTrait,
 	EntityTrait,
-	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
 	Set,
-	TransactionTrait,
-	sea_query::Expr
+	TransactionTrait
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -92,63 +90,6 @@ use crate::{
 };
 
 pub(in crate::api) const MESSAGE_DELETED: &str = "message_deleted";
-const SPLIT_REPLY: &str = "split_reply";
-
-pub(in crate::api) const PART: &str = "part";
-pub(in crate::api) const DISCORD_ID: &str = "discord_message_id";
-const MAX_PARTS: usize = 6;
-const FENCE: &str = "```";
-
-/// Splits an agent reply into the chat messages a person would send: one per
-/// line, blank lines dropped, a code block kept whole. A reply that would need
-/// more than [`MAX_PARTS`] messages stays one message.
-pub(in crate::api) fn reply_parts(content: &str) -> Vec<String> {
-	let mut parts = Vec::new();
-	let mut block: Option<(String, usize)> = None;
-	for line in content.lines() {
-		let (run, info) = fence(line);
-		match &mut block {
-			Some((code, open)) => {
-				code.push('\n');
-				code.push_str(line);
-				if run >= *open && info.trim().is_empty() {
-					parts.extend(block.take().map(|(code, _)| code));
-				}
-			}
-			None if run > 0 => block = Some((line.to_owned(), run)),
-			None if line.trim().is_empty() => {}
-			None => parts.push(line.trim_end().to_owned())
-		}
-	}
-	parts.extend(block.map(|(code, _)| code));
-	if parts.len() > 1 && parts.len() <= MAX_PARTS {
-		parts
-	} else {
-		vec![content.to_owned()]
-	}
-}
-
-/// The length of the backtick run that opens or closes a code block on `line`,
-/// or 0, and the text after it. A fence's info string can't hold a backtick.
-fn fence(line: &str) -> (usize, &str) {
-	let trimmed = line.trim_start();
-	let rest = trimmed.trim_start_matches('`');
-	let run = trimmed.len() - rest.len();
-	if run >= FENCE.len() && !rest.contains('`') {
-		(run, rest)
-	} else {
-		(0, rest)
-	}
-}
-
-fn typing_gap(part: &str) -> TimeDelta {
-	let chars = i64::try_from(part.chars().count()).unwrap_or(i64::MAX);
-	TimeDelta::milliseconds(800 + 35 * chars.min(1_000)).min(TimeDelta::seconds(4))
-}
-
-pub(in crate::api) fn part_of(delivery: &support_deliveries::Model) -> Option<u64> {
-	delivery.payload.get(PART).and_then(Value::as_u64)
-}
 
 pub(in crate::api) struct Reply<'a> {
 	pub(in crate::api) author_kind: SupportAuthorKind,
@@ -298,57 +239,22 @@ async fn deliver_reply(
 	let discord_delivery = match discord::route(db, &ticket, &contact).await? {
 		Some(route) => {
 			let text = if disclose { reply.content } else { content.as_str() };
-			let parts = if agent && !message.internal {
-				reply_parts(text)
-			} else {
-				vec![text.to_owned()]
-			};
-			let split = parts.len() > 1;
-			let last = parts.len() - 1;
-			let buttons = solved_buttons(&ticket, &message);
-			let solved = buttons.as_array().is_some_and(|rows| !rows.is_empty());
-			let mut due = Utc::now();
-			let mut first = None;
-			for (index, part) in parts.iter().enumerate() {
-				let ends = index == last;
-				let mut extra = json!({});
-				extra[discord::SOLVED_BUTTONS] = json!(solved && ends);
-				if split {
-					extra[PART] = json!(index);
-				}
-				let id = discord::say(db, cipher, &route.discord_user_id, Say {
-					message_id: Some(message.id),
-					components: if ends { buttons.clone() } else { json!([]) },
-					card: if index == 0 {
-						card.clone()
-					} else {
-						Card {
-							name: None,
-							label: None,
-							..card.clone()
-						}
-					},
-					extra,
-					..Say::text(Some(ticket.id), part)
-				})
-				.await?;
-				if index > 0 {
-					due += typing_gap(part);
-					SupportDeliveries::update_many()
-						.col_expr(
-							support_deliveries::Column::NextAttemptAt,
-							Expr::value(due.fixed_offset())
-						)
-						.filter(support_deliveries::Column::Id.eq(id))
-						.exec(db)
-						.await?;
-				}
-				if solved && ends {
-					discord::drop_older_solved_buttons(db, ticket.id, id).await?;
-				}
-				first.get_or_insert(id);
+			let components = solved_buttons(&ticket, &message);
+			let solved = components.as_array().is_some_and(|rows| !rows.is_empty());
+			let mut extra = json!({});
+			extra[discord::SOLVED_BUTTONS] = json!(solved);
+			let delivery = discord::say(db, cipher, &route.discord_user_id, Say {
+				message_id: Some(message.id),
+				components,
+				card,
+				extra,
+				..Say::text(Some(ticket.id), text)
+			})
+			.await?;
+			if solved {
+				discord::drop_older_solved_buttons(db, ticket.id, delivery).await?;
 			}
-			first
+			Some(delivery)
 		}
 		None => None
 	};
@@ -718,9 +624,7 @@ pub(super) fn edit_doc(op: TransformOperation) -> TransformOperation {
 			"Your own replies and notes can be edited at any time; others' need \
 			 `ADMINISTRATOR`. The edit is pushed to Discord and in game; if Discord \
 			 can't be updated, the ticket gets a `discord_update_failed` event. A reply \
-			 still waiting to go out on Discord goes out with the new text. `409 \
-			 split_reply` when the reply went out as several Discord messages: delete \
-			 it and send a new one instead."
+			 still waiting to go out on Discord goes out with the new text."
 		)
 		.tag("support")
 }
@@ -736,8 +640,8 @@ pub(super) fn delete_doc(op: TransformOperation) -> TransformOperation {
 			 agent draft or an agent reply held for link approval discards it: it never \
 			 goes out, the actions waiting with it are dropped, its open link approvals \
 			 are cancelled, and the ticket gets an `agent_draft` `discarded` event (for \
-			 a draft) and a `link_approval` `dropped` event with reason `discarded` \
-			 (for a held reply)."
+			 a draft) and a `link_approval` `dropped` event with reason `discarded` (for \
+			 a held reply)."
 		)
 		.tag("support")
 }
@@ -782,55 +686,10 @@ async fn original_delivery(
 		.filter(support_deliveries::Column::MessageId.eq(message_id))
 		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
 		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
-		.filter(Expr::cust("COALESCE(payload->>'part', '0') = '0'"))
 		.order_by_desc(support_deliveries::Column::CreatedAt)
 		.limit(1)
 		.one(db)
 		.await?)
-}
-
-async fn is_split(db: &impl ConnectionTrait, message_id: i64) -> SupportResult<bool> {
-	Ok(SupportDeliveries::find()
-		.filter(support_deliveries::Column::MessageId.eq(message_id))
-		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
-		.filter(Expr::cust("payload->>'part' IS NOT NULL"))
-		.count(db)
-		.await?
-		> 0)
-}
-
-async fn delete_later_parts(
-	db: &impl ConnectionTrait,
-	message: &support_messages::Model
-) -> SupportResult<bool> {
-	let sent = SupportDeliveries::find()
-		.filter(support_deliveries::Column::MessageId.eq(message.id))
-		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
-		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
-		.all(db)
-		.await?;
-	let mut pushed = false;
-	for part in sent
-		.iter()
-		.filter(|row| part_of(row).is_some_and(|part| part > 0))
-	{
-		let Some(discord_message_id) =
-			part.payload.get(DISCORD_ID).and_then(Value::as_str)
-		else {
-			continue;
-		};
-		deliveries::enqueue(
-			db,
-			part.discord_user_id.as_deref(),
-			SupportDeliveryKind::Delete,
-			json!({ DISCORD_ID: discord_message_id }),
-			Some(message.ticket_id),
-			Some(message.id)
-		)
-		.await?;
-		pushed = true;
-	}
-	Ok(pushed)
 }
 
 fn live_components(delivery: &support_deliveries::Model) -> Value {
@@ -927,13 +786,12 @@ async fn push_discord_change(
 	if message.internal {
 		return Ok(false);
 	}
-	let parts = change == Change::Delete && delete_later_parts(db, message).await?;
-	change_queued(db, cipher, message, change, before, after).await?;
 	let Some(discord_message_id) = message.discord_message_id.as_deref() else {
-		return Ok(parts);
+		change_queued(db, cipher, message, change, before, after).await?;
+		return Ok(false);
 	};
 	let Some(delivery) = original_delivery(db, message.id).await? else {
-		return Ok(parts);
+		return Ok(false);
 	};
 	let (kind, payload) = match change {
 		Change::Edit => (
@@ -983,13 +841,6 @@ async fn change_message(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	may_change(staff, access, &message, change)?;
-	if change == Change::Edit && is_split(&txn, message.id).await? {
-		return Err(SupportError::conflict(
-			SPLIT_REPLY,
-			"This reply went out as several Discord messages and can't be edited. \
-			 Delete it and send a new one."
-		));
-	}
 	let discarded = change == Change::Delete
 		&& held::discard(&txn, &ticket, &message, Some(staff.user.id)).await?;
 	let before = cipher.decrypt(&message.content)?;
@@ -1113,139 +964,9 @@ pub(super) async fn delete_message(
 
 #[cfg(test)]
 mod tests {
-	use chrono::TimeDelta;
-	use entities::{
-		prelude::*,
-		sea_orm_active_enums::{
-			SupportAuthorKind,
-			SupportDeliveryKind,
-			SupportTicketStatus
-		},
-		support_deliveries
-	};
-	use migrations::{Migrator, MigratorTrait};
-	use sea_orm::{
-		ColumnTrait,
-		ConnectionTrait,
-		Database,
-		EntityTrait,
-		QueryFilter,
-		QueryOrder
-	};
-	use serde_json::json;
-	use uuid::Uuid;
+	use entities::sea_orm_active_enums::SupportTicketStatus;
 
-	use super::{Reply, next_status, reply_parts, send_reply, typing_gap};
-	use crate::{api::support::discord, utils::encryption::MessageCipher};
-
-	#[tokio::test]
-	async fn a_new_fix_offer_takes_the_buttons_off_a_split_replys_last_part() {
-		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
-			return;
-		};
-		let db = Database::connect(url).await.expect("test step");
-		Migrator::up(&db, None).await.expect("test step");
-		let cipher = MessageCipher::from_config(
-			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-			"a"
-		)
-		.expect("test step")
-		.expect("test step");
-		let contact = Uuid::new_v4();
-		let id = Uuid::new_v4();
-		db.execute_unprepared(&format!(
-			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
-			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status, \
-			 assignment, ai_disclosed) VALUES ('{id}', '{contact}', 'discord', 'open', \
-			 'agent', true); INSERT INTO support_messages (ticket_id, author_kind, \
-			 channel, content) VALUES ('{id}', 'contact', 'discord', '')"
-		))
-		.await
-		.expect("test step");
-		let offer = async |content: &str| {
-			let ticket = SupportTickets::find_by_id(id)
-				.one(&db)
-				.await
-				.expect("test step")
-				.expect("test step");
-			send_reply(&db, &cipher, ticket, Reply {
-				author_kind: SupportAuthorKind::Agent,
-				author_user_id: None,
-				card: None,
-				content,
-				macro_id: None,
-				article_id: None,
-				agent_run_id: None,
-				keep_status: false,
-				offers_fix: true
-			})
-			.await
-			.expect("test step")
-		};
-		let deliveries = async |kind: SupportDeliveryKind| {
-			SupportDeliveries::find()
-				.filter(support_deliveries::Column::TicketId.eq(id))
-				.filter(support_deliveries::Column::Kind.eq(kind))
-				.order_by_asc(support_deliveries::Column::NextAttemptAt)
-				.all(&db)
-				.await
-				.expect("test step")
-		};
-
-		let split = offer("try this\nthen restart").await;
-		let parts = deliveries(SupportDeliveryKind::Deliver).await;
-		assert_eq!(parts.len(), 2);
-		assert_eq!(parts[0].payload[discord::SOLVED_BUTTONS], json!(false));
-		assert_eq!(parts[1].payload[discord::SOLVED_BUTTONS], json!(true));
-		assert!(parts[0].payload["card"]["name"].is_string());
-		assert!(parts[1].payload["card"]["name"].is_null());
-
-		db.execute_unprepared(&format!(
-			"UPDATE support_deliveries SET status = 'sent', payload = payload || \
-			 jsonb_build_object('discord_message_id', '{contact}-' || \
-			 (payload->>'part')) WHERE ticket_id = '{id}'; UPDATE support_messages SET \
-			 discord_message_id = '{contact}-0' WHERE id = {}",
-			split.message.id
-		))
-		.await
-		.expect("test step");
-		offer("or this").await;
-		let edits = deliveries(SupportDeliveryKind::Edit).await;
-		assert_eq!(edits.len(), 1);
-		assert_eq!(
-			edits[0].payload["discord_message_id"],
-			json!(format!("{contact}-1"))
-		);
-		assert_eq!(edits[0].payload["content"], parts[1].payload["content"]);
-		assert_eq!(edits[0].payload["components"], json!([]));
-	}
-
-	#[test]
-	fn replies_split_by_line_and_keep_code_blocks_whole() {
-		assert_eq!(
-			reply_parts("hey\n\ntry this:\n```\na\n\nb\n```\nthen restart"),
-			["hey", "try this:", "```\na\n\nb\n```", "then restart"]
-		);
-		assert_eq!(reply_parts("one line"), ["one line"]);
-		assert_eq!(reply_parts("run `a```b` now\nok"), [
-			"run `a```b` now",
-			"ok"
-		]);
-		assert_eq!(reply_parts("see:\n````\n```\nx\n````\nok"), [
-			"see:",
-			"````\n```\nx\n````",
-			"ok"
-		]);
-		let long = "a\nb\nc\nd\ne\nf\ng";
-		assert_eq!(reply_parts(long), [long]);
-		assert_eq!(reply_parts("a\nb\nc\nd\ne\nf").len(), 6);
-	}
-
-	#[test]
-	fn typing_gaps_grow_with_length_and_stop_at_four_seconds() {
-		assert_eq!(typing_gap("hi"), TimeDelta::milliseconds(870));
-		assert_eq!(typing_gap(&"x".repeat(500)), TimeDelta::seconds(4));
-	}
+	use super::next_status;
 
 	#[test]
 	fn public_replies_wait_on_the_player_except_on_hold_and_solved() {

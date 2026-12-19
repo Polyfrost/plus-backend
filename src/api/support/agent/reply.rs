@@ -118,11 +118,7 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 `{{player}}` in `content` becomes the player's name. `offers_fix` marks a \
 			 reply that gives the player a fix or a step that should solve the problem; \
 			 on Discord it carries the It's fixed and I fixed it myself buttons. Leave \
-			 it false for questions and requests. In a Discord DM a reply of two to six \
-			 lines goes out as one Discord message per line, spaced like typing (blank \
-			 lines dropped, a code block kept whole, the persona name on the first, the \
-			 buttons on the last). It's still one reply: one stored message, one hold \
-			 or draft, and one message in game. `macro_resolve: true` with a `macro_id` \
+			 it false for questions and requests. `macro_resolve: true` with a `macro_id` \
 			 whose only action is resolving resolves the ticket with the macro's \
 			 resolution in the same write as the reply (`macro_resolve: applied`). A \
 			 held reply or a draft carries the resolve and applies it only once it goes \
