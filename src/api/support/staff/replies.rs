@@ -691,15 +691,26 @@ fn may_change(
 	}
 }
 
-fn live_components(delivery: &support_deliveries::Model) -> Value {
-	if delivery.payload.get(discord::SOLVED_BUTTONS) == Some(&json!(false)) {
+fn live_components(payload: &Value) -> Value {
+	if payload.get(discord::SOLVED_BUTTONS) == Some(&json!(false)) {
 		return json!([]);
 	}
-	delivery
-		.payload
+	payload
 		.get("components")
 		.cloned()
 		.unwrap_or_else(|| json!([]))
+}
+
+fn solved_components(row: &support_deliveries::Model) -> Option<Value> {
+	(row.payload.get(discord::SOLVED_BUTTONS) == Some(&json!(true)))
+		.then(|| live_components(&row.payload))
+}
+
+fn place_solved_buttons(payload: &mut Value, buttons: Option<&Value>, last: bool) {
+	if let Some(buttons) = buttons {
+		payload["components"] = if last { buttons.clone() } else { json!([]) };
+		payload[discord::SOLVED_BUTTONS] = json!(last);
+	}
 }
 
 fn discord_text(
@@ -759,8 +770,8 @@ async fn drop_delivery(
 	Ok(())
 }
 
-/// Which pieces go when a message needs fewer of them. Buttons and files can't
-/// move to another piece, so the ones without any go first.
+/// Which pieces go when a message needs fewer of them. Files and most buttons
+/// can't move to another piece, so the ones without any go first.
 fn spare_pieces(bare: &[bool], spare: usize) -> Vec<usize> {
 	let mut order: Vec<usize> = (0..bare.len()).collect();
 	order.sort_by_key(|&index| !bare[index]);
@@ -815,7 +826,14 @@ async fn push_discord_change(
 	let (missed, live): (Vec<_>, Vec<_>) = rows
 		.into_iter()
 		.partition(|row| row.status == SupportDeliveryStatus::Failed);
+	let mut buttons = live.iter().find_map(solved_components);
 	for row in missed {
+		// The pieces that are left show the whole edited text between them.
+		if !live.is_empty() && Card::from_value(row.payload.get(CARD)).files.is_empty() {
+			buttons = buttons.or_else(|| solved_components(&row));
+			drop_delivery(db, message, row).await?;
+			continue;
+		}
 		let mut payload = row.payload.clone();
 		payload["content"] = json!(sealed);
 		let mut active: support_deliveries::ActiveModel = row.into();
@@ -826,7 +844,8 @@ async fn push_discord_change(
 	let bare = live
 		.iter()
 		.map(|row| {
-			let rows = open_delivery_components(cipher, Some(&live_components(row)))?;
+			let rows =
+				open_delivery_components(cipher, Some(&live_components(&row.payload)))?;
 			Ok(rows.as_array().is_none_or(Vec::is_empty)
 				&& Card::from_value(row.payload.get(CARD)).files.is_empty())
 		})
@@ -846,6 +865,7 @@ async fn push_discord_change(
 		let mut payload = row.payload.clone();
 		payload["content"] = json!(sealed);
 		payload[CARD] = piece.to_value();
+		place_solved_buttons(&mut payload, buttons.as_ref(), piece.part + 1 == parts);
 		if row.status == SupportDeliveryStatus::Sent
 			&& let Some(discord_message_id) = discord::sent_as(&row, message)
 		{
@@ -856,7 +876,7 @@ async fn push_discord_change(
 				json!({
 					"discord_message_id": discord_message_id,
 					"content": sealed,
-					"components": live_components(&row),
+					"components": live_components(&payload),
 					"card": payload[CARD],
 				}),
 				Some(message.ticket_id),
@@ -877,11 +897,14 @@ async fn push_discord_change(
 			files: Vec::new(),
 			..card.clone()
 		};
+		let mut payload =
+			json!({ "content": sealed, "components": [], "card": piece.to_value() });
+		place_solved_buttons(&mut payload, buttons.as_ref(), part + 1 == parts);
 		deliveries::enqueue(
 			db,
 			discord_user_id.as_deref(),
 			SupportDeliveryKind::Deliver,
-			json!({ "content": sealed, "components": [], "card": piece.to_value() }),
+			payload,
 			Some(message.ticket_id),
 			Some(message.id)
 		)
@@ -1137,6 +1160,19 @@ mod tests {
 			.expect("test step")
 		}
 
+		async fn edit(&self, sent: &SentReply, before: &str, after: &str) {
+			push_discord_change(
+				&self.db,
+				&self.cipher,
+				&sent.message,
+				Change::Edit,
+				before,
+				after
+			)
+			.await
+			.expect("test step");
+		}
+
 		async fn resend(&self) {
 			let contact = SupportContacts::find_by_id(self.contact)
 				.one(&self.db)
@@ -1202,16 +1238,7 @@ mod tests {
 			setup.ack(row, &format!("{}-{index}", setup.contact)).await;
 		}
 
-		push_discord_change(
-			&setup.db,
-			&setup.cipher,
-			&sent.message,
-			Change::Edit,
-			before,
-			"try that\nthen tell me"
-		)
-		.await
-		.expect("test step");
+		setup.edit(&sent, before, "try that\nthen tell me").await;
 		let edits = setup.rows(SupportDeliveryKind::Edit).await;
 		let edited: Vec<(String, &str)> = edits
 			.iter()
@@ -1236,6 +1263,30 @@ mod tests {
 		assert_eq!(edits[2].payload["discord_message_id"], json!(id(2)));
 		assert_eq!(setup.shown(&edits[2]), "then tell me");
 		assert!(!setup.has_buttons(&edits[2]));
+	}
+
+	#[tokio::test]
+	async fn buttons_move_to_the_last_message_when_an_edit_adds_lines() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("try this").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert!(setup.has_buttons(&rows[0]));
+		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
+		setup
+			.edit(&sent, "try this", "try that\nthen restart")
+			.await;
+
+		let edits = setup.rows(SupportDeliveryKind::Edit).await;
+		assert_eq!(setup.shown(&edits[0]), "try that");
+		assert!(!setup.has_buttons(&edits[0]));
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows.len(), 2);
+		assert!(!setup.has_buttons(&rows[0]));
+		assert_eq!(setup.shown(&rows[1]), "then restart");
+		assert!(setup.has_buttons(&rows[1]));
+		assert_eq!(rows[1].payload["solved_buttons"], json!(true));
 	}
 
 	#[tokio::test]
@@ -1283,6 +1334,26 @@ mod tests {
 		assert!(setup.shown(&rows[2]).ends_with("one"));
 		assert_eq!(setup.shown(&rows[3]), "two");
 		assert!(setup.has_buttons(&rows[3]));
+	}
+
+	#[tokio::test]
+	async fn an_edit_replaces_the_lines_that_never_arrived() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo\nthree").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
+		fail_pending_pieces(&setup.db, sent.message.id)
+			.await
+			.expect("test step");
+		setup.edit(&sent, "one\ntwo\nthree", "only this").await;
+		let edits = setup.rows(SupportDeliveryKind::Edit).await;
+		assert_eq!(edits.len(), 1);
+		assert_eq!(setup.shown(&edits[0]), "only this");
+		assert!(setup.has_buttons(&edits[0]));
+		setup.resend().await;
+		assert_eq!(setup.rows(SupportDeliveryKind::Deliver).await.len(), 3);
 	}
 
 	#[tokio::test]
