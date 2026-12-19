@@ -150,14 +150,8 @@ impl FilingGuard {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.insert(id)
-			.then_some(Self(id))
-	}
-
-	fn busy(id: Uuid) -> bool {
-		FILING
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.contains(&id)
+			// Built only on success: dropping a guard here would lock `FILING` again.
+			.then(|| Self(id))
 	}
 }
 
@@ -834,9 +828,12 @@ async fn edit_fields(
 	if issue.state != SupportIssueState::Draft {
 		return Err(not_draft().into());
 	}
-	if issue.draft_reason.is_none() || FilingGuard::busy(issue.id) {
+	if issue.draft_reason.is_none() {
 		return Err(filing_now().into());
 	}
+	let Some(_guard) = FilingGuard::take(issue.id) else {
+		return Err(filing_now().into());
+	};
 	let db = &state.database;
 	for ticket in linked_tickets(db, issue.id).await? {
 		staff.require(db, &ticket, Need::Manage).await?;
@@ -1022,12 +1019,29 @@ pub(super) async fn file_draft(
 	Ok(Json(row(&state, &staff, filed).await?))
 }
 
+fn finished(ticket: &support_tickets::Model) -> bool {
+	matches!(
+		ticket.status,
+		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
+	)
+}
+
+fn may_retry(ticket: &support_tickets::Model, agent_draft: bool) -> bool {
+	!finished(ticket)
+		&& (!agent_draft
+			|| (ticket.assignment == Some(SupportAssignment::Agent)
+				&& ticket
+					.agent_paused_until
+					.is_none_or(|until| until <= Utc::now())))
+}
+
 fn waits_for_filing(ticket: &support_tickets::Model, agent_draft: bool) -> bool {
-	ticket.status == SupportTicketStatus::OnHold
-		&& (!agent_draft || ticket.assignment == Some(SupportAssignment::Agent))
+	may_retry(ticket, agent_draft)
+		&& ticket.status == SupportTicketStatus::OnHold
 		&& ticket.snoozed_until.is_none()
 		&& ticket.snooze_release.is_none()
 		&& ticket.incident_id.is_none()
+		&& ticket.escalated_at.is_none()
 }
 
 pub(in crate::api::support) async fn retry_filings(
@@ -1046,11 +1060,11 @@ pub(in crate::api::support) async fn retry_filings(
 		.limit(RETRY_BATCH)
 		.all(db)
 		.await?;
-	let settings = state.settings.get();
-	let cap = u64::from(settings.support.issues.daily_cap);
 	for issue in due {
-		let expired = now - issue.created_at >= issue_sync::RETRY_FOR;
-		let next = (!expired).then(|| now + LATER);
+		let tickets = linked_tickets(db, issue.id).await?;
+		let over = now - issue.created_at >= issue_sync::RETRY_FOR
+			|| tickets.iter().all(finished);
+		let next = (!over).then(|| now + LATER);
 		// Matching the old time leaves a draft alone that staff just tried to file.
 		let claimed = SupportIssues::update_many()
 			.col_expr(support_issues::Column::RetryAt, Expr::value(next))
@@ -1059,13 +1073,18 @@ pub(in crate::api::support) async fn retry_filings(
 			.exec(db)
 			.await?
 			.rows_affected;
-		if claimed == 0 || expired {
+		if claimed == 0 || over {
 			continue;
 		}
-		if issue.created_by.is_none()
+		let agent_draft = issue.created_by.is_none();
+		if !tickets.iter().any(|ticket| may_retry(ticket, agent_draft)) {
+			continue;
+		}
+		let settings = state.settings.get();
+		let cap = u64::from(settings.support.issues.daily_cap);
+		if agent_draft
 			&& (settings.support_agent.issue_mode(issue.project_id) != AgentMode::Send
-				|| linked_tickets(db, issue.id)
-					.await?
+				|| tickets
 					.iter()
 					.any(|ticket| ticket_mode(&settings, ticket) != AgentMode::Send)
 				|| filed_today(db, &issue.repo).await? >= cap)
@@ -1074,6 +1093,8 @@ pub(in crate::api::support) async fn retry_filings(
 		}
 		if let Err(error) = file_saved(state, issue.id, None).await {
 			tracing::warn!(%error, issue_id = %issue.id, "retrying a GitHub filing failed");
+			// During an outage every draft would wait for its own timeout.
+			break;
 		}
 	}
 	Ok(())
@@ -1239,9 +1260,9 @@ pub(super) async fn discard(
 	Path(path): Path<IssuePath>
 ) -> SupportResult<StatusCode> {
 	let cipher = state.support_runtime.cipher()?;
-	if FilingGuard::busy(path.id) {
+	let Some(_guard) = FilingGuard::take(path.id) else {
 		return Err(filing_now());
-	}
+	};
 	let me = staff.user.id;
 	let txn = state.database.begin().await?;
 	let issue = SupportIssues::find_by_id(path.id)
@@ -1577,7 +1598,20 @@ pub(super) async fn unlink(
 
 #[cfg(test)]
 mod tests {
-	use super::{DUPLICATE_AT, SIMILAR_AT, similarity, words};
+	use uuid::Uuid;
+
+	use super::{DUPLICATE_AT, FilingGuard, SIMILAR_AT, similarity, words};
+
+	#[test]
+	fn a_draft_is_filed_once_at_a_time() {
+		let id = Uuid::now_v7();
+		let guard = FilingGuard::take(id);
+		assert!(guard.is_some());
+		assert!(FilingGuard::take(id).is_none());
+		assert!(FilingGuard::take(id).is_none());
+		drop(guard);
+		assert!(FilingGuard::take(id).is_some());
+	}
 
 	#[test]
 	fn titles_match_on_shared_words() {

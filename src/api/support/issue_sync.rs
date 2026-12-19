@@ -1918,11 +1918,11 @@ pub(in crate::api) fn spawn_issue_sync(state: ApiState) {
 			if let Err(error) = sweep_crashed_filings(&state).await {
 				tracing::warn!(%error, "the crashed issue filing sweep failed");
 			}
-			if let Err(error) = retry_filings(&state).await {
-				tracing::warn!(%error, "retrying the failed GitHub filings failed");
-			}
 			if let Err(error) = sweep_unfiled(&state).await {
 				tracing::warn!(%error, "the unfiled issue check failed");
+			}
+			if let Err(error) = retry_filings(&state).await {
+				tracing::warn!(%error, "retrying the failed GitHub filings failed");
 			}
 			if let Err(error) = issue_edits::retry_due(&state).await {
 				tracing::warn!(%error, "the GitHub issue edit retry failed");
