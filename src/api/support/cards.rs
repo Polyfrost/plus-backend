@@ -68,7 +68,10 @@ pub(super) struct Card {
 	pub(super) files: Vec<CardFile>,
 	/// Sent as a normal message. Discord can't turn a card into one or back, so
 	/// edits follow what the message was sent as.
-	pub(super) plain: bool
+	pub(super) plain: bool,
+	/// Which piece of the text a plain message shows. Text over Discord's limit
+	/// goes out as several messages, each stored with the whole text.
+	pub(super) part: usize
 }
 
 impl Card {
@@ -112,8 +115,8 @@ impl Card {
 		self
 	}
 
-	pub(super) fn fits_plain(&self, body: &str) -> bool {
-		self.compose(body).chars().count() <= PLAIN_LIMIT
+	pub(super) fn parts(&self, body: &str) -> usize {
+		pieces(&self.compose(body)).len()
 	}
 
 	fn compose(&self, body: &str) -> String {
@@ -156,6 +159,9 @@ impl Card {
 		if self.plain {
 			card["plain"] = json!(true);
 		}
+		if self.part > 0 {
+			card["part"] = json!(self.part);
+		}
 		if let Some(number) = self.number {
 			card["number"] = json!(number);
 		}
@@ -189,6 +195,11 @@ impl Card {
 			category: text("category"),
 			previous: value.get("previous").and_then(Value::as_i64),
 			plain: value.get("plain").and_then(Value::as_bool) == Some(true),
+			part: value
+				.get("part")
+				.and_then(Value::as_u64)
+				.and_then(|part| usize::try_from(part).ok())
+				.unwrap_or(0),
 			files: value
 				.get("files")
 				.and_then(Value::as_array)
@@ -270,10 +281,29 @@ pub(super) fn replace(card: &Card, body: &str, rows: &Value) -> BotReply {
 	}
 }
 
-// shortcut: an edit that grows past 2,000 characters is cut, send the rest as a
-// second message if staff run into it.
+// shortcut: a code block that crosses the limit loses its fence in the next
+// message, close and reopen it if staff paste long ones.
+fn pieces(text: &str) -> Vec<&str> {
+	let mut pieces = Vec::new();
+	let mut rest = text;
+	while let Some((end, _)) = rest.char_indices().nth(PLAIN_LIMIT) {
+		let head = &rest[..end];
+		let at = ['\n', ' ']
+			.into_iter()
+			.find_map(|gap| head.rfind(gap).filter(|at| *at >= end / 2));
+		pieces.push(&rest[..at.unwrap_or(end)]);
+		rest = &rest[at.map_or(end, |at| at + 1)..];
+	}
+	pieces.push(rest);
+	pieces
+}
+
 pub(super) fn plain(card: &Card, body: &str) -> String {
-	fit(&card.compose(body), PLAIN_LIMIT)
+	pieces(&card.compose(body))
+		.get(card.part)
+		.copied()
+		.unwrap_or_default()
+		.to_owned()
 }
 
 pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
@@ -341,7 +371,7 @@ pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-	use super::{Card, plain};
+	use super::{Card, PLAIN_LIMIT, plain};
 
 	#[test]
 	fn plain_messages_keep_the_text_and_who_wrote_it() {
@@ -365,14 +395,55 @@ mod tests {
 	}
 
 	#[test]
-	fn plain_survives_storage_and_long_text_stays_a_card() {
+	fn plain_and_part_survive_storage() {
 		let card = Card {
 			plain: true,
+			part: 2,
 			..Card::system()
 		};
-		assert!(Card::from_value(Some(&card.to_value())).plain);
+		let stored = Card::from_value(Some(&card.to_value()));
+		assert!(stored.plain);
+		assert_eq!(stored.part, 2);
 		assert!(!Card::from_value(Some(&Card::system().to_value())).plain);
-		assert!(card.fits_plain(&"a".repeat(2000)));
-		assert!(!card.fits_plain(&"a".repeat(2001)));
+	}
+
+	#[test]
+	fn long_text_splits_at_lines_then_words_and_loses_nothing() {
+		let card = Card::staff("Sam");
+		let split = |body: &str| -> Vec<String> {
+			(0..card.parts(body))
+				.map(|part| {
+					plain(
+						&Card {
+							part,
+							..card.clone()
+						},
+						body
+					)
+				})
+				.collect()
+		};
+		assert_eq!(split("Hello").len(), 1);
+
+		let lines = vec!["é".repeat(99); 39].join("\n");
+		let pieces = split(&lines);
+		assert_eq!(pieces.len(), 2);
+		assert_eq!(
+			pieces.join("\n"),
+			format!("**Sam** · Polyfrost team\n{lines}")
+		);
+
+		let words = vec!["word"; 700].join(" ");
+		let pieces = split(&words);
+		assert_eq!(pieces.len(), 2);
+		assert!(pieces[0].ends_with("word") && pieces[1].starts_with("word"));
+
+		let pieces = split(&"a".repeat(4000));
+		assert_eq!(pieces.len(), 3);
+		assert!(
+			pieces
+				.iter()
+				.all(|piece| piece.chars().count() <= PLAIN_LIMIT)
+		);
 	}
 }

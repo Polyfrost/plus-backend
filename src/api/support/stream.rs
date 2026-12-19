@@ -675,7 +675,7 @@ async fn sent(
 	active.status = Set(SupportDeliveryStatus::Sent);
 	active.acked_at = Set(Some(now));
 	active.last_error = Set(None);
-	if payload.get(switcher::SWITCHER).and_then(Value::as_bool) == Some(true)
+	if kind == SupportDeliveryKind::Deliver
 		&& let Some(discord_message_id) = ack.discord_message_id.as_deref()
 	{
 		let mut kept = payload.clone();

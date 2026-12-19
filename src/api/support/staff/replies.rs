@@ -679,20 +679,6 @@ fn may_change(
 	}
 }
 
-async fn original_delivery(
-	db: &impl ConnectionTrait,
-	message_id: i64
-) -> SupportResult<Option<support_deliveries::Model>> {
-	Ok(SupportDeliveries::find()
-		.filter(support_deliveries::Column::MessageId.eq(message_id))
-		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
-		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
-		.order_by_desc(support_deliveries::Column::CreatedAt)
-		.limit(1)
-		.one(db)
-		.await?)
-}
-
 fn live_components(delivery: &support_deliveries::Model) -> Value {
 	if delivery.payload.get(discord::SOLVED_BUTTONS) == Some(&json!(false)) {
 		return json!([]);
@@ -733,63 +719,31 @@ fn edited_text(delivered: &str, before: &str, after: &str) -> String {
 	after.to_owned()
 }
 
-async fn change_queued(
+async fn drop_delivery(
 	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
 	message: &support_messages::Model,
-	change: Change,
-	before: &str,
-	after: &str
+	row: support_deliveries::Model
 ) -> SupportResult<()> {
-	let queued = SupportDeliveries::find()
-		.filter(support_deliveries::Column::MessageId.eq(message.id))
-		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
-		.filter(
-			Condition::any()
-				.add(
-					support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending)
-				)
-				.add(
-					Condition::all()
-						.add(
-							support_deliveries::Column::Status
-								.eq(SupportDeliveryStatus::Failed)
-						)
-						.add(support_deliveries::Column::LastError.ne(discord::RESENT))
-						.add(support_deliveries::Column::LastError.ne(MESSAGE_DELETED))
-				)
-		)
-		.lock_exclusive()
-		.all(db)
-		.await?;
-	let now = Utc::now().fixed_offset();
-	for row in queued {
-		let mut active: support_deliveries::ActiveModel = row.clone().into();
-		match change {
-			Change::Edit => {
-				let mut payload = row.payload.clone();
-				if let Some(fields) = payload.as_object_mut() {
-					let text = discord_text(cipher, &row, before, after)?;
-					let mut card = Card::from_value(fields.get(CARD));
-					if card.plain && !card.fits_plain(&text) {
-						card.plain = false;
-						fields.insert(CARD.to_owned(), card.to_value());
-					}
-					fields.insert(
-						"content".to_owned(),
-						Value::String(cipher.encrypt(&text))
-					);
-				}
-				active.payload = Set(payload);
-			}
-			Change::Delete => {
-				active.status = Set(SupportDeliveryStatus::Failed);
-				active.last_error = Set(Some(MESSAGE_DELETED.to_owned()));
-				active.acked_at = Set(Some(now));
-			}
+	if row.status == SupportDeliveryStatus::Sent {
+		if let Some(discord_message_id) = discord::sent_as(&row, message) {
+			deliveries::enqueue(
+				db,
+				row.discord_user_id.as_deref(),
+				SupportDeliveryKind::Delete,
+				json!({ "discord_message_id": discord_message_id }),
+				Some(message.ticket_id),
+				Some(message.id)
+			)
+			.await?;
 		}
-		active.update(db).await?;
+		SupportDeliveries::delete_by_id(row.id).exec(db).await?;
+		return Ok(());
 	}
+	let mut active: support_deliveries::ActiveModel = row.into();
+	active.status = Set(SupportDeliveryStatus::Failed);
+	active.last_error = Set(Some(MESSAGE_DELETED.to_owned()));
+	active.acked_at = Set(Some(Utc::now().fixed_offset()));
+	active.update(db).await?;
 	Ok(())
 }
 
@@ -800,44 +754,111 @@ async fn push_discord_change(
 	change: Change,
 	before: &str,
 	after: &str
-) -> SupportResult<bool> {
+) -> SupportResult<()> {
 	if message.internal {
-		return Ok(false);
+		return Ok(());
 	}
-	let Some(discord_message_id) = message.discord_message_id.as_deref() else {
-		change_queued(db, cipher, message, change, before, after).await?;
-		return Ok(false);
-	};
-	let Some(delivery) = original_delivery(db, message.id).await? else {
-		return Ok(false);
-	};
-	let edited = discord::latest_edit(db, message.id).await?;
-	let shown = edited.as_ref().unwrap_or(&delivery);
-	let (kind, payload) = match change {
-		Change::Edit => (
-			SupportDeliveryKind::Edit,
-			json!({
-				"discord_message_id": discord_message_id,
-				"content": cipher.encrypt(&discord_text(cipher, shown, before, after)?),
-				"components": live_components(&delivery),
-				"card": delivery.payload.get(CARD).cloned().unwrap_or(Value::Null),
-			})
-		),
-		Change::Delete => (
-			SupportDeliveryKind::Delete,
-			json!({ "discord_message_id": discord_message_id })
+	let rows = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message.id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(
+			Condition::any()
+				.add(support_deliveries::Column::Status.is_in([
+					SupportDeliveryStatus::Pending,
+					SupportDeliveryStatus::Sent
+				]))
+				.add(
+					support_deliveries::Column::LastError
+						.is_not_in([discord::RESENT, MESSAGE_DELETED])
+				)
 		)
+		.order_by_asc(support_deliveries::Column::CreatedAt)
+		.order_by_asc(support_deliveries::Column::Id)
+		.lock_exclusive()
+		.all(db)
+		.await?;
+	if change == Change::Delete {
+		for row in rows {
+			drop_delivery(db, message, row).await?;
+		}
+		return Ok(());
+	}
+	let Some(last) = rows.last() else {
+		return Ok(());
 	};
-	deliveries::enqueue(
-		db,
-		delivery.discord_user_id.as_deref(),
-		kind,
-		payload,
-		Some(message.ticket_id),
-		Some(message.id)
-	)
-	.await?;
-	Ok(true)
+	let text = discord_text(cipher, last, before, after)?;
+	let sealed = cipher.encrypt(&text);
+	let card = Card::from_value(last.payload.get(CARD));
+	let discord_user_id = last.discord_user_id.clone();
+	let parts = if card.plain { card.parts(&text) } else { 1 };
+	let (missed, live): (Vec<_>, Vec<_>) = rows
+		.into_iter()
+		.partition(|row| row.status == SupportDeliveryStatus::Failed);
+	for row in missed {
+		let mut payload = row.payload.clone();
+		payload["content"] = json!(sealed);
+		let mut active: support_deliveries::ActiveModel = row.into();
+		active.payload = Set(payload);
+		active.update(db).await?;
+	}
+	let shown = live.len();
+	// The last message has the buttons and files, so spare ones go from the top.
+	let spare = shown.saturating_sub(parts);
+	for (index, row) in live.into_iter().enumerate() {
+		let Some(part) = index.checked_sub(spare) else {
+			drop_delivery(db, message, row).await?;
+			continue;
+		};
+		let piece = Card {
+			part,
+			files: Card::from_value(row.payload.get(CARD)).files,
+			..card.clone()
+		};
+		let mut payload = row.payload.clone();
+		payload["content"] = json!(sealed);
+		payload[CARD] = piece.to_value();
+		if row.status == SupportDeliveryStatus::Sent
+			&& let Some(discord_message_id) = discord::sent_as(&row, message)
+		{
+			deliveries::enqueue(
+				db,
+				row.discord_user_id.as_deref(),
+				SupportDeliveryKind::Edit,
+				json!({
+					"discord_message_id": discord_message_id,
+					"content": sealed,
+					"components": live_components(&row),
+					"card": payload[CARD],
+				}),
+				Some(message.ticket_id),
+				Some(message.id)
+			)
+			.await?;
+		}
+		let mut active: support_deliveries::ActiveModel = row.into();
+		active.payload = Set(payload);
+		active.update(db).await?;
+	}
+	if shown == 0 {
+		return Ok(());
+	}
+	for part in shown..parts {
+		let piece = Card {
+			part,
+			files: Vec::new(),
+			..card.clone()
+		};
+		deliveries::enqueue(
+			db,
+			discord_user_id.as_deref(),
+			SupportDeliveryKind::Deliver,
+			json!({ "content": sealed, "components": [], "card": piece.to_value() }),
+			Some(message.ticket_id),
+			Some(message.id)
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn change_message(
@@ -884,7 +905,7 @@ async fn change_message(
 		Change::Delete => "delete"
 	};
 	events::write(&txn, ticket.id, Some(staff.user.id), kind, data).await?;
-	let pushed = push_discord_change(
+	push_discord_change(
 		&txn,
 		cipher,
 		&updated,
@@ -894,9 +915,7 @@ async fn change_message(
 	)
 	.await?;
 	txn.commit().await?;
-	if pushed {
-		state.support_runtime.stream().wake();
-	}
+	state.support_runtime.stream().wake();
 	state
 		.support_runtime
 		.staff_events()
