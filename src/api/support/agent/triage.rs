@@ -49,6 +49,8 @@ const ACK_WORDS: &[&str] = &[
 	"thank",
 	"you",
 	"u",
+	"so",
+	"much",
 	"ty",
 	"tysm",
 	"thx",
@@ -84,6 +86,9 @@ const ACK_WORDS: &[&str] = &[
 	"спасибо",
 	"ок"
 ];
+
+const ACK_EMOJI: [char; 12] =
+	['👍', '👌', '🙏', '❤', '💖', '😊', '🙂', '😄', '😁', '🎉', '🫡', '✅'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -128,7 +133,12 @@ pub(in crate::api) fn triage(content: &str, attachments: usize) -> Triage {
 	if content.chars().count() > SHORT_CHARS {
 		return Triage::Run;
 	}
-	if words.iter().all(|word| ACK_WORDS.contains(&word.as_str())) {
+	let thanks = if words.is_empty() {
+		content.contains(ACK_EMOJI)
+	} else {
+		words.iter().all(|word| ACK_WORDS.contains(&word.as_str()))
+	};
+	if thanks {
 		return Triage::Ack;
 	}
 	Triage::Classify
@@ -278,6 +288,7 @@ mod tests {
 	fn plain_thanks_is_an_acknowledgement() {
 		assert_eq!(triage("thanks!", 0), Triage::Ack);
 		assert_eq!(triage("ok ty", 0), Triage::Ack);
+		assert_eq!(triage("thanks so much", 0), Triage::Ack);
 		assert_eq!(triage("👍", 0), Triage::Ack);
 		assert_eq!(triage("Danke", 0), Triage::Ack);
 	}
@@ -301,5 +312,6 @@ mod tests {
 		assert_eq!(triage("fabric", 0), Triage::Classify);
 		assert_eq!(triage("1.21.1", 0), Triage::Classify);
 		assert_eq!(triage("yes", 0), Triage::Classify);
+		assert_eq!(triage("👎", 0), Triage::Classify);
 	}
 }
