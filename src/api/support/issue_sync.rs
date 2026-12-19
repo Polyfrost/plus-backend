@@ -65,6 +65,7 @@ use crate::api::{
 		player::announce_ticket,
 		push::{self, Audience, PushKind},
 		releases::{self, Delivered, SOURCE_NONE, WATCH_EVENT, after_deliver, deliver},
+		tracker::{attach_later, force_later},
 		webhooks
 	}
 };
@@ -373,24 +374,48 @@ fn escape_untrusted(text: &str) -> String {
 		.replace('>', "&gt;")
 }
 
-pub(super) fn allowed_repo(state: &ApiState, repo: &str) -> Option<String> {
-	state
+pub(super) async fn allowed_repo(
+	state: &ApiState,
+	repo: &str
+) -> Result<Option<String>, DbErr> {
+	let repo = repo.trim();
+	let listed = state
 		.settings
 		.get()
 		.support
 		.github_repos
 		.iter()
-		.find(|allowed| allowed.eq_ignore_ascii_case(repo.trim()))
-		.cloned()
+		.find(|allowed| allowed.eq_ignore_ascii_case(repo))
+		.cloned();
+	if listed.is_some() || repo.is_empty() {
+		return Ok(listed);
+	}
+	let project = SupportProjects::find()
+		.filter(support_projects::Column::GithubRepo.is_not_null())
+		.filter(Expr::cust_with_values(
+			"lower(support_projects.github_repo) = lower($1)",
+			[repo.to_owned()]
+		))
+		.one(&state.database)
+		.await?;
+	Ok(project.and_then(|project| project.github_repo))
 }
 
-pub(super) fn tracker_attach(repo: &str, number: Option<i32>) {
-	tracing::trace!(
-		repo,
-		number,
-		"issue tracker attach skipped until the tracker ships"
-	);
+pub(super) async fn require_repo(state: &ApiState, repo: &str) -> SupportResult<String> {
+	allowed_repo(state, repo)
+		.await?
+		.ok_or_else(repo_not_allowed)
 }
+
+pub(super) fn repo_not_allowed() -> SupportError {
+	SupportError::unprocessable(
+		"repo_not_allowed",
+		"That repo isn't on the support allowlist. Add it in Support settings, or set \
+		 it as a project's repo."
+	)
+}
+
+pub(super) fn tracker_attach(repo: &str, number: Option<i32>) { attach_later(repo, number); }
 
 fn attach_row(row: &support_issues::Model) { tracker_attach(&row.repo, row.number); }
 
@@ -565,7 +590,8 @@ pub(super) struct After {
 	notes: Vec<(support_tickets::Model, support_messages::Model)>,
 	fire: Vec<Uuid>,
 	rows: Vec<support_issues::Model>,
-	candidates: Vec<support_alerts::Model>
+	candidates: Vec<support_alerts::Model>,
+	moved: Vec<support_issues::Model>
 }
 
 impl After {
@@ -587,6 +613,9 @@ impl After {
 		}
 		for row in &self.rows {
 			attach_row(row);
+		}
+		for row in &self.moved {
+			force_later(&row.repo, row.number);
 		}
 		let issue_ids: Vec<Uuid> = self
 			.rows
@@ -1111,6 +1140,8 @@ pub(super) async fn move_tickets(
 	}
 	after.rows.push(target.clone());
 	after.rows.push(from.clone());
+	after.moved.push(target.clone());
+	after.moved.push(from.clone());
 	Ok(from)
 }
 
@@ -1140,7 +1171,13 @@ async fn duplicate_target(
 		}
 	};
 	let target = duplicate_of(&data)?;
-	allowed_repo(state, &target.repo).map(|repo| Remote { repo, ..target })
+	match allowed_repo(state, &target.repo).await {
+		Ok(repo) => repo.map(|repo| Remote { repo, ..target }),
+		Err(error) => {
+			tracing::warn!(%error, repo = target.repo, "couldn't check a duplicate's repo");
+			None
+		}
+	}
 }
 
 async fn closing_reason(state: &ApiState, row: &support_issues::Model) -> Option<String> {

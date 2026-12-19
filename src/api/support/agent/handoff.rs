@@ -24,6 +24,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			cards::Card,
 			contacts,
 			discord,
 			events,
@@ -42,6 +43,12 @@ use crate::{
 
 pub(in crate::api) const NEEDS_HUMAN: &str = "needs_human";
 pub(in crate::api) const GATHERING_EVENT: &str = "info_gathering";
+const MAX_DETAIL: usize = 500;
+
+pub(in crate::api) fn detail(text: Option<&str>) -> Option<String> {
+	let text = text?.split_whitespace().collect::<Vec<_>>().join(" ");
+	(!text.is_empty()).then(|| text.chars().take(MAX_DETAIL).collect())
+}
 
 pub(in crate::api) struct Handoff<'a> {
 	pub(in crate::api) reason: &'a str,
@@ -135,7 +142,7 @@ pub(in crate::api) async fn hand_off(
 		.await?
 		> 0;
 	let language = ticket.language.as_deref();
-	let (text, line) = if spoke {
+	let (text, line, card) = if spoke {
 		let content = wait::with_wait(localized::handoff_agent(language), language);
 		let line = messages::insert(db, cipher, NewMessage {
 			ticket_id: ticket.id,
@@ -145,16 +152,14 @@ pub(in crate::api) async fn hand_off(
 			..Default::default()
 		})
 		.await?;
-		(
-			format!("{}\n{content}", persona::header(persona::name(&ticket))),
-			line
-		)
+		(content, line, Card::agent(persona::name(&ticket), None))
 	} else {
 		let content = wait::with_wait(localized::handoff_system(language), language);
 		let line = messages::system_line(db, cipher, ticket.id, &content).await?;
-		(content, line)
+		(content, line, Card::system())
 	};
-	let queued = discord::line(db, cipher, &contact, &ticket, &text, json!([])).await?;
+	let queued =
+		discord::line_as(db, cipher, &contact, &ticket, &text, json!([]), card).await?;
 	let mut data = json!({
 		"reason": handoff.reason,
 		"run_id": handoff.run_id,

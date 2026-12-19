@@ -1,21 +1,31 @@
 mod permissions;
+mod admin_alerts;
+mod admin_audit;
 mod api_tokens;
 mod buyer;
+mod client_features;
 mod docs;
 mod eos;
+mod impersonation;
 mod lockouts;
 mod mcp;
+mod message_privacy;
+mod metrics;
 mod oauth;
 mod rate_limit;
 mod settings;
 mod state;
 mod support;
+mod text_filter;
 mod v0;
 mod v1;
 
-pub(crate) use self::support::ENCRYPTED_COLUMNS as SUPPORT_ENCRYPTED_COLUMNS;
+pub(crate) use self::{
+	message_privacy::COLUMNS as SOCIAL_ENCRYPTED_COLUMNS,
+	support::ENCRYPTED_COLUMNS as SUPPORT_ENCRYPTED_COLUMNS,
+};
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, process::exit};
 
 use aide::{
 	axum::ApiRouter,
@@ -33,7 +43,8 @@ use axum::{
 use schemars::{JsonSchema, schema_for};
 use tokio::net::TcpListener;
 use tower_http::{
-	CompressionLevel, compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer,
+	CompressionLevel, compression::CompressionLayer, cors::CorsLayer,
+	timeout::TimeoutLayer, trace::TraceLayer,
 };
 
 use crate::{
@@ -50,6 +61,8 @@ use crate::{
 pub(crate) const INTERNAL_MESSAGE: &str = "Internal server error";
 /// Brotli's own default is 11, its slowest level.
 const COMPRESSION_QUALITY: i32 = 4;
+/// Longest a request may run before plus answers 503 and drops its work.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Turns an error into a response, logging rather than exposing the error
 /// message whenever the status is a server error.
@@ -91,8 +104,8 @@ fn init_openapi_spec<'a>(
 			version.label()
 		))
 		.license(License {
-			name: "PolyForm Shield License 1.0.0".to_string(),
-			url: Some("https://polyformproject.org/licenses/shield/1.0.0/".to_string()),
+			name: "GNU Affero General Public License v3.0".to_string(),
+			url: Some("https://www.gnu.org/licenses/agpl-3.0.html".to_string()),
 			..Default::default()
 		})
 		.tos("https://polyfrost.org/legal/terms/")
@@ -142,7 +155,13 @@ fn init_openapi_spec<'a>(
 }
 
 pub(crate) async fn start(args: ServeArgs) {
+	if !message_privacy::storage_allowed(&args) {
+		exit(1);
+	}
 	let state = ApiState::new(&args).await;
+	if let Some(addr) = args.metrics_addr {
+		metrics::spawn(addr, state.clone());
+	}
 	v0::sessions::spawn_session_sweeper(state.clone());
 	v0::bonuses::spawn_window_refresh(state.clone());
 	v1::spawn_expiry_sweeper(state.clone());
@@ -164,6 +183,10 @@ pub(crate) async fn start(args: ServeArgs) {
 	support::spawn_wait_estimator(state.clone());
 	support::spawn_issue_sync(state.clone());
 	oauth::spawn_sweeper(state.clone());
+	support::spawn_tracker(state.clone());
+	v0::groups::messages::spawn_deleted_content_sweeper(state.clone());
+	v0::social::encounters::spawn_encounter_tracker(state.clone());
+	v0::social::custom_status::spawn_custom_status_sweeper(state.clone());
 
 	let mut openapi_v0 = OpenApi::default();
 	let v0 = v0::setup_router()
@@ -221,7 +244,12 @@ pub(crate) async fn start(args: ServeArgs) {
 		);
 	}
 
-	let mcp = mcp::router(state.clone(), v1.clone(), &openapi_v1);
+	v1::index_actions(&[&openapi_v0, &openapi_v1]);
+	let mcp = mcp::router(
+		state.clone(),
+		v0.clone().merge(v1.clone()),
+		&[&openapi_v0, &openapi_v1]
+	);
 
 	// Final router object
 	let mut app = v0.merge(v1).merge(mcp);
@@ -237,6 +265,10 @@ pub(crate) async fn start(args: ServeArgs) {
 
 	let app = app
 		.layer(axum::middleware::from_fn_with_state(
+			state.clone(),
+			admin_audit::layer,
+		))
+		.layer(axum::middleware::from_fn_with_state(
 			RateLimitState {
 				limits: state.request_limits.clone(),
 				tokens: state.api_tokens.clone(),
@@ -244,6 +276,14 @@ pub(crate) async fn start(args: ServeArgs) {
 			rate_limit::limit_by_address,
 		))
 		.layer(Extension(args.client_ip_source))
+		.layer(axum::middleware::from_fn(metrics::track_in_flight))
+		// nginx waits on plus for up to a day, so without this a request that
+		// queues for the database outlives the client that sent it, holding its
+		// socket and memory. 503 tells game clients to back off.
+		.layer(TimeoutLayer::with_status_code(
+			StatusCode::SERVICE_UNAVAILABLE,
+			REQUEST_TIMEOUT,
+		))
 		.layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
 			tracing::debug_span!(
 				"request",

@@ -61,7 +61,6 @@ use crate::api::{
 		choices,
 		contacts,
 		copy,
-		deliveries,
 		discord::{self, Route, Say},
 		events,
 		incidents::{self, DETACH, DiscordNote},
@@ -71,12 +70,12 @@ use crate::api::{
 		player::{announce_messages, announce_ticket},
 		rules,
 		settings::AgentMode,
-		slots,
 		snooze,
 		staff::{
 			TicketPath,
 			access::{APPEAL, ManageGate, Need, StaffGate},
 			issues::filing_in_progress,
+			public_name,
 			views::{StaffTicketSummary, summaries}
 		},
 		tickets::{self, NewTicket, Welcome}
@@ -107,16 +106,13 @@ pub(super) fn split_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Split messages into a new ticket")
 		.description(
 			"Moves the picked messages to a new ticket for the same contact and returns \
-			 it. The new ticket keeps the original's owner, gets its own welcome, takes \
-			 the contact's lowest free slot or, with none free, the oldest solved \
-			 ticket's slot (which closes that ticket). Queued messages stay with the \
-			 original. Splits skip the new-ticket limits and don't count toward them, \
-			 and a solved ticket closed to free its slot doesn't start the cooldown. \
-			 `subject` names the new ticket; without it, the subject comes from the \
-			 first player message moved, or the original ticket's subject. Tracked \
-			 issues and issue links stay with the original. `409 no_free_slot` when all \
-			 3 slots hold tickets that aren't solved, `409 closed` on a closed ticket. \
-			 Requires `MANAGE_SUPPORT`."
+			 it. The new ticket keeps the original's owner and gets its own welcome. \
+			 The player's Discord messages keep going to the original. Queued messages \
+			 stay with the original. Splits skip the new-ticket limits and don't count \
+			 toward them. `subject` names the new ticket; without it, the subject comes \
+			 from the first player message moved, or the original ticket's subject. \
+			 Tracked issues and issue links stay with the original. `409 closed` on a \
+			 closed ticket. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -129,15 +125,15 @@ pub(super) fn merge_doc(op: TransformOperation) -> TransformOperation {
 			 issue links, tracked issues, release watches, open requests, test builds \
 			 and queued messages move to `into`; a tracked issue whose key `into` \
 			 already has merges into it, keeping the less finished state (open when the \
-			 two wait on different things) and joining the titles, and it gives up its \
-			 slot; `into` keeps its own. It leaves its incident; when that incident is \
-			 active and `into` is in none, `into` joins it as if added by hand, without \
-			 a Discord message. `409 different_incident` when the two tickets are in \
-			 different incidents. `409 different_contact` unless both tickets belong to \
-			 the same contact, `409 closed` when either ticket is closed, `409 \
-			 resolved_target` when `into` is resolved and this ticket has tracked \
-			 issues that aren't done, `409 issue_filing` while a GitHub issue for \
-			 either ticket is being filed. Requires `MANAGE_SUPPORT` on both."
+			 two wait on different things) and joining the titles. It leaves its \
+			 incident; when that incident is active and `into` is in none, `into` joins \
+			 it as if added by hand, without a Discord message. `409 \
+			 different_incident` when the two tickets are in different incidents. `409 \
+			 different_contact` unless both tickets belong to the same contact, `409 \
+			 closed` when either ticket is closed, `409 resolved_target` when `into` is \
+			 resolved and this ticket has tracked issues that aren't done, `409 \
+			 issue_filing` while a GitHub issue for either ticket is being filed. \
+			 Requires `MANAGE_SUPPORT` on both."
 		)
 		.tag("support")
 }
@@ -245,13 +241,11 @@ fn split_route(
 	if found.is_some() || !fallback {
 		return found;
 	}
-	match (ticket.slot, contact.discord_user_id.clone()) {
-		(Some(slot), Some(discord_user_id)) => Some(Route {
-			slot,
-			discord_user_id
-		}),
-		_ => None
-	}
+	let _ = ticket;
+	contact
+		.discord_user_id
+		.clone()
+		.map(|discord_user_id| Route { discord_user_id })
 }
 
 pub(super) async fn split(
@@ -284,7 +278,7 @@ pub(super) async fn split(
 
 	let txn = state.database.begin().await?;
 	let contact_id = lock_contact_of(&txn, path.id).await?;
-	let mut original = locked(&txn, path.id).await?;
+	let original = locked(&txn, path.id).await?;
 	if original.contact_id != contact_id {
 		return Err(SupportError::Unavailable);
 	}
@@ -317,22 +311,6 @@ pub(super) async fn split(
 	let fallback =
 		contact.user_id.is_none() || (!moved_contact && original_route.is_some());
 
-	let taken =
-		tickets::take_slot_by(&txn, contact.id, None, Some(tickets::SPLIT)).await?;
-	let Some(slot) = taken.slot else {
-		return Err(SupportError::conflict(
-			"no_free_slot",
-			"This player has no free ticket slot. All 3 are in use, so merge or close \
-			 one first."
-		));
-	};
-	if let Some(displaced) = taken
-		.displaced
-		.as_ref()
-		.filter(|displaced| displaced.id == original.id)
-	{
-		original = displaced.clone();
-	}
 	let first_contact = picked.iter().find(|row| {
 		row.author_kind == SupportAuthorKind::Contact
 			&& !row.internal
@@ -358,10 +336,17 @@ pub(super) async fn split(
 		client_info: original.client_info.clone(),
 		project_ids: Vec::new(),
 		previous_ticket_id: None,
-		idempotency_key: None,
-		slot: Some(slot)
+		idempotency_key: None
 	})
 	.await?;
+	SupportContacts::update_many()
+		.col_expr(
+			support_contacts::Column::ActiveTicketId,
+			Expr::value(original.id)
+		)
+		.filter(support_contacts::Column::Id.eq(contact.id))
+		.exec(&txn)
+		.await?;
 	let mut active: support_tickets::ActiveModel = created.into();
 	active.assignee_id = Set(original.assignee_id);
 	active.assignment = Set(original.assignment);
@@ -450,7 +435,7 @@ pub(super) async fn split(
 	.await?;
 	tracked::keep_on_split(&txn, original.id, ticket.id, me).await?;
 
-	let name = contacts::display_name(&staff.user);
+	let name = public_name::shown_name(&txn, &staff.user).await?;
 	let count = moved.len();
 	let moved_line = messages::system_line(
 		&txn,
@@ -473,15 +458,12 @@ pub(super) async fn split(
 		ticket
 	};
 	if let Some(route) = route {
-		if taken.displaced.is_some() {
-			discord::slot_switch(&txn, cipher, &contact, &ticket).await?;
-		}
 		let discord_user_id = route.discord_user_id.clone();
 		discord::send_welcome_via(
 			&txn, cipher, settings, mode, &contact, &ticket, &welcome, route
 		)
 		.await?;
-		discord::say(&txn, cipher, slot, &discord_user_id, Say {
+		discord::say(&txn, cipher, &discord_user_id, Say {
 			message_id: Some(split_line.id),
 			..Say::text(Some(ticket.id), &split_text)
 		})
@@ -489,47 +471,28 @@ pub(super) async fn split(
 	}
 	if let Some(route) = original_route {
 		let notice = if new_on_discord {
-			copy::moved_to_new_ticket_discord(&name, count, ticket.number, slot)
+			copy::moved_to_new_ticket_discord(&name, count, ticket.number)
 		} else {
 			copy::moved_to_new_ticket_elsewhere(&name, count, ticket.number)
 		};
-		discord::say(&txn, cipher, route.slot, &route.discord_user_id, Say {
+		discord::say(&txn, cipher, &route.discord_user_id, Say {
 			message_id: Some(moved_line.id),
 			..Say::text(Some(original.id), &notice)
 		})
 		.await?;
 	}
 
-	let context = Context {
-		cipher,
-		settings,
-		agent: &all.support_agent,
-		contact: &contact,
-		user: user.as_ref(),
-		alt: None
-	};
-	let settled = choices::settle(&txn, &context, taken.orphaned_choices).await?;
 	txn.commit().await?;
 
 	let runtime = &state.support_runtime;
 	runtime.stream().wake();
-	choices::delete_dropped(&state, &settled.dropped_keys).await;
 	let staff_events = runtime.staff_events();
 	staff_events.ticket_created(&ticket);
 	staff_events.ticket_updated(&original);
-	if let Some(displaced) = taken
-		.displaced
-		.as_ref()
-		.filter(|displaced| displaced.id != original.id)
-	{
-		staff_events.ticket_updated(displaced);
-	}
 	let mut rows = vec![welcome, split_line];
 	rows.extend(moved);
 	staff_events.messages(&ticket, &rows);
 	staff_events.message(&original, &moved_line);
-	staff_events.settled(&settled);
-	rules::spawn_for_settled(&state, &settled);
 	let resummarized = if moved_summary.is_some() {
 		original.id
 	} else {
@@ -546,16 +509,8 @@ pub(super) async fn split(
 	if let Some(user) = &user {
 		announce_messages(&state, user, &original, vec![moved_line]).await;
 		announce_ticket(&state, user, &original).await;
-		if let Some(displaced) = taken
-			.displaced
-			.as_ref()
-			.filter(|displaced| displaced.id != original.id)
-		{
-			announce_ticket(&state, user, displaced).await;
-		}
 		announce_messages(&state, user, &ticket, rows).await;
 		announce_ticket(&state, user, &ticket).await;
-		announce_settled(&state, user, &settled).await;
 	}
 	let summary = summaries(
 		&state.database,
@@ -613,20 +568,6 @@ async fn recheck_moved(state: ApiState, ticket_id: Uuid, message_id: i64) {
 		}
 	};
 	incidents::recheck(&state, ticket_id, texts).await;
-}
-
-fn go_to_url(
-	state: &ApiState,
-	contact: &support_contacts::Model,
-	slot: i16
-) -> Option<String> {
-	match contacts::dm_channel(contact, slot) {
-		Some(channel) => Some(format!("https://discord.com/channels/@me/{channel}")),
-		None => state
-			.support_runtime
-			.bot_user_id(slot)
-			.map(|bot| format!("https://discord.com/users/{bot}"))
-	}
 }
 
 async fn move_links(
@@ -765,32 +706,24 @@ pub(super) async fn merge(
 	}
 	let (contact, user) = contact_of(&txn, &merged).await?;
 
-	let line = messages::system_line(
-		&txn,
-		cipher,
-		merged.id,
-		&copy::merged_in_game(target.number)
-	)
-	.await?;
+	let merged_text = copy::merged_in_game(target.number);
+	let line = messages::system_line(&txn, cipher, merged.id, &merged_text).await?;
 	if let Some(route) = discord::route(&txn, &merged, &contact).await? {
-		let button = target
-			.slot
-			.and_then(|slot| go_to_url(&state, &contact, slot))
-			.map(|url| deliveries::link_button(&copy::go_to_ticket(target.number), &url));
-		let components = match button {
-			Some(button) => deliveries::rows(vec![button]),
-			None => json!([])
-		};
-		discord::say(&txn, cipher, route.slot, &route.discord_user_id, Say {
+		discord::say(&txn, cipher, &route.discord_user_id, Say {
 			message_id: Some(line.id),
-			components,
-			..Say::text(
-				Some(merged.id),
-				&copy::merged_on_discord(target.number, target.slot)
-			)
+			..Say::text(Some(merged.id), &merged_text)
 		})
 		.await?;
 	}
+	SupportContacts::update_many()
+		.col_expr(
+			support_contacts::Column::ActiveTicketId,
+			Expr::value(target.id)
+		)
+		.filter(support_contacts::Column::Id.eq(contact.id))
+		.filter(support_contacts::Column::ActiveTicketId.eq(merged.id))
+		.exec(&txn)
+		.await?;
 
 	move_links(&txn, &merged, &target).await?;
 	tracked::move_on_merge(&txn, cipher, merged.id, target.id, me).await?;
@@ -829,13 +762,11 @@ pub(super) async fn merge(
 	.await?;
 	let target = reconciled.ticket.clone();
 
-	let slot = merged.slot;
 	let (closed, orphans) = tickets::close(&txn, merged, Some(me), "merge").await?;
 	let never_resolved = closed.resolved_at.is_none();
 	let mut active: support_tickets::ActiveModel = closed.into();
 	active.resolution = Set(Some(SupportResolution::Duplicate));
 	active.resolution_detail = Set(None);
-	active.slot = Set(None);
 	active.incident_id = Set(None);
 	if never_resolved {
 		active.resolved_at = Set(Some(now));
@@ -851,7 +782,6 @@ pub(super) async fn merge(
 		)
 		.await?;
 	}
-	let filled = slots::fill_freed(&txn, Some(cipher), contact.id).await?;
 	events::write(
 		&txn,
 		merged.id,
@@ -861,7 +791,6 @@ pub(super) async fn merge(
 			"action": "merged_into",
 			"ticket_id": target.id,
 			"number": target.number,
-			"slot": slot,
 			"message_id": line.id,
 		})
 	)
@@ -898,9 +827,6 @@ pub(super) async fn merge(
 	let staff_events = runtime.staff_events();
 	staff_events.ticket_updated(&merged);
 	staff_events.ticket_updated(&target);
-	for ticket in &filled {
-		staff_events.ticket_updated(ticket);
-	}
 	staff_events.message(&merged, &line);
 	staff_events.settled(&settled);
 	rules::spawn_for_settled(&state, &settled);
@@ -916,9 +842,6 @@ pub(super) async fn merge(
 		announce_messages(&state, user, &merged, vec![line]).await;
 		announce_ticket(&state, user, &merged).await;
 		announce_ticket(&state, user, &target).await;
-		for ticket in &filled {
-			announce_ticket(&state, user, ticket).await;
-		}
 		announce_settled(&state, user, &settled).await;
 	}
 	let mut views = summaries(

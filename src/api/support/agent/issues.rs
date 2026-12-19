@@ -79,7 +79,8 @@ use crate::api::{
 				owner,
 				prepare
 			}
-		}
+		},
+		tracker::approved_workarounds_by_number
 	}
 };
 
@@ -108,7 +109,8 @@ pub(super) struct IssueSearch {
 pub(super) struct IssueHit {
 	number: u64,
 	title: String,
-	labels: Vec<String>
+	labels: Vec<String>,
+	workaround: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -143,7 +145,8 @@ pub(super) struct AgentIssueResult {
 	state: SupportIssueState,
 	draft_reason: Option<String>,
 	linked: bool,
-	drafted: bool
+	drafted: bool,
+	workaround: Option<String>
 }
 
 impl AgentIssueResult {
@@ -156,16 +159,20 @@ impl AgentIssueResult {
 			state: issue.state,
 			draft_reason: issue.draft_reason.clone(),
 			linked,
-			drafted
+			drafted,
+			workaround: None
 		}
 	}
-}
 
-pub(super) fn repo_not_allowed() -> SupportError {
-	SupportError::unprocessable(
-		"repo_not_allowed",
-		"That repository isn't on the support allowlist"
-	)
+	async fn with_workaround(mut self, db: &impl ConnectionTrait) -> Result<Self, DbErr> {
+		if let Some(number) = self.number {
+			self.workaround =
+				approved_workarounds_by_number(db, &self.repo, vec![number])
+					.await?
+					.remove(&number);
+		}
+		Ok(self)
+	}
 }
 
 pub(super) fn search_words(query: &str) -> SupportResult<String> {
@@ -211,7 +218,8 @@ fn hits(repo: &str, found: Vec<FoundIssue>) -> Vec<IssueHit> {
 				.labels
 				.iter()
 				.map(|label| wrap(Source::Github, &label.name))
-				.collect()
+				.collect(),
+			workaround: None
 		})
 		.collect()
 }
@@ -395,9 +403,10 @@ pub(super) fn search_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Search open issues")
 		.description(
 			"Open GitHub issues in an allowlisted repo (`422 repo_not_allowed`), filed \
-			 by support or not, best match first, at most 20. Only `number`, `title` \
-			 and `labels`, never bodies or comments. Titles and labels come wrapped as \
-			 `<untrusted source=\"github\">`. Search qualifiers in `q` (anything with a \
+			 by support or not, best match first, at most 20. Only `number`, `title`, \
+			 `labels` and `workaround` (the issue's staff-approved workaround for the \
+			 bug-filed reply, or null), never bodies or comments. Titles and labels \
+			 come wrapped as `<untrusted source=\"github\">`. Search qualifiers in `q` (anything with a \
 			 `:`) are dropped. `503 github_not_configured` while the GitHub app isn't \
 			 set up, `502 github_unavailable` when GitHub can't be reached."
 		)
@@ -409,8 +418,7 @@ pub(super) async fn search(
 	_caller: AgentCaller,
 	Query(query): Query<IssueSearch>
 ) -> Result<Json<IssueHits>, IssueError> {
-	let repo =
-		issue_sync::allowed_repo(&state, &query.repo).ok_or_else(repo_not_allowed)?;
+	let repo = issue_sync::require_repo(&state, &query.repo).await?;
 	let words = search_words(&query.q)?;
 	let github = state.support_runtime.github();
 	if !github.configured() {
@@ -426,10 +434,19 @@ pub(super) async fn search(
 		)
 		.await
 		.map_err(github_error)?;
-	Ok(Json(IssueHits {
-		items: hits(&repo, found.items),
-		repo
-	}))
+	let mut items = hits(&repo, found.items);
+	let numbers = items
+		.iter()
+		.filter_map(|hit| i32::try_from(hit.number).ok())
+		.collect();
+	let mut workarounds =
+		approved_workarounds_by_number(&state.database, &repo, numbers).await?;
+	for hit in &mut items {
+		hit.workaround = i32::try_from(hit.number)
+			.ok()
+			.and_then(|number| workarounds.remove(&number));
+	}
+	Ok(Json(IssueHits { items, repo }))
 }
 
 pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
@@ -467,8 +484,7 @@ pub(super) async fn file(
 ) -> Result<(StatusCode, Json<AgentIssueResult>), IssueError> {
 	state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let repo =
-		issue_sync::allowed_repo(&state, &body.repo).ok_or_else(repo_not_allowed)?;
+	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
 	let key = body.key.as_deref().map(tracked::clean_key).transpose()?;
 	let ticket = SupportTickets::find_by_id(path.id)
@@ -636,7 +652,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 modes those wait with the turn's draft (`drafted`, `409 reply_first` until \
 			 the turn has one). Linking never resolves the ticket: while the issue is \
 			 open, keep it open or `on_hold` with `snooze_release` for the release that \
-			 fixes it. Five tickets linked to one issue within 24 hours raise an \
+			 fixes it. `workaround` is the issue's staff-approved workaround for the \
+			 reply, or null. Five tickets linked to one issue within 24 hours raise an \
 			 incident candidate. `key` attaches the issue to that tracked issue \
 			 (`support_agent_issues`), creating it `open` when new, which a resolved or \
 			 closed ticket refuses (`409 resolved`). `409 issue_gone` when the issue is \
@@ -657,8 +674,7 @@ pub(super) async fn link(
 	let issue_id = match (body.issue_id, body.repo.as_deref(), body.number) {
 		(Some(issue_id), ..) => issue_id,
 		(None, Some(repo), Some(number)) => {
-			let repo =
-				issue_sync::allowed_repo(&state, repo).ok_or_else(repo_not_allowed)?;
+			let repo = issue_sync::require_repo(&state, repo).await?;
 			let key = IssueRef {
 				repo: repo.clone(),
 				number
@@ -735,7 +751,10 @@ pub(super) async fn link(
 		}
 		after_hold(&state, &before, &ticket).await;
 		issue_sync::fire_watches(&state, &fire).await;
-		return Ok(Json(AgentIssueResult::of(&issue, false, drafted)));
+		let result = AgentIssueResult::of(&issue, false, drafted)
+			.with_workaround(&state.database)
+			.await?;
+		return Ok(Json(result));
 	}
 	issue_event(&txn, ticket.id, "linked", &issue, caller.run_id).await?;
 	let mut fire = Vec::new();
@@ -766,5 +785,8 @@ pub(super) async fn link(
 	after_hold(&state, &before, &ticket).await;
 	issue_sync::fire_watches(&state, &fire).await;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
-	Ok(Json(AgentIssueResult::of(&issue, true, drafted)))
+	let result = AgentIssueResult::of(&issue, true, drafted)
+		.with_workaround(&state.database)
+		.await?;
+	Ok(Json(result))
 }

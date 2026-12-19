@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::HashMap};
+use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 use aide::{
 	OperationIo,
@@ -32,6 +32,8 @@ pub enum ResponseError {
 	DatabaseFetch(#[from] sea_orm::error::DbErr),
 	#[error("Unable to read assets from object storage: {0}")]
 	S3(#[from] s3::error::S3Error),
+	#[error("{0}")]
+	Shared(Arc<ResponseError>),
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -54,6 +56,7 @@ impl IntoResponse for ResponseError {
 			match self {
 				ResponseError::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
 				ResponseError::DatabaseFetch(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				ResponseError::Shared(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
 		)
@@ -163,8 +166,22 @@ async fn endpoint(
 	State(state): State<ApiState>,
 	Query(filters): Query<ListFilters>,
 ) -> Result<Json<Response>, ResponseError> {
-	let mut response = Response::default();
+	// try_get_with also collapses concurrent misses into one load
+	let cosmetics = state
+		.cosmetics_list
+		.try_get_with(format!("{filters:?}"), load(&state, filters))
+		.await
+		.map_err(ResponseError::Shared)?;
 
+	Ok(Json(Response {
+		cosmetics: Vec::clone(&cosmetics),
+	}))
+}
+
+async fn load(
+	state: &ApiState,
+	filters: ListFilters,
+) -> Result<Arc<Vec<CosmeticInfo>>, ResponseError> {
 	{
 		use entities::{cosmetic, prelude::*};
 
@@ -248,8 +265,6 @@ async fn endpoint(
 			}
 		});
 
-		response.cosmetics = cosmetics;
-	};
-
-	Ok(Json(response))
+		Ok(Arc::new(cosmetics))
+	}
 }

@@ -45,15 +45,15 @@ use crate::{
 	api::support::{
 		SupportResult,
 		attachments::{self, Sniffed},
-		contacts,
+		cards::{CARD, Card},
 		copy,
-		deliveries::{self, Outgoing, PRIMARY, SECONDARY, SUCCESS},
+		deliveries::{self, Outgoing, SECONDARY, SUCCESS},
 		encrypted::open_delivery_components,
 		localized,
 		persona,
 		requests,
 		settings::{AgentMode, SupportSettings},
-		staff::replies::{MESSAGE_DELETED, PART}
+		staff::replies::{DISCORD_ID, MESSAGE_DELETED, PART, part_of}
 	},
 	utils::encryption::MessageCipher
 };
@@ -64,7 +64,6 @@ const MISSED_LOOKBACK_DAYS: i64 = 30;
 pub(super) const RESENT: &str = "resent";
 
 pub(super) struct Route {
-	pub(super) slot: i16,
 	pub(super) discord_user_id: String
 }
 
@@ -73,19 +72,14 @@ pub(super) async fn route(
 	ticket: &support_tickets::Model,
 	contact: &support_contacts::Model
 ) -> Result<Option<Route>, DbErr> {
-	let (Some(slot), Some(discord_user_id)) =
-		(ticket.slot, contact.discord_user_id.clone())
-	else {
+	let Some(discord_user_id) = contact.discord_user_id.clone() else {
 		return Ok(None);
 	};
 	if ticket.status == SupportTicketStatus::Closed {
 		return Ok(None);
 	}
 	let discord = contact.user_id.is_none() || routed_by_messages(db, ticket.id).await?;
-	Ok(discord.then_some(Route {
-		slot,
-		discord_user_id
-	}))
+	Ok(discord.then_some(Route { discord_user_id }))
 }
 
 pub(super) async fn routes_to_discord(
@@ -177,6 +171,7 @@ pub(super) struct Say<'a> {
 	pub(super) message_id: Option<i64>,
 	pub(super) content: &'a str,
 	pub(super) components: Value,
+	pub(super) card: Card,
 	pub(super) extra: Value
 }
 
@@ -187,6 +182,7 @@ impl<'a> Say<'a> {
 			message_id: None,
 			content,
 			components: json!([]),
+			card: Card::system(),
 			extra: json!({})
 		}
 	}
@@ -195,24 +191,37 @@ impl<'a> Say<'a> {
 pub(super) async fn say(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	slot: i16,
 	discord_user_id: &str,
 	say: Say<'_>
 ) -> Result<Uuid, DbErr> {
+	let mut card = say.card;
+	if card.number.is_none()
+		&& let Some(ticket_id) = say.ticket_id
+		&& let Some(ticket) = SupportTickets::find_by_id(ticket_id).one(db).await?
+	{
+		card.number = Some(ticket.number);
+		card.category = ticket.category;
+	}
+	let mut extra = say.extra;
+	extra[CARD] = card.to_value();
 	deliveries::enqueue_message(db, cipher, Outgoing {
-		slot,
 		discord_user_id,
 		ticket_id: say.ticket_id,
 		message_id: say.message_id,
 		content: say.content,
 		components: say.components,
-		extra: say.extra
+		extra
 	})
 	.await
 }
 
+#[cfg(test)]
 pub(super) fn category_id(ticket_id: Uuid, category: &str) -> String {
 	format!("cat:{}:{category}", ticket_id.simple())
+}
+
+pub(super) fn category_select_id(ticket_id: Uuid) -> String {
+	format!("cat:{}", ticket_id.simple())
 }
 
 pub(super) fn link_id(discord_user_id: &str) -> String {
@@ -243,6 +252,91 @@ pub(super) fn solved_row(ticket_id: Uuid) -> Value {
 	})
 }
 
+pub(super) const SOLVED_BUTTONS: &str = "solved_buttons";
+
+fn discord_message_of<'a>(
+	row: &'a support_deliveries::Model,
+	message: &'a support_messages::Model
+) -> Option<&'a str> {
+	match part_of(row) {
+		Some(_) => row.payload.get(DISCORD_ID).and_then(Value::as_str),
+		None => message.discord_message_id.as_deref()
+	}
+}
+
+pub(super) async fn drop_older_solved_buttons(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	keep: Uuid
+) -> Result<(), DbErr> {
+	let older = SupportDeliveries::find()
+		.filter(support_deliveries::Column::TicketId.eq(ticket_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Id.ne(keep))
+		.filter(Expr::cust(
+			"(support_deliveries.payload->>'solved_buttons')::boolean IS TRUE"
+		))
+		.all(db)
+		.await?;
+	for row in older {
+		let mut payload = row.payload.clone();
+		payload[SOLVED_BUTTONS] = json!(false);
+		if row.status == SupportDeliveryStatus::Pending {
+			payload["components"] = json!([]);
+		} else if row.status == SupportDeliveryStatus::Sent
+			&& let Some(message) = match row.message_id {
+				Some(id) => SupportMessages::find_by_id(id)
+					.filter(support_messages::Column::DeletedAt.is_null())
+					.one(db)
+					.await?,
+				None => None
+			} && let Some(discord_message_id) = discord_message_of(&row, &message)
+		{
+			let latest = match part_of(&row) {
+				Some(_) => None,
+				None =>
+					SupportDeliveries::find()
+						.filter(support_deliveries::Column::MessageId.eq(message.id))
+						.filter(
+							support_deliveries::Column::Kind
+								.eq(SupportDeliveryKind::Edit)
+						)
+						.filter(
+							support_deliveries::Column::Status
+								.ne(SupportDeliveryStatus::Failed)
+						)
+						.filter(Expr::cust(
+							"support_deliveries.payload->>'content' IS NOT NULL"
+						))
+						.order_by_desc(support_deliveries::Column::CreatedAt)
+						.one(db)
+						.await?,
+			}
+			.unwrap_or_else(|| row.clone());
+			if let Some(content) = latest.payload.get("content").cloned() {
+				deliveries::enqueue(
+					db,
+					row.discord_user_id.as_deref(),
+					SupportDeliveryKind::Edit,
+					json!({
+						"discord_message_id": discord_message_id,
+						"content": content,
+						"components": [],
+						"card": row.payload.get(CARD).cloned().unwrap_or(Value::Null),
+					}),
+					Some(ticket_id),
+					Some(message.id)
+				)
+				.await?;
+			}
+		}
+		let mut active: support_deliveries::ActiveModel = row.into();
+		active.payload = Set(payload);
+		active.update(db).await?;
+	}
+	Ok(())
+}
+
 pub(super) fn rating_id(ticket_id: Uuid, up: bool) -> String {
 	format!(
 		"rate:{}:{}",
@@ -262,26 +356,27 @@ pub(super) fn category_components(
 	ticket_id: Uuid,
 	picked: Option<&str>
 ) -> Vec<Value> {
-	let buttons: Vec<Value> = settings
+	let options: Vec<Value> = settings
 		.categories
 		.iter()
+		.take(25)
 		.map(|category| {
-			let style = if picked == Some(category.as_str()) {
-				PRIMARY
-			} else {
-				SECONDARY
-			};
-			deliveries::button(
-				style,
-				copy::category_label(category),
-				&category_id(ticket_id, category)
-			)
+			json!({
+				"label": copy::category_label(category),
+				"value": category,
+				"default": picked == Some(category.as_str()),
+			})
 		})
 		.collect();
-	match deliveries::rows(buttons) {
-		Value::Array(rows) => rows,
-		_ => Vec::new()
-	}
+	vec![json!({
+		"type": 1,
+		"components": [{
+			"type": 3,
+			"custom_id": category_select_id(ticket_id),
+			"placeholder": copy::PICK_CATEGORY,
+			"options": options,
+		}],
+	})]
 }
 
 pub(super) fn link_row(discord_user_id: &str) -> Value {
@@ -308,7 +403,6 @@ pub(super) fn welcome_components(
 	linked: bool
 ) -> Value {
 	let mut rows = category_components(settings, ticket.id, ticket.category.as_deref());
-	rows.truncate(if linked { 5 } else { 4 });
 	if !linked {
 		rows.push(link_row(discord_user_id));
 	}
@@ -351,25 +445,28 @@ pub(super) async fn send_welcome_via(
 		None => None
 	};
 	let linked = contact.user_id.is_some();
-	let mut content = format!(
-		"{}\n{}",
-		localized::welcome(
-			ticket.language.as_deref(),
-			&settings.help_url,
-			mode,
-			persona::name(ticket)
-		),
-		copy::ticket_number_line(ticket.number, previous)
+	let mut content = localized::welcome(
+		ticket.language.as_deref(),
+		&settings.help_url,
+		mode,
+		persona::name(ticket)
 	);
 	if !linked {
 		content.push_str("\n\n");
 		content.push_str(copy::welcome_link_line());
 	}
-	say(db, cipher, route.slot, &route.discord_user_id, Say {
+	let card = Card {
+		number: Some(ticket.number),
+		category: ticket.category.clone(),
+		previous,
+		..Card::system()
+	};
+	say(db, cipher, &route.discord_user_id, Say {
 		ticket_id: Some(ticket.id),
 		message_id: Some(welcome.id),
 		content: &content,
 		components: welcome_components(settings, ticket, &route.discord_user_id, linked),
+		card,
 		extra: json!({ "welcome_mode": mode })
 	})
 	.await
@@ -383,11 +480,24 @@ pub(super) async fn line(
 	content: &str,
 	components: Value
 ) -> Result<Option<Uuid>, DbErr> {
+	line_as(db, cipher, contact, ticket, content, components, Card::system()).await
+}
+
+pub(super) async fn line_as(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model,
+	content: &str,
+	components: Value,
+	card: Card
+) -> Result<Option<Uuid>, DbErr> {
 	let Some(route) = route(db, ticket, contact).await? else {
 		return Ok(None);
 	};
-	let id = say(db, cipher, route.slot, &route.discord_user_id, Say {
+	let id = say(db, cipher, &route.discord_user_id, Say {
 		components,
+		card,
 		..Say::text(Some(ticket.id), content)
 	})
 	.await?;
@@ -417,36 +527,10 @@ pub(super) async fn solved_line(
 	.await
 }
 
-pub(super) async fn slot_switch(
-	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
-	contact: &support_contacts::Model,
-	ticket: &support_tickets::Model
-) -> Result<(), DbErr> {
-	let (Some(slot), Some(discord_user_id)) =
-		(ticket.slot, contact.discord_user_id.as_deref())
-	else {
-		return Ok(());
-	};
-	if contacts::dm_channel(contact, slot).is_none() {
-		return Ok(());
-	}
-	say(
-		db,
-		cipher,
-		slot,
-		discord_user_id,
-		Say::text(Some(ticket.id), &copy::slot_switch(ticket.number))
-	)
-	.await?;
-	Ok(())
-}
-
 pub(super) async fn resend_missed(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	contact: &support_contacts::Model,
-	via_slot: i16
+	contact: &support_contacts::Model
 ) -> SupportResult<()> {
 	let Some(discord_user_id) = contact.discord_user_id.as_deref() else {
 		return Ok(());
@@ -494,8 +578,7 @@ pub(super) async fn resend_missed(
 			continue;
 		};
 		for (index, row) in rows.into_iter().enumerate() {
-			let current = ticket.status != SupportTicketStatus::Closed
-				&& ticket.slot == Some(row.slot);
+			let current = ticket.status != SupportTicketStatus::Closed;
 			let text = row
 				.payload
 				.get("content")
@@ -503,28 +586,26 @@ pub(super) async fn resend_missed(
 				.map(|value| cipher.decrypt(value))
 				.transpose()?
 				.unwrap_or_default();
-			let content = if !current {
-				copy::old_ticket(ticket.number, &text)
+			let card = Card::from_value(row.payload.get(CARD));
+			let card = if !current {
+				card.with_note(copy::old_ticket_note(ticket.number))
 			} else if index == 0 {
-				format!("{}\n\n{text}", copy::MISSED_REPLY)
+				card.with_note(copy::MISSED_REPLY)
 			} else {
-				text
+				card
 			};
 			let components = if current {
 				open_delivery_components(cipher, row.payload.get("components"))?
 			} else {
 				json!([])
 			};
-			say(db, cipher, row.slot, discord_user_id, Say {
+			say(db, cipher, discord_user_id, Say {
 				ticket_id: Some(ticket.id),
 				message_id: row.message_id,
-				content: &content,
+				content: &text,
 				components,
-				extra: json!({
-					"resend": true,
-					"via_slot": via_slot,
-					PART: row.payload.get(PART),
-				})
+				card,
+				extra: json!({ "resend": true, PART: row.payload.get(PART) })
 			})
 			.await?;
 			let mut active: support_deliveries::ActiveModel = row.into();
@@ -722,7 +803,6 @@ pub(super) async fn fetch_files(
 }
 
 pub(super) struct DiscordSource<'a> {
-	pub(super) slot: i16,
 	pub(super) discord_user_id: &'a str,
 	pub(super) dm_channel_id: &'a str,
 	pub(super) discord_message_id: &'a str
@@ -858,7 +938,6 @@ async fn store_into(
 				let id = Uuid::now_v7();
 				deliveries::enqueue(
 					db,
-					source.slot,
 					Some(source.discord_user_id),
 					SupportDeliveryKind::Refresh,
 					json!({

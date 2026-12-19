@@ -75,7 +75,7 @@ impl OauthConfig {
 				.first()
 				.and_then(|origin| origin.to_str().ok())
 				.unwrap_or("https://plus-admin.polyfrost.org");
-			format!("{}/connect", origin.trim_end_matches('/'))
+			format!("{}/#/connect", origin.trim_end_matches('/'))
 		} else {
 			consent_url.trim().to_owned()
 		};
@@ -347,6 +347,7 @@ pub(in crate::api) fn staff_router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/oauth/grants/{id}",
 			delete_with(tokens::revoke_grant, tokens::revoke_grant_doc)
+				.patch_with(tokens::update_limits, tokens::update_limits_doc)
 		)
 }
 
@@ -449,7 +450,7 @@ mod tests {
 		assert!(!config.allows(&url("https://example.com/cb")));
 		assert_eq!(
 			config.consent_url,
-			"https://plus-admin.polyfrost.org/connect"
+			"https://plus-admin.polyfrost.org/#/connect"
 		);
 	}
 

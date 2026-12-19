@@ -48,6 +48,7 @@ use crate::{
 			SupportError,
 			SupportResult,
 			agent::tracked,
+			cards::{CARD, Card},
 			contacts,
 			copy,
 			deliveries,
@@ -79,7 +80,9 @@ use crate::{
 					owner_of,
 					ownership_of
 				},
-				views::{StaffMessage, staff_message}
+				images,
+				public_name,
+				views::{StaffAttachment, StaffMessage, staff_message}
 			},
 			tickets
 		},
@@ -143,23 +146,20 @@ fn typing_gap(part: &str) -> TimeDelta {
 	TimeDelta::milliseconds(800 + 35 * chars.min(1_000)).min(TimeDelta::seconds(4))
 }
 
-fn part_of(delivery: &support_deliveries::Model) -> Option<u64> {
+pub(in crate::api) fn part_of(delivery: &support_deliveries::Model) -> Option<u64> {
 	delivery.payload.get(PART).and_then(Value::as_u64)
-}
-
-pub(in crate::api) fn staff_header(name: &str) -> String {
-	format!("**{}**", copy::staff_author(name))
 }
 
 pub(in crate::api) struct Reply<'a> {
 	pub(in crate::api) author_kind: SupportAuthorKind,
 	pub(in crate::api) author_user_id: Option<i32>,
-	pub(in crate::api) header: Option<String>,
+	pub(in crate::api) card: Option<Card>,
 	pub(in crate::api) content: &'a str,
 	pub(in crate::api) macro_id: Option<Uuid>,
 	pub(in crate::api) article_id: Option<Uuid>,
 	pub(in crate::api) agent_run_id: Option<Uuid>,
-	pub(in crate::api) keep_status: bool
+	pub(in crate::api) keep_status: bool,
+	pub(in crate::api) offers_fix: bool
 }
 
 pub(in crate::api) struct SentReply {
@@ -180,9 +180,12 @@ pub(in crate::api) fn next_status(
 	}
 }
 
-fn solved_buttons(ticket: &support_tickets::Model, author: SupportAuthorKind) -> Value {
-	let team = matches!(author, SupportAuthorKind::Staff | SupportAuthorKind::Agent);
-	if team && realtime::status_unsolved(ticket.status) {
+fn solved_buttons(ticket: &support_tickets::Model, message: &support_messages::Model) -> Value {
+	let team = matches!(
+		message.author_kind,
+		SupportAuthorKind::Staff | SupportAuthorKind::Agent
+	);
+	if team && message.offers_fix && realtime::status_unsolved(ticket.status) {
 		json!([discord::solved_row(ticket.id)])
 	} else {
 		json!([])
@@ -210,19 +213,26 @@ pub(in crate::api) async fn send_reply(
 	ticket: support_tickets::Model,
 	reply: Reply<'_>
 ) -> SupportResult<SentReply> {
+	let message = insert_reply(db, cipher, &ticket, &reply).await?;
+	deliver_held(db, cipher, ticket, message, reply).await
+}
+
+async fn insert_reply(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket: &support_tickets::Model,
+	reply: &Reply<'_>
+) -> SupportResult<support_messages::Model> {
 	if ticket.status == SupportTicketStatus::Closed {
 		return Err(SupportError::conflict("closed", "This ticket is closed"));
 	}
-	let contact = contacts::by_id(db, ticket.contact_id)
-		.await?
-		.ok_or(SupportError::NotFound)?;
 	let article_id = match (reply.article_id, reply.macro_id) {
 		(Some(id), _) => Some(id),
 		(None, Some(macro_id)) if reply.author_kind != SupportAuthorKind::Agent =>
 			macro_article(db, macro_id).await?,
 		(None, _) => None
 	};
-	let message = messages::insert(db, cipher, NewMessage {
+	Ok(messages::insert(db, cipher, NewMessage {
 		ticket_id: ticket.id,
 		author_kind: Some(reply.author_kind),
 		author_user_id: reply.author_user_id,
@@ -231,10 +241,10 @@ pub(in crate::api) async fn send_reply(
 		macro_id: reply.macro_id,
 		article_id,
 		agent_run_id: reply.agent_run_id,
+		offers_fix: reply.offers_fix,
 		..Default::default()
 	})
-	.await?;
-	deliver_reply(db, cipher, ticket, contact, message, reply).await
+	.await?)
 }
 
 pub(in crate::api) async fn deliver_held(
@@ -275,43 +285,53 @@ async fn deliver_reply(
 	} else {
 		(message, reply.content.to_owned())
 	};
-	let header = match &reply.header {
-		Some(header) => Some(header.clone()),
-		None if agent => Some(persona::header(persona::name(&ticket))),
-		None => None
+	let card = match reply.card.clone() {
+		Some(card) => card,
+		None if agent => Card::agent(
+			persona::name(&ticket),
+			disclose.then(|| {
+				localized::answering(ticket.language.as_deref(), persona::name(&ticket))
+			})
+		),
+		None => Card::system()
 	};
 	let discord_delivery = match discord::route(db, &ticket, &contact).await? {
 		Some(route) => {
+			let text = if disclose { reply.content } else { content.as_str() };
 			let parts = if agent && !message.internal {
-				reply_parts(&content)
+				reply_parts(text)
 			} else {
-				vec![content]
+				vec![text.to_owned()]
 			};
 			let split = parts.len() > 1;
 			let last = parts.len() - 1;
+			let buttons = solved_buttons(&ticket, &message);
+			let solved = buttons.as_array().is_some_and(|rows| !rows.is_empty());
 			let mut due = Utc::now();
 			let mut first = None;
 			for (index, part) in parts.iter().enumerate() {
-				let text = match (&header, index) {
-					(Some(header), 0) => format!("{header}\n{part}"),
-					_ => part.clone()
-				};
-				let id =
-					discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
-						message_id: Some(message.id),
-						components: if index == last {
-							solved_buttons(&ticket, reply.author_kind)
-						} else {
-							json!([])
-						},
-						extra: if split {
-							json!({ PART: index })
-						} else {
-							json!({})
-						},
-						..Say::text(Some(ticket.id), &text)
-					})
-					.await?;
+				let ends = index == last;
+				let mut extra = json!({});
+				extra[discord::SOLVED_BUTTONS] = json!(solved && ends);
+				if split {
+					extra[PART] = json!(index);
+				}
+				let id = discord::say(db, cipher, &route.discord_user_id, Say {
+					message_id: Some(message.id),
+					components: if ends { buttons.clone() } else { json!([]) },
+					card: if index == 0 {
+						card.clone()
+					} else {
+						Card {
+							name: None,
+							label: None,
+							..card.clone()
+						}
+					},
+					extra,
+					..Say::text(Some(ticket.id), part)
+				})
+				.await?;
 				if index > 0 {
 					due += typing_gap(part);
 					SupportDeliveries::update_many()
@@ -322,6 +342,9 @@ async fn deliver_reply(
 						.filter(support_deliveries::Column::Id.eq(id))
 						.exec(db)
 						.await?;
+				}
+				if solved && ends {
+					discord::drop_older_solved_buttons(db, ticket.id, id).await?;
 				}
 				first.get_or_insert(id);
 			}
@@ -429,7 +452,11 @@ pub(super) struct PostStaffMessage {
 	#[serde(default)]
 	as_helper: bool,
 	#[serde(default)]
-	triage: bool
+	triage: bool,
+	#[serde(default)]
+	offers_fix: bool,
+	#[serde(default)]
+	image_ids: Vec<Uuid>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -440,6 +467,7 @@ pub(super) struct EditStaffMessage {
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct PostedStaffMessage {
 	message: StaffMessage,
+	attachments: Vec<StaffAttachment>,
 	claimed: bool
 }
 
@@ -458,7 +486,17 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 			 project; `409 closed` on a closed ticket. Notes, whispers and helper \
 			 replies need `MANAGE_SUPPORT` or `SUPPORT_DEV` on the ticket; other public \
 			 replies need `MANAGE_SUPPORT`. A macro's actions apply only on a reply \
-			 that isn't a helper reply and comes from `MANAGE_SUPPORT`."
+			 that isn't a helper reply and comes from `MANAGE_SUPPORT`. `offers_fix` \
+			 marks a public reply that offers a fix (the panel's \"Send and ask if \
+			 fixed\"): on Discord it carries the It's fixed and I fixed it myself \
+			 buttons, and the buttons leave older fix offers on the ticket. Ignored on \
+			 notes and whispers. `image_ids` takes up to 4 images uploaded to this \
+			 ticket through `POST /admin/support/tickets/{id}/images`; `content` may \
+			 be empty when there are images. A reply's images go to the player in \
+			 game and on Discord; a note's or whisper's stay with the team. \
+			 `attachments` lists the images now on the message. `422 \
+			 too_many_images` over 4, `422 image_missing` when an image expired, was \
+			 already used or belongs to another ticket."
 		)
 		.tag("support")
 }
@@ -528,7 +566,10 @@ pub(super) async fn post_message(
 ) -> SupportResult<(StatusCode, Json<PostedStaffMessage>)> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	check_content(&body.content, settings.support.limits.max_message_chars)?;
+	let image_ids = images::check_ids(&body.image_ids)?;
+	if image_ids.is_empty() || !body.content.trim().is_empty() {
+		check_content(&body.content, settings.support.limits.max_message_chars)?;
+	}
 	let internal = body.internal || body.to_agent;
 	let macro_triage = match body.macro_id {
 		Some(id) =>
@@ -565,6 +606,8 @@ pub(super) async fn post_message(
 			..Default::default()
 		})
 		.await?;
+		let added =
+			images::attach(&txn, &state.s3_bucket, &ticket, &message, &image_ids).await?;
 		txn.commit().await?;
 		state
 			.support_runtime
@@ -576,6 +619,7 @@ pub(super) async fn post_message(
 			StatusCode::CREATED,
 			Json(PostedStaffMessage {
 				message,
+				attachments: added.iter().map(StaffAttachment::from).collect(),
 				claimed: false
 			})
 		));
@@ -602,17 +646,25 @@ pub(super) async fn post_message(
 		ticket
 	};
 	let name = contacts::display_name(&staff.user);
-	let mut sent = send_reply(&txn, cipher, ticket, Reply {
+	let shown = public_name::shown_name(&txn, &staff.user).await?;
+	let mut reply = Reply {
 		author_kind: SupportAuthorKind::Staff,
 		author_user_id: Some(staff.user.id),
-		header: Some(staff_header(&name)),
+		card: Some(Card::staff(&shown)),
 		content: &body.content,
 		macro_id: body.macro_id,
 		article_id: body.article_id,
 		agent_run_id: None,
-		keep_status: false
-	})
-	.await?;
+		keep_status: false,
+		offers_fix: body.offers_fix
+	};
+	let message = insert_reply(&txn, cipher, &ticket, &reply).await?;
+	let added =
+		images::attach(&txn, &state.s3_bucket, &ticket, &message, &image_ids).await?;
+	if let Some(card) = reply.card.as_mut() {
+		card.files = images::card_files(&added);
+	}
+	let mut sent = deliver_held(&txn, cipher, ticket, message, reply).await?;
 	let applied = macros::on_staff_send(
 		&txn,
 		cipher,
@@ -653,6 +705,7 @@ pub(super) async fn post_message(
 		StatusCode::CREATED,
 		Json(PostedStaffMessage {
 			message,
+			attachments: added.iter().map(StaffAttachment::from).collect(),
 			claimed: claims
 		})
 	))
@@ -768,7 +821,6 @@ async fn delete_later_parts(
 		};
 		deliveries::enqueue(
 			db,
-			part.slot,
 			part.discord_user_id.as_deref(),
 			SupportDeliveryKind::Delete,
 			json!({ DISCORD_ID: discord_message_id }),
@@ -779,6 +831,17 @@ async fn delete_later_parts(
 		pushed = true;
 	}
 	Ok(pushed)
+}
+
+fn live_components(delivery: &support_deliveries::Model) -> Value {
+	if delivery.payload.get(discord::SOLVED_BUTTONS) == Some(&json!(false)) {
+		return json!([]);
+	}
+	delivery
+		.payload
+		.get("components")
+		.cloned()
+		.unwrap_or_else(|| json!([]))
 }
 
 fn discord_text(
@@ -878,6 +941,8 @@ async fn push_discord_change(
 			json!({
 				"discord_message_id": discord_message_id,
 				"content": cipher.encrypt(&discord_text(cipher, &delivery, before, after)?),
+				"components": live_components(&delivery),
+				"card": delivery.payload.get(CARD).cloned().unwrap_or(Value::Null),
 			})
 		),
 		Change::Delete => (
@@ -887,7 +952,6 @@ async fn push_discord_change(
 	};
 	deliveries::enqueue(
 		db,
-		delivery.slot,
 		delivery.discord_user_id.as_deref(),
 		kind,
 		payload,
@@ -1050,9 +1114,111 @@ pub(super) async fn delete_message(
 #[cfg(test)]
 mod tests {
 	use chrono::TimeDelta;
-	use entities::sea_orm_active_enums::SupportTicketStatus;
+	use entities::{
+		prelude::*,
+		sea_orm_active_enums::{
+			SupportAuthorKind,
+			SupportDeliveryKind,
+			SupportTicketStatus
+		},
+		support_deliveries
+	};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ColumnTrait,
+		ConnectionTrait,
+		Database,
+		EntityTrait,
+		QueryFilter,
+		QueryOrder
+	};
+	use serde_json::json;
+	use uuid::Uuid;
 
-	use super::{next_status, reply_parts, typing_gap};
+	use super::{Reply, next_status, reply_parts, send_reply, typing_gap};
+	use crate::{api::support::discord, utils::encryption::MessageCipher};
+
+	#[tokio::test]
+	async fn a_new_fix_offer_takes_the_buttons_off_a_split_replys_last_part() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let cipher = MessageCipher::from_config(
+			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"a"
+		)
+		.expect("test step")
+		.expect("test step");
+		let contact = Uuid::new_v4();
+		let id = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 assignment, ai_disclosed) VALUES ('{id}', '{contact}', 'discord', 'open', \
+			 'agent', true); INSERT INTO support_messages (ticket_id, author_kind, \
+			 channel, content) VALUES ('{id}', 'contact', 'discord', '')"
+		))
+		.await
+		.expect("test step");
+		let offer = async |content: &str| {
+			let ticket = SupportTickets::find_by_id(id)
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			send_reply(&db, &cipher, ticket, Reply {
+				author_kind: SupportAuthorKind::Agent,
+				author_user_id: None,
+				card: None,
+				content,
+				macro_id: None,
+				article_id: None,
+				agent_run_id: None,
+				keep_status: false,
+				offers_fix: true
+			})
+			.await
+			.expect("test step")
+		};
+		let deliveries = async |kind: SupportDeliveryKind| {
+			SupportDeliveries::find()
+				.filter(support_deliveries::Column::TicketId.eq(id))
+				.filter(support_deliveries::Column::Kind.eq(kind))
+				.order_by_asc(support_deliveries::Column::NextAttemptAt)
+				.all(&db)
+				.await
+				.expect("test step")
+		};
+
+		let split = offer("try this\nthen restart").await;
+		let parts = deliveries(SupportDeliveryKind::Deliver).await;
+		assert_eq!(parts.len(), 2);
+		assert_eq!(parts[0].payload[discord::SOLVED_BUTTONS], json!(false));
+		assert_eq!(parts[1].payload[discord::SOLVED_BUTTONS], json!(true));
+		assert!(parts[0].payload["card"]["name"].is_string());
+		assert!(parts[1].payload["card"]["name"].is_null());
+
+		db.execute_unprepared(&format!(
+			"UPDATE support_deliveries SET status = 'sent', payload = payload || \
+			 jsonb_build_object('discord_message_id', '{contact}-' || \
+			 (payload->>'part')) WHERE ticket_id = '{id}'; UPDATE support_messages SET \
+			 discord_message_id = '{contact}-0' WHERE id = {}",
+			split.message.id
+		))
+		.await
+		.expect("test step");
+		offer("or this").await;
+		let edits = deliveries(SupportDeliveryKind::Edit).await;
+		assert_eq!(edits.len(), 1);
+		assert_eq!(
+			edits[0].payload["discord_message_id"],
+			json!(format!("{contact}-1"))
+		);
+		assert_eq!(edits[0].payload["content"], parts[1].payload["content"]);
+		assert_eq!(edits[0].payload["components"], json!([]));
+	}
 
 	#[test]
 	fn replies_split_by_line_and_keep_code_blocks_whole() {

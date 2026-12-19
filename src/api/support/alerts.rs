@@ -31,10 +31,15 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	admin_alerts,
+	permissions::perm,
 	support::{
 		SupportRuntime,
 		copy,
-		staff::{access::APPEAL, events::StaffEvent},
+		staff::{
+			access::{APPEAL, SupportStaff},
+			events::StaffEvent
+		},
 		stream::Presence
 	}
 };
@@ -53,6 +58,7 @@ pub(in crate::api) const AGENT_AUTO_DOWNGRADE: &str = "agent_auto_downgrade";
 pub(in crate::api) const AGENT_PACING_STEP: &str = "agent_pacing_step";
 pub(in crate::api) const AGENT_KEY_SWITCH: &str = "agent_key_switch";
 pub(in crate::api) const AGENT_POOL_EXHAUSTED: &str = "agent_pool_exhausted";
+pub(in crate::api) const AGENT_TOKEN_REJECTED: &str = "agent_token_rejected";
 pub(in crate::api) const OVERFLOW_RECONFIRM: &str = "incident_overflow_reconfirm";
 pub(in crate::api) const RELEASE_CHECKS_FAILING: &str = "release_checks_failing";
 pub(in crate::api) const FIXED_VERSION_UNANSWERED: &str = "fixed_version_unanswered";
@@ -67,6 +73,8 @@ pub(in crate::api) const INCIDENT_ISSUE_CLOSED: &str = "incident_issue_closed";
 pub(in crate::api) const PRIVACY_EDIT_FAILING: &str = "privacy_edit_failing";
 pub(in crate::api) const AGENT_CANARY_ROLLBACK: &str = "agent_canary_rollback";
 pub(in crate::api) const AGENT_CANARY_EXPIRED: &str = "agent_canary_expired";
+pub(in crate::api) const ADMIN_ALERT: &str = "admin_alert";
+pub(in crate::api) const ISSUE_ALERT: &str = "issue_alert";
 const NOT_IN_FEED: [&str; 1] = [KB_GAP];
 const NO_PUSH: [&str; 2] = [KB_GAP, DELIVERY_FAILED];
 
@@ -75,7 +83,6 @@ const ISSUE_CANDIDATE_LINKS: usize = 5;
 const ISSUE_CANDIDATE_WINDOW: TimeDelta = TimeDelta::hours(24);
 const ISSUE_SOURCE: &str = "issue";
 const DOWN_AFTER: TimeDelta = TimeDelta::minutes(2);
-const SLOTS: [i16; 3] = [1, 2, 3];
 pub(super) const FEED_UPSERT: &str = "feed_upsert";
 pub(super) const FEED_REMOVE: &str = "feed_remove";
 
@@ -150,6 +157,24 @@ pub(super) async fn issue_candidate(
 	.map(Some)
 }
 
+pub(in crate::api) async fn raise_admin_alert(state: &ApiState, data: Value) {
+	match raise(&state.database, ADMIN_ALERT, data).await {
+		Ok(alert) => announce(&state.support_runtime, &alert),
+		Err(error) => tracing::warn!(%error, "unable to raise an admin alert")
+	}
+}
+
+pub(super) fn actor_of(data: &Value) -> Option<i32> {
+	data.get("actor_user_id")
+		.and_then(Value::as_i64)
+		.and_then(|id| i32::try_from(id).ok())
+}
+
+pub(super) fn shown_to(staff: &SupportStaff, kind: &str, data: &Value) -> bool {
+	kind != ADMIN_ALERT
+		|| (staff.holds(perm::ADMINISTRATOR) && actor_of(data) != Some(staff.user.id))
+}
+
 pub(super) async fn resolve(
 	db: &impl ConnectionTrait,
 	alert: support_alerts::Model
@@ -168,7 +193,10 @@ pub(super) fn announce(runtime: &SupportRuntime, alert: &support_alerts::Model) 
 	}
 	runtime.push().alert(alert);
 	let (name, data) = if alert.resolved_at.is_some() {
-		(FEED_REMOVE, json!({ "kind": "alert", "id": alert.id }))
+		(
+			FEED_REMOVE,
+			json!({ "kind": "alert", "id": alert.id, "alert": view(alert) })
+		)
 	} else {
 		(
 			FEED_UPSERT,
@@ -308,6 +336,10 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 		(AGENT_PACING_STEP, ..) => "Agent pacing stepped down for today.".to_owned(),
 		(AGENT_KEY_SWITCH, ..) => "The agent switched to another API key.".to_owned(),
 		(AGENT_POOL_EXHAUSTED, ..) => "Every agent API key is used up.".to_owned(),
+		(AGENT_TOKEN_REJECTED, ..) => "The backend refused the agent worker's API token. \
+		                                Give it the support_agent scope and the \
+		                                SUPPORT_AGENT permission."
+			.to_owned(),
 		(OVERFLOW_RECONFIRM, ..) =>
 			"Incident overflow needs to be confirmed again.".to_owned(),
 		(RELEASE_CHECKS_FAILING, ..) =>
@@ -319,6 +351,7 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 			"Ticket #{number} mentions self-harm or a threat. It went to the team with \
 			 high priority."
 		),
+		(ADMIN_ALERT, ..) => admin_alerts::describe(&alert.data),
 		(PRIVACY_EDIT_FAILING, ..) => "A GitHub issue still shows a deleted player's \
 		                               details. Editing it failed 5 times."
 			.to_owned(),
@@ -349,27 +382,26 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Target {
 	Service,
-	Bot(i16)
+	Bot
 }
 
 impl Target {
 	fn all() -> impl Iterator<Item = Self> {
-		[Self::Service].into_iter().chain(SLOTS.map(Self::Bot))
+		[Self::Service, Self::Bot].into_iter()
 	}
 
 	fn kind(self) -> &'static str {
 		match self {
 			Self::Service => BOT_SERVICE_DOWN,
-			Self::Bot(_) => BOT_GATEWAY_DOWN
+			Self::Bot => BOT_GATEWAY_DOWN
 		}
 	}
 
 	fn data(self, since: DateTime<Utc>) -> Value {
 		match self {
 			Self::Service => json!({ "down_since": since }),
-			Self::Bot(slot) => json!({
-				"slot": slot,
-				"bot": bot_name(slot),
+			Self::Bot => json!({
+				"bot": BOT_NAME,
 				"down_since": since,
 			})
 		}
@@ -378,19 +410,13 @@ impl Target {
 	fn of(alert: &support_alerts::Model) -> Option<Self> {
 		match alert.kind.as_str() {
 			BOT_SERVICE_DOWN => Some(Self::Service),
-			BOT_GATEWAY_DOWN => alert
-				.data
-				.get("slot")
-				.and_then(Value::as_i64)
-				.and_then(|slot| i16::try_from(slot).ok())
-				.filter(|slot| SLOTS.contains(slot))
-				.map(Self::Bot),
+			BOT_GATEWAY_DOWN => Some(Self::Bot),
 			_ => None
 		}
 	}
 }
 
-fn bot_name(slot: i16) -> String { format!("Polyfrost Support {slot}") }
+const BOT_NAME: &str = "Polyfrost Support";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Health {
@@ -402,25 +428,19 @@ enum Health {
 fn health(
 	target: Target,
 	service: Presence,
-	bots: &[Presence; 3],
+	bot: Presence,
 	known_bot: bool,
 	started: DateTime<Utc>
 ) -> Health {
 	if !service.connected {
 		return match target {
 			Target::Service => Health::Down(service.since.unwrap_or(started)),
-			Target::Bot(_) => Health::Unknown
+			Target::Bot => Health::Unknown
 		};
 	}
-	let Target::Bot(slot) = target else {
+	if target == Target::Service {
 		return Health::Up;
-	};
-	let Some(bot) = usize::try_from(slot - 1)
-		.ok()
-		.and_then(|index| bots.get(index))
-	else {
-		return Health::Unknown;
-	};
+	}
 	match (bot.connected, bot.since) {
 		(true, _) => Health::Up,
 		(false, Some(since)) => Health::Down(since),
@@ -507,14 +527,14 @@ pub(in crate::api) fn spawn_alert_watcher(state: ApiState) {
 			let Some(open) = open.as_mut() else { continue };
 			let hub = runtime.stream();
 			let service = hub.service();
-			let bots = hub.bots();
+			let bot = hub.bot();
 			let now = Utc::now();
 			for target in Target::all() {
 				let known_bot = match target {
-					Target::Bot(slot) => runtime.bot_user_id(slot).is_some(),
+					Target::Bot => runtime.bot_user_id().is_some(),
 					Target::Service => false
 				};
-				let health = health(target, service, &bots, known_bot, started);
+				let health = health(target, service, bot, known_bot, started);
 				if let Err(error) = apply(&state, open, target, health, now).await {
 					tracing::warn!(%error, kind = target.kind(), "unable to update a support alert");
 				}
@@ -539,13 +559,13 @@ mod tests {
 
 	#[test]
 	fn the_service_alert_waits_two_minutes() {
-		let bots = [presence(true, Some(5)); 3];
+		let bot = presence(true, Some(5));
 		let started = Utc::now() - TimeDelta::minutes(10);
 		let now = Utc::now();
 		let short = health(
 			Target::Service,
 			presence(false, Some(1)),
-			&bots,
+			bot,
 			false,
 			started
 		);
@@ -553,7 +573,7 @@ mod tests {
 		let long = health(
 			Target::Service,
 			presence(false, Some(3)),
-			&bots,
+			bot,
 			false,
 			started
 		);
@@ -561,7 +581,7 @@ mod tests {
 		let never = health(
 			Target::Service,
 			presence(false, None),
-			&bots,
+			bot,
 			false,
 			started
 		);
@@ -570,7 +590,7 @@ mod tests {
 			health(
 				Target::Service,
 				presence(true, Some(3)),
-				&bots,
+				bot,
 				false,
 				started
 			),
@@ -582,31 +602,24 @@ mod tests {
 	fn bot_alerts_need_a_connected_service() {
 		let started = Utc::now() - TimeDelta::minutes(10);
 		let now = Utc::now();
-		let bots = [
-			presence(false, Some(3)),
-			presence(true, Some(3)),
-			presence(false, None)
-		];
+		let down = presence(false, Some(3));
+		let up = presence(true, Some(3));
+		let never = presence(false, None);
 		let service = presence(true, Some(5));
 		assert!(
-			should_raise(health(Target::Bot(1), service, &bots, true, started), now)
-				.is_some()
+			should_raise(health(Target::Bot, service, down, true, started), now).is_some()
 		);
-		assert_eq!(
-			health(Target::Bot(2), service, &bots, true, started),
-			Health::Up
-		);
+		assert_eq!(health(Target::Bot, service, up, true, started), Health::Up);
 		assert!(
-			should_raise(health(Target::Bot(3), service, &bots, true, started), now)
-				.is_some()
+			should_raise(health(Target::Bot, service, never, true, started), now).is_some()
 		);
 		assert_eq!(
-			health(Target::Bot(3), service, &bots, false, started),
+			health(Target::Bot, service, never, false, started),
 			Health::Unknown
 		);
 		let offline = presence(false, Some(5));
 		assert_eq!(
-			health(Target::Bot(1), offline, &bots, true, started),
+			health(Target::Bot, offline, down, true, started),
 			Health::Unknown
 		);
 	}

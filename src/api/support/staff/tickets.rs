@@ -86,12 +86,12 @@ use crate::{
 			requests,
 			rules,
 			screening::REFUSED,
-			slots,
 			snooze::{self, SnoozeRelease},
 			staff::{
 				TicketPath,
 				access::{APPEAL, ManageGate, Need, Ownership, ReadGate, StaffGate},
 				ownership::apply_assignee,
+				public_name,
 				test_builds::{self, TestBuildView},
 				views::{
 					StaffAttachment,
@@ -199,7 +199,8 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 their projects' issues; `appeal` tickets need `VIEW_REPORTS`. `unread` is \
 			 set when the player wrote after you last opened the ticket. \
 			 `handoff_reason` is the agent's reason on a ticket it handed off and \
-			 nobody has taken yet. `last_activity_at` is the newest message the player \
+			 nobody has taken yet, and `handoff_detail` the plain text behind it \
+			 when there is one. `last_activity_at` is the newest message the player \
 			 can see. `last_agent_action` is the outcome of the agent's latest turn, \
 			 and `agent_typing` is true while a turn runs."
 		)
@@ -596,13 +597,18 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 leaving out refusals and cleared flags. Opening a ticket marks its \
 			 messages read for you, so `unread` is false here and in the queue until \
 			 the player writes again. `mark_read=false` reads it without marking \
-			 anything read, for previews; `unread` then says whether the player wrote \
-			 after you last opened it. `watching` says whether you watch it. `findings` \
-			 lists what the agent added to the shared findings store from this ticket, \
-			 oldest first. `tracked_issues` lists the separate problems tracked in the \
-			 ticket; edit them with `putSupportTrackedIssue`. A `SUPPORT_DEV` \
-			 maintainer without `VIEW_SUPPORT` gets `view: maintainer`, which leaves \
-			 out `contact` and `user` (both null)."
+			 anything read, for previews; `unread` then says whether the player \
+			 wrote after you last opened it. `watching` says whether you watch it. \
+			 `findings` lists what the agent added to the shared findings store from \
+			 this ticket, oldest first. `tracked_issues` lists the separate problems \
+			 tracked in the ticket; edit them with `putSupportTrackedIssue`. A \
+			 `SUPPORT_DEV` maintainer without `VIEW_SUPPORT` gets `view: maintainer`, \
+			 which leaves out `contact` and `user` (both null). A staff message's \
+			 `author_name` is the name players see (the author's public name when \
+			 set) and `author_account_name` is the account name. A `rule` event's \
+			 `reply_id` is the automatic reply it sent; `resolved` says whether the \
+			 rule resolved the ticket, with the resolution in `resolved_as` and \
+			 `resolved_detail`."
 		)
 		.tag("support")
 }
@@ -1347,11 +1353,10 @@ pub(super) async fn put(
 		ticket = active.update(&txn).await?;
 	}
 
-	let name = contacts::display_name(&staff.user);
+	let name = public_name::shown_name(&txn, &staff.user).await?;
 	let mut lines = Vec::new();
 	let mut released = Vec::new();
 	let mut orphans = Vec::new();
-	let mut filled = Vec::new();
 	match target {
 		None =>
 			if let Some(resolution) = body.resolution {
@@ -1421,7 +1426,6 @@ pub(super) async fn put(
 				active.resolved_at = Set(Some(now));
 			}
 			ticket = active.update(&txn).await?;
-			filled = slots::fill_freed(&txn, Some(cipher), contact.id).await?;
 			lines.push(
 				messages::system_line(&txn, cipher, ticket.id, copy::CLOSED_LINE).await?
 			);
@@ -1487,9 +1491,6 @@ pub(super) async fn put(
 		.staff_events()
 		.messages(&ticket, released.iter().chain(&lines));
 	runtime.staff_events().settled(&settled);
-	for filled_ticket in &filled {
-		runtime.staff_events().ticket_updated(filled_ticket);
-	}
 	rules::spawn_for_settled(&state, &settled);
 	rules::spawn_for_rows(&state, ticket.id, &released);
 	if let Some(user) = &user {
@@ -1497,9 +1498,6 @@ pub(super) async fn put(
 		rows.extend(lines);
 		announce_messages(&state, user, &ticket, rows).await;
 		announce_ticket(&state, user, &ticket).await;
-		for filled_ticket in &filled {
-			announce_ticket(&state, user, filled_ticket).await;
-		}
 		announce_settled(&state, user, &settled).await;
 	}
 	let summary = summaries(

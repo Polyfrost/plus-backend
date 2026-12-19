@@ -31,9 +31,11 @@ pub(in crate::api) use self::{
 		holding_slot_rules,
 	},
 	realtime::{
-		ActiveEmote, ConnectionCounts, ConnectionId, PlayerRuntimeState, PlaytimeSession,
+		ActiveEmote, Activity, ActivityKind, ClientFeature, ConnectionCounts,
+		ConnectionId, CustomStatus, EndedActivity, PlayerRuntimeState, PlaytimeSession,
+		PresenceView,
 		RealtimeConnection, RealtimeState, effective_status, holds_game_connection,
-		shows_badge,
+		shows_badge, visible_custom_status,
 	},
 };
 use uuid::Uuid;
@@ -42,6 +44,7 @@ use crate::{
 	api::{
 		api_tokens::ApiTokens,
 		eos::EosClient,
+		impersonation::Impersonations,
 		lockouts::LockoutLog,
 		oauth::OauthConfig,
 		rate_limit::{RateLimiter, RequestLimits},
@@ -50,7 +53,7 @@ use crate::{
 		v0::{
 			account::links::{self, DiscordOAuth},
 			bonuses::{self, BonusCatalog},
-			cosmetics::{CachedAssetInfo, spawn_catalog_notifier},
+			cosmetics::{CachedAssetInfo, CosmeticInfo, spawn_catalog_notifier},
 			oidc::{self, AuthorizationCode, OidcSigningKey},
 		},
 		v1::SyncStorage,
@@ -64,10 +67,11 @@ use crate::{
 
 /// How long to wait for a free database connection before giving up.
 const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Upper bound on pooled database connections. sqlx defaults to 10, which
-/// runs dry at peak traffic; postgres allows 100 across all services.
-const DATABASE_MAX_CONNECTIONS: u32 = 30;
 /// How long a player must wait between global chat messages.
+/// Filters are a closed set (type x sort_by x sort), so this never evicts.
+const COSMETICS_LIST_ENTRIES: u64 = 256;
+const COSMETICS_LIST_TTL: Duration = Duration::from_secs(60);
+
 const GLOBAL_CHAT_COOLDOWN: Duration = Duration::from_secs(2);
 /// The window one address's checkout attempts are counted over.
 const CHECKOUT_COOLDOWN: Duration = Duration::from_secs(60);
@@ -93,6 +97,8 @@ const PARTY_INVITES_PER_WINDOW: u32 = 20;
 const VOICE_WINDOW: Duration = Duration::from_secs(60);
 const VOICE_REQUESTS_PER_WINDOW: u32 = 10;
 const PARTY_STATE_WINDOW: Duration = Duration::from_secs(1);
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
+const ACTIVITY_CHANGES_PER_WINDOW: u32 = 20;
 const PARTY_STATES_PER_WINDOW: u32 = 8;
 const PLAY_TOGETHER_WINDOW: Duration = Duration::from_secs(60);
 const PLAY_TOGETHERS_PER_WINDOW: u32 = 6;
@@ -100,6 +106,15 @@ const PLAY_RESPONSE_WINDOW: Duration = Duration::from_secs(60);
 const PLAY_RESPONSES_PER_WINDOW: u32 = 30;
 const HOSTED_JOIN_WINDOW: Duration = Duration::from_secs(60);
 const HOSTED_JOINS_PER_WINDOW: u32 = 10;
+const SOCIAL_SETTINGS_WINDOW: Duration = Duration::from_secs(60);
+const SOCIAL_SETTINGS_PER_WINDOW: u32 = 30;
+const GROUP_CHANGE_WINDOW: Duration = Duration::from_secs(60);
+const GROUP_CHANGES_PER_WINDOW: u32 = 30;
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const PROFILE_EDITS_PER_HOUR: u32 = 10;
+const REPORTS_PER_HOUR: u32 = 3;
+const PROFILE_VIEW_WINDOW: Duration = Duration::from_secs(60);
+const PROFILE_VIEWS_PER_WINDOW: u32 = 120;
 const GIFT_CODE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const GIFT_CODES_PER_WINDOW: u32 = 10;
 const SHARED_EMOTE_WINDOW: Duration = Duration::from_secs(60);
@@ -141,6 +156,7 @@ pub(super) struct ApiStateInner {
 	pub(super) s3_public_url: Arc<str>,
 	pub(super) asset_cache: Cache<i32, CachedAssetInfo>,
 	pub(super) realtime: RealtimeState,
+	pub(super) impersonations: Impersonations,
 	pub(super) equipment_persist: PersistQueue<
 		EquipmentPersistence,
 		(Uuid, entities::sea_orm_active_enums::BodySlot),
@@ -173,6 +189,7 @@ pub(super) struct ApiStateInner {
 	pub(super) friend_request_limit: RateLimiter<i32>,
 	pub(super) party_invite_limit: RateLimiter<i32>,
 	pub(super) party_state_limit: RateLimiter<ConnectionId>,
+	pub(super) activity_limit: RateLimiter<ConnectionId>,
 	pub(super) voice_token_limit: RateLimiter<i32>,
 	pub(super) voice_pass_limit: RateLimiter<i32>,
 	pub(super) play_together_limit: RateLimiter<i32>,
@@ -189,7 +206,15 @@ pub(super) struct ApiStateInner {
 	pub(super) bonus_catalog: BonusCatalog,
 	pub(super) bonus_preview_limit: RateLimiter<i32>,
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
+	/// `/cosmetics` results keyed by their filters. Dropped on catalog changes;
+	/// the TTL picks up purchase counts for popularity sorting.
+	pub(super) cosmetics_list: Cache<String, Arc<Vec<CosmeticInfo>>>,
 	pub(super) pricing_regions: RegionCache,
+	pub(super) social_settings_limit: RateLimiter<i32>,
+	pub(super) profile_edit_limit: RateLimiter<i32>,
+	pub(super) profile_view_limit: RateLimiter<i32>,
+	pub(super) report_limit: RateLimiter<i32>,
+	pub(super) group_change_limit: RateLimiter<i32>,
 }
 
 #[derive(Clone)]
@@ -210,7 +235,8 @@ impl std::fmt::Debug for PayNowApiState {
 impl ApiState {
 	#[tracing::instrument(skip_all, name = "initialize_state", level = "debug")]
 	pub(super) async fn new(args: &ServeArgs) -> Self {
-		let database = connect_database(&args.database_url).await;
+		let database =
+			connect_database(&args.database_url, args.database_max_connections).await;
 		let s3_bucket = connect_s3_bucket(args);
 		let asset_cache = build_asset_cache(&database, &s3_bucket).await;
 
@@ -250,6 +276,7 @@ impl ApiState {
 				.expect("Unable to generate paseto signing key"),
 			asset_cache,
 			realtime,
+			impersonations: Impersonations::default(),
 			equipment_persist: persistence::spawn_equipment_queue(
 				database.clone(),
 				bonus_catalog.clone(),
@@ -331,6 +358,11 @@ impl ApiState {
 				PARTY_STATES_PER_WINDOW,
 				PARTY_STATE_WINDOW,
 			),
+			activity_limit: lockouts.limiter(
+				"activity",
+				ACTIVITY_CHANGES_PER_WINDOW,
+				ACTIVITY_WINDOW,
+			),
 			voice_token_limit: lockouts.limiter(
 				"voice_tokens",
 				VOICE_REQUESTS_PER_WINDOW,
@@ -394,7 +426,32 @@ impl ApiState {
 				BONUS_PREVIEW_WINDOW,
 			),
 			color_slot_scans: Cache::builder().max_capacity(COLOR_SLOT_SCANS).build(),
+			cosmetics_list: Cache::builder()
+				.max_capacity(COSMETICS_LIST_ENTRIES)
+				.time_to_live(COSMETICS_LIST_TTL)
+				.build(),
 			pricing_regions: RegionCache::new(),
+			social_settings_limit: lockouts.limiter(
+				"social_settings",
+				SOCIAL_SETTINGS_PER_WINDOW,
+				SOCIAL_SETTINGS_WINDOW,
+			),
+			profile_edit_limit: lockouts.limiter(
+				"profile_edits",
+				PROFILE_EDITS_PER_HOUR,
+				HOUR,
+			),
+			profile_view_limit: lockouts.limiter(
+				"profile_views",
+				PROFILE_VIEWS_PER_WINDOW,
+				PROFILE_VIEW_WINDOW,
+			),
+			report_limit: lockouts.limiter("reports", REPORTS_PER_HOUR, HOUR),
+			group_change_limit: lockouts.limiter(
+				"group_changes",
+				GROUP_CHANGES_PER_WINDOW,
+				GROUP_CHANGE_WINDOW,
+			),
 			s3_public_url: args.s3_public_url.trim_end_matches('/').into(),
 			s3_bucket,
 			database,
@@ -443,13 +500,16 @@ impl PayNowApiState {
 }
 
 /// Connects to the database and brings it up to the latest migration.
-async fn connect_database(database_url: &str) -> DatabaseConnection {
+async fn connect_database(
+	database_url: &str,
+	max_connections: u32,
+) -> DatabaseConnection {
 	info!("Attempting to create database connection");
 	let database = Database::connect({
 		let mut opts = ConnectOptions::new(database_url);
 
 		opts.acquire_timeout(DATABASE_ACQUIRE_TIMEOUT);
-		opts.max_connections(DATABASE_MAX_CONNECTIONS);
+		opts.max_connections(max_connections);
 		// sqlx already pings every connection as it returns to the pool.
 		opts.test_before_acquire(false);
 		opts.sqlx_logging(false);
