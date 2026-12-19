@@ -1220,10 +1220,7 @@ async fn close_out(
 			.stream()
 			.typing_stopped(discord_user_id);
 	}
-	if !turn.replied {
-		let added = requests::unannounced(db, turn).await?;
-		ticket_requests::tell_discord(state, db, &ticket, &contact, &added).await?;
-	}
+	state.support_runtime.stream().wake();
 	Ok(())
 }
 
@@ -1272,6 +1269,13 @@ pub(super) async fn end(
 	active.screening_error = Set(screening_error);
 	active.skip_breaker = Set(skip_breaker);
 	let ended = active.update(&txn).await?;
+	if !ended.replied
+		&& let Some(ticket) = tickets::by_id(&txn, path.id).await?
+		&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
+	{
+		let added = requests::unannounced(&txn, &ended).await?;
+		ticket_requests::tell_discord(&state, &txn, &ticket, &contact, &added).await?;
+	}
 	txn.commit().await?;
 	if let Err(error) = close_out(&state, &ended).await {
 		tracing::warn!(%error, "couldn't tell Discord a turn ended");

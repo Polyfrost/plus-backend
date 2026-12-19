@@ -49,6 +49,7 @@ use crate::{
 			copy,
 			deliveries,
 			discord::{self, Say},
+			encrypted::open_delivery_components,
 			escalation,
 			events,
 			held,
@@ -747,6 +748,15 @@ async fn drop_delivery(
 	Ok(())
 }
 
+/// Which pieces go when a message needs fewer of them. Buttons and files can't
+/// move to another piece, so the ones without any go first.
+fn spare_pieces(bare: &[bool], spare: usize) -> Vec<usize> {
+	let mut order: Vec<usize> = (0..bare.len()).collect();
+	order.sort_by_key(|&index| !bare[index]);
+	order.truncate(spare);
+	order
+}
+
 async fn push_discord_change(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -802,15 +812,23 @@ async fn push_discord_change(
 		active.update(db).await?;
 	}
 	let shown = live.len();
-	// The last message has the buttons and files, so spare ones go from the top.
-	let spare = shown.saturating_sub(parts);
+	let bare = live
+		.iter()
+		.map(|row| {
+			let rows = open_delivery_components(cipher, Some(&live_components(row)))?;
+			Ok(rows.as_array().is_none_or(Vec::is_empty)
+				&& Card::from_value(row.payload.get(CARD)).files.is_empty())
+		})
+		.collect::<SupportResult<Vec<bool>>>()?;
+	let spare = spare_pieces(&bare, shown.saturating_sub(parts));
+	let mut kept = 0..;
 	for (index, row) in live.into_iter().enumerate() {
-		let Some(part) = index.checked_sub(spare) else {
+		if spare.contains(&index) {
 			drop_delivery(db, message, row).await?;
 			continue;
-		};
+		}
 		let piece = Card {
-			part,
+			part: kept.next().unwrap_or_default(),
 			files: Card::from_value(row.payload.get(CARD)).files,
 			..card.clone()
 		};
@@ -1005,7 +1023,14 @@ pub(super) async fn delete_message(
 mod tests {
 	use entities::sea_orm_active_enums::SupportTicketStatus;
 
-	use super::{edited_text, next_status};
+	use super::{edited_text, next_status, spare_pieces};
+
+	#[test]
+	fn pieces_with_buttons_or_files_go_last() {
+		assert_eq!(spare_pieces(&[false, true], 1), [1]);
+		assert_eq!(spare_pieces(&[true, true, false], 2), [0, 1]);
+		assert!(spare_pieces(&[true, false], 0).is_empty());
+	}
 
 	#[test]
 	fn public_replies_wait_on_the_player_except_on_hold_and_solved() {

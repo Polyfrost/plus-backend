@@ -183,7 +183,8 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 On a ticket a person owns, a Solved check may only resolve it or put it \
 			 back on hold, with `agent_notes` (`409 not_agent_owned` otherwise). In \
 			 shadow and draft modes the other fields wait with the turn's draft, and \
-			 `409 reply_first` until the turn has one. In `send` mode, when the turn's \
+			 `409 reply_first` until the turn has one. An uncategorised ticket's \
+			 category doesn't wait, unless the status or a snooze changes with it. In `send` mode, when the turn's \
 			 reply is held for link approval, the other fields wait with it and apply \
 			 once it goes out (`waiting: link_approval`); they're dropped with it if it \
 			 never does, and if one stops passing these checks before then, only that \
@@ -834,7 +835,10 @@ pub(super) async fn put(
 	let projects_before = ticket.project_ids.clone();
 	let mut drafted = false;
 	let mut waiting = None;
-	let applied = if fields.notes_only() {
+	// Only a set category says which mode the ticket is in, so it can't wait for a
+	// draft written under another one.
+	let sorts = ticket.category.is_none() && fields.category.is_some() && !moves;
+	let applied = if fields.notes_only() || sorts {
 		apply(&txn, cipher, &settings, ticket, fields, Some(caller.run_id)).await?
 	} else {
 		match drafts::act(&txn, mode, &held.turn).await? {

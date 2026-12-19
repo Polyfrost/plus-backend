@@ -46,6 +46,7 @@ use crate::api::{
 			AgentCaller,
 			AgentTicketPath,
 			drafts::{self, Act, draft_mode},
+			require_category,
 			require_on,
 			turns::hold_turn
 		},
@@ -638,7 +639,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 issue the ticket goes `on_hold`; on an issue \
 			 closed as completed with its fixed version set, the ticket gets a release \
 			 watch. In shadow and draft modes those wait with the turn's draft \
-			 (`drafted`, `409 reply_first` until the turn has one). The ticket doesn't \
+			 (`drafted`, `409 reply_first` until the turn has one). `409 \
+			 category_first` as for a reply. The ticket doesn't \
 			 resolve on its own: resolve it as `bug_filed` when the issue is open. \
 			 `workaround` is the issue's staff-approved workaround for the bug-filed \
 			 reply, or null. Five \
@@ -693,6 +695,7 @@ pub(super) async fn link(
 	let ticket = held.ticket;
 	agent_owned(&ticket)?;
 	let mode = require_on(&settings, &ticket)?;
+	require_category(&settings, &ticket, mode)?;
 	let act = drafts::act(&txn, mode, &held.turn).await?;
 	let issue = SupportIssues::find_by_id(issue_id)
 		.lock_exclusive()

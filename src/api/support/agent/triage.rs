@@ -153,18 +153,6 @@ pub(in crate::api) fn quiet_window(agent: &SupportAgentSettings) -> TimeDelta {
 		.unwrap_or(TimeDelta::seconds(30))
 }
 
-pub(in crate::api) fn wait_after(
-	agent: &SupportAgentSettings,
-	content: &str,
-	attachments: usize
-) -> TimeDelta {
-	if complete(content, attachments) {
-		TimeDelta::zero()
-	} else {
-		quiet_window(agent)
-	}
-}
-
 pub(in crate::api) async fn covered_since(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid

@@ -319,11 +319,18 @@ async fn timeout_one(
 		.one(&txn)
 		.await?
 	{
-		if !turn.replied
-			&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
-		{
-			let added = requests::unannounced(&txn, &turn).await?;
-			ticket_requests::tell_discord(state, &txn, &ticket, &contact, &added).await?;
+		if let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await? {
+			if let Some(discord_user_id) = &contact.discord_user_id {
+				state
+					.support_runtime
+					.stream()
+					.typing_stopped(discord_user_id);
+			}
+			if !turn.replied {
+				let added = requests::unannounced(&txn, &turn).await?;
+				ticket_requests::tell_discord(state, &txn, &ticket, &contact, &added)
+					.await?;
+			}
 		}
 		let mut active: support_agent_turns::ActiveModel = turn.into();
 		active.ended_at = Set(Some(now));
