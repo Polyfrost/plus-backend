@@ -509,22 +509,22 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			"Files a GitHub issue from the template fields in an allowlisted repo (`422 \
 			 repo_not_allowed`) and links the ticket to it. The backend renders the \
 			 body and checks every field for personal data first (`422 personal_data` \
-			 names the field). A filed bug isn't a fix: keep the ticket open, or put it \
-			 `on_hold` with `snooze_release` for the release that fixes it. The issue \
-			 is saved as a draft instead when the ticket or the issue's project is in \
-			 shadow or draft mode (`draft_reason: mode`), or when the agent already \
-			 filed `support.issues.daily_cap` issues in the repo today (`draft_reason: \
-			 cap`); the ticket then goes `on_hold`, in shadow and draft only once staff \
-			 send the turn's draft (`drafted`). When GitHub refuses, is down or the app \
+			 names the field). The ticket doesn't resolve on its own: resolve it as \
+			 `bug_filed` once the issue is filed. The issue is saved as a draft instead \
+			 when the ticket or the issue's project is in shadow or draft mode \
+			 (`draft_reason: mode`), or when the agent already filed \
+			 `support.issues.daily_cap` issues in the repo today (`draft_reason: cap`); \
+			 the ticket then goes `on_hold`, in shadow and draft only once staff send \
+			 the turn's draft (`drafted`). When GitHub refuses, is down or the app \
 			 isn't set up, the issue is saved as a draft (`draft_reason: \
 			 github_error`), the ticket goes `on_hold`, and the route answers `502 \
 			 github_unavailable` with the draft's `issue_id`. `409 issue_filing` while \
 			 another filing for the ticket runs, `409 reply_first` in shadow and draft \
 			 until the turn has a reply, `409 turn_stale`, `409 gathering_only`, `409 \
 			 not_agent_owned`, `409 category_first` as for a reply, `403` when the \
-			 agent is off for the repo's bug issues. `key` attaches the issue to that tracked issue (`support_agent_issues`), \
-			 creating it `open` when new, which a resolved or closed ticket refuses \
-			 (`409 resolved`)."
+			 agent is off for the repo's bug issues. `key` attaches the issue to that \
+			 tracked issue (`support_agent_issues`), creating it `open` when new, which \
+			 a resolved or closed ticket refuses (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
@@ -706,15 +706,15 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 issue the ticket goes `on_hold`; on an issue closed as completed with its \
 			 fixed version set, the ticket gets a release watch. In shadow and draft \
 			 modes those wait with the turn's draft (`drafted`, `409 reply_first` until \
-			 the turn has one). Linking never resolves the ticket: while the issue is \
-			 open, keep it open or `on_hold` with `snooze_release` for the release that \
-			 fixes it. `workaround` is the issue's staff-approved workaround for the \
+			 the turn has one). `409 category_first` as for a reply. The ticket doesn't \
+			 resolve on its own: resolve it as `bug_filed` when the issue is open. \
+			 `workaround` is the issue's staff-approved workaround for the bug-filed \
 			 reply, or null. Five tickets linked to one issue within 24 hours raise an \
 			 incident candidate. `key` attaches the issue to that tracked issue \
 			 (`support_agent_issues`), creating it `open` when new, which a resolved or \
 			 closed ticket refuses (`409 resolved`). `409 issue_gone` when the issue is \
 			 gone from GitHub, `409 turn_stale`, `409 gathering_only`, `409 \
-			 not_agent_owned`, `409 category_first` as for a reply."
+			 not_agent_owned`."
 		)
 		.tag("support-agent")
 }

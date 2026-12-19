@@ -74,6 +74,7 @@ use crate::{
 				clean_language,
 				clean_tags,
 				detail_for,
+				has_filed_issue,
 				validate_resolution
 			},
 			tickets
@@ -179,21 +180,19 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 every one `done` and `on_hold` needs none `open` (`422 issues_open` names \
 			 them). `resolved` needs a `resolution`: `fixed`, `answered`, `user_error`, \
 			 `third_party_mod` (with `resolution_detail`), `player_setup`, \
-			 `self_resolved`, and `not_support`, `unsupported` or `wont_fix` only after \
-			 a reply that used a macro setting them (or `wont_fix` when a linked issue \
-			 closed as not planned). A filed bug isn't a fix: `bug_filed` is refused \
-			 (`422 bug_filed`); put the ticket `on_hold` with `snooze_release` for the \
-			 fixed release instead, which reopens it when that release ships. A ticket \
-			 tagged `workaround` can't be resolved (`422 workaround`); drop the tag \
-			 only once the real fix reached the player. `self_resolved` needs a player \
-			 message this turn covers (`422 not_confirmed`). `agent_notes` is at most \
-			 40 lines. While gathering info only `agent_notes` is allowed (`409 \
-			 gathering_only`). On a ticket a person owns, a Solved check may only \
-			 resolve it or put it back on hold, with `agent_notes` (`409 \
-			 not_agent_owned` otherwise). In shadow and draft modes the other fields \
-			 wait with the turn's draft, and `409 reply_first` until the turn has one. \
-			 An update that gives an uncategorised ticket its category doesn't wait, \
-			 unless it also changes the status or a snooze. In `send` mode, when the turn's reply is held for link approval, the other \
+			 `self_resolved`, `bug_filed` (with a filed linked issue), and \
+			 `not_support`, `unsupported` or `wont_fix` only after a reply that used a \
+			 macro setting them (or `wont_fix` when a linked issue closed as not \
+			 planned). A ticket tagged `workaround` resolves only as `bug_filed` (`422 \
+			 workaround`). `self_resolved` needs a player message this turn covers \
+			 (`422 not_confirmed`). `agent_notes` is at most 40 lines. While gathering \
+			 info only `agent_notes` is allowed (`409 gathering_only`). On a ticket a \
+			 person owns, a Solved check may only resolve it or put it back on hold, \
+			 with `agent_notes` (`409 not_agent_owned` otherwise). In shadow and draft \
+			 modes the other fields wait with the turn's draft, and `409 reply_first` \
+			 until the turn has one. An update that gives an uncategorised ticket its \
+			 category doesn't wait, unless it also changes the status or a snooze. In \
+			 `send` mode, when the turn's reply is held for link approval, the other \
 			 fields wait with it and apply once it goes out (`waiting: link_approval`); \
 			 they're dropped with it if it never does, and if one stops passing these \
 			 checks before then, only that change is dropped. Once the turn's reply is \
@@ -213,6 +212,7 @@ fn agent_resolution(resolution: SupportResolution) -> bool {
 			| SupportResolution::ThirdPartyMod
 			| SupportResolution::PlayerSetup
 			| SupportResolution::SelfResolved
+			| SupportResolution::BugFiled
 			| SupportResolution::NotSupport
 			| SupportResolution::Unsupported
 			| SupportResolution::WontFix
@@ -229,15 +229,6 @@ fn macro_only(resolution: SupportResolution) -> bool {
 }
 
 pub(super) fn check_issue_resolution(resolution: SupportResolution) -> SupportResult<()> {
-	if resolution == SupportResolution::BugFiled {
-		return Err(SupportError::unprocessable(
-			"bug_filed",
-			"A filed bug isn't a fix, so the agent can't resolve as bug_filed. Set \
-			 status on_hold with snooze_release for the release that fixes it; the \
-			 ticket reopens and wakes you when that release reaches the player. Add a \
-			 release watch too if the player should hear when it ships"
-		));
-	}
 	if !agent_resolution(resolution) {
 		return Err(SupportError::invalid("The agent can't use that resolution"));
 	}
@@ -503,15 +494,23 @@ async fn check_against(
 		.unwrap_or(&ticket.tags)
 		.iter()
 		.any(|tag| tag == WORKAROUND);
-	if workaround && fields.resolution.is_some() {
+	if workaround
+		&& fields
+			.resolution
+			.is_some_and(|resolution| resolution != SupportResolution::BugFiled)
+	{
 		return Err(SupportError::unprocessable(
 			"workaround",
-			"A workaround isn't a fix: keep the ticket open, or on_hold with \
-			 snooze_release for the release that fixes it. Remove the workaround tag \
-			 only once the real fix reached the player"
+			"A workaround on our bug isn't a fix: resolve it as bug_filed once the \
+			 issue is filed"
 		));
 	}
 	match fields.resolution {
+		Some(SupportResolution::BugFiled) if !has_filed_issue(db, ticket.id).await? =>
+			Err(SupportError::unprocessable(
+				"no_issue",
+				"Link a filed issue before resolving as bug filed"
+			)),
 		Some(SupportResolution::WontFix)
 			if !macro_allows(db, ticket.id, SupportResolution::WontFix).await?
 				&& !closed_not_planned(db, ticket.id).await? =>
@@ -731,16 +730,14 @@ pub(super) async fn apply(
 					.await?
 					.ok_or(SupportError::NotFound)?;
 				let in_game = copy::persona_solved(persona::name(&ticket));
+				let on_discord = if resolution == SupportResolution::BugFiled {
+					copy::BUG_FILED_SOLVED
+				} else {
+					copy::MARKED_SOLVED
+				};
 				lines.push(messages::system_line(db, cipher, ticket.id, &in_game).await?);
-				discord::solved_line(
-					db,
-					cipher,
-					&contact,
-					&ticket,
-					copy::MARKED_SOLVED,
-					true
-				)
-				.await?;
+				discord::solved_line(db, cipher, &contact, &ticket, on_discord, true)
+					.await?;
 			}
 		}
 		Some(to) => {
@@ -1093,13 +1090,22 @@ mod tests {
 	use tokio::sync::OnceCell;
 	use uuid::Uuid;
 
-	use super::{ACTION, Fields, apply_queued, macro_resolve, tracked_gate, wait_with};
+	use super::{
+		ACTION,
+		Fields,
+		WORKAROUND,
+		apply,
+		apply_queued,
+		macro_resolve,
+		tracked_gate,
+		wait_with
+	};
 	use crate::{
 		api::{
 			settings::Settings,
 			support::{
 				SupportError,
-				agent::tracked::Open,
+				agent::tracked::{self, Actor, Open},
 				macros::MacroActions,
 				messages::{self, NewMessage}
 			}
@@ -1319,5 +1325,62 @@ mod tests {
 			.expect("test step");
 		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
 		assert_eq!(applied.ticket.resolution, Some(SupportResolution::Answered));
+	}
+
+	#[tokio::test]
+	async fn a_filed_bug_resolves_once_every_tracked_issue_is_done() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let cipher = cipher();
+		let mut ticket = new_ticket(&db, AGENT).await;
+		ticket.tags = vec![WORKAROUND.to_owned()];
+		let track = |fields: Value| {
+			let (db, cipher, ticket) = (&db, &cipher, ticket.clone());
+			let agent = &settings.support_agent;
+			async move {
+				let fields = serde_json::from_value(fields).expect("test step");
+				let change = tracked::clean("crash", &fields, Some(agent))?;
+				let actor = Actor::Agent(Uuid::new_v4());
+				tracked::write(db, cipher, ticket, vec![change], actor)
+					.await
+					.map(|written| written.reconciled.ticket)
+			}
+		};
+		let resolve = |resolution| {
+			let fields = Fields {
+				status: Some(SupportTicketStatus::Resolved),
+				resolution: Some(resolution),
+				..Fields::default()
+			};
+			apply(&db, &cipher, &settings, ticket.clone(), fields, None)
+		};
+		let bug_filed = SupportResolution::BugFiled;
+		let done = json!({ "state": "done", "resolution": "bug_filed" });
+
+		let refused = resolve(bug_filed).await.err().expect("refused");
+		assert_eq!(code(refused), "no_issue");
+		let refused = track(done.clone()).await;
+		assert_eq!(code(refused.expect_err("refused")), "no_issue");
+
+		let issue = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_issues (id, repo, number, title, state) VALUES \
+			 ('{issue}', 'test/{issue}', 1, 'Crash', 'open'); INSERT INTO \
+			 support_ticket_issues (ticket_id, issue_id) VALUES ('{}', '{issue}')",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		track(json!({ "state": "open" })).await.expect("test step");
+		let refused = resolve(bug_filed).await.err().expect("refused");
+		assert_eq!(code(refused), "issues_open");
+		track(done).await.expect("test step");
+		let refused = resolve(SupportResolution::Answered).await.err();
+		assert_eq!(code(refused.expect("refused")), "workaround");
+		let applied = resolve(bug_filed).await.expect("test step");
+		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
+		assert_eq!(applied.ticket.resolution, Some(bug_filed));
 	}
 }
