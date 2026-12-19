@@ -305,11 +305,11 @@ pub(super) async fn deliver(
 	let mut joins = Vec::new();
 	let mut escalations = Vec::new();
 	for action in &actions {
+		if passed_on(&sent.ticket, &ticket) {
+			break;
+		}
 		match action.get("kind").and_then(Value::as_str) {
 			Some(update::ACTION) => {
-				if passed_on(&sent.ticket, &ticket) {
-					continue;
-				}
 				let Some(fields) = action.get("fields").cloned() else {
 					continue;
 				};
@@ -393,7 +393,7 @@ pub(super) async fn deliver(
 	})
 }
 
-/// A queued update can hand the ticket to a person. The ones after it would
+/// A queued update can hand the ticket to a person. The actions after it would
 /// then change a ticket the agent no longer owns.
 pub(super) fn passed_on(
 	before: &support_tickets::Model,
