@@ -42,6 +42,7 @@ use crate::{
 		support::{
 			SupportResult,
 			agent::{
+				fanout,
 				handoff::{self, Handoff, Outcome, hand_off},
 				pacing,
 				requests,
@@ -135,9 +136,11 @@ pub(in crate::api) async fn sweep(
 	}
 	let mut numbers = Vec::new();
 	let mut queued = false;
+	let mut timed_out = false;
 	for row in rows {
 		match timeout_one(state, row.id, cutoff.fixed_offset(), lock).await {
 			Ok(Some(outcome)) => {
+				timed_out = true;
 				if let Outcome::Handed {
 					ticket,
 					queued: sent,
@@ -154,6 +157,9 @@ pub(in crate::api) async fn sweep(
 				tracing::warn!(id = %row.id, %error, "an agent watchdog check failed");
 			}
 		}
+	}
+	if timed_out {
+		fanout::check_breaker(state).await;
 	}
 	if !numbers.is_empty() {
 		pacing::raise(

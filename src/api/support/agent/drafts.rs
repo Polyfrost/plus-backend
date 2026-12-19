@@ -307,6 +307,9 @@ pub(super) async fn deliver(
 	for action in &actions {
 		match action.get("kind").and_then(Value::as_str) {
 			Some(update::ACTION) => {
+				if passed_on(&sent.ticket, &ticket) {
+					continue;
+				}
 				let Some(fields) = action.get("fields").cloned() else {
 					continue;
 				};
@@ -388,6 +391,16 @@ pub(super) async fn deliver(
 		moved,
 		actions: actions.len()
 	})
+}
+
+/// A queued update can hand the ticket to a person. The ones after it would
+/// then change a ticket the agent no longer owns.
+pub(super) fn passed_on(
+	before: &support_tickets::Model,
+	now: &support_tickets::Model
+) -> bool {
+	before.assignment == Some(SupportAssignment::Agent)
+		&& now.assignment != before.assignment
 }
 
 pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {

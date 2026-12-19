@@ -533,6 +533,7 @@ pub(super) async fn apply(
 	let for_person = fields.category.is_some()
 		&& fields.category != ticket.category
 		&& ticket.assignment == Some(SupportAssignment::Agent)
+		&& ticket.status != SupportTicketStatus::Resolved
 		&& human_only_category(fields.category.as_deref(), &settings.support_agent);
 	let by = json!({ "by": BY_AGENT, "run_id": run_id });
 	let write = |kind: &'static str, from: Value, to: Value| {

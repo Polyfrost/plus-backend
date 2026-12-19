@@ -167,9 +167,6 @@ pub(super) async fn latest_routed(
 		.await
 }
 
-/// Marks every piece of a split message but the last.
-pub(super) const MORE: &str = "more";
-
 pub(super) struct Say<'a> {
 	pub(super) ticket_id: Option<Uuid>,
 	pub(super) message_id: Option<i64>,
@@ -244,7 +241,7 @@ pub(super) async fn say(
 			message_id: say.message_id,
 			content: say.content,
 			components: json!([]),
-			extra: json!({ CARD: piece.to_value(), MORE: true })
+			extra: json!({ CARD: piece.to_value() })
 		})
 		.await?;
 	}

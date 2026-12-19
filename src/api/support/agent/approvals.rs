@@ -215,6 +215,9 @@ async fn release(
 	let mut ticket = sent.ticket.clone();
 	let mut lines = Vec::new();
 	for fields in queued {
+		if drafts::passed_on(&sent.ticket, &ticket) {
+			break;
+		}
 		let applied = update::apply_queued(
 			db,
 			cipher,

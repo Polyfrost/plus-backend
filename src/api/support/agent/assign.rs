@@ -53,14 +53,13 @@ pub(in crate::api) async fn plan_new(
 		intake: Intake::Leave
 	};
 	let mode = agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids);
-	// The category can still turn drafts into sent replies, so the welcome can't
-	// promise that staff check them.
-	let welcome =
-		if mode != AgentMode::Send && agent.needs_category(ticket.category.as_deref()) {
-			AgentMode::Off
-		} else {
-			mode
-		};
+	// The category can still change the mode, so the welcome can't promise who
+	// answers.
+	let welcome = if agent.needs_category(ticket.category.as_deref()) {
+		AgentMode::Off
+	} else {
+		mode
+	};
 	match ticket.assignment {
 		Some(SupportAssignment::Agent) => return Ok(leave(welcome)),
 		Some(_) => return Ok(leave(AgentMode::Off)),

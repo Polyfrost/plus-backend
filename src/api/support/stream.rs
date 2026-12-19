@@ -771,9 +771,18 @@ async fn sent(
 					follow_up = true;
 				}
 			}
-			if payload.get(discord::MORE).is_none()
-				&& let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id)
-			{
+			if let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id) {
+				let pieces_left = SupportDeliveries::find()
+					.filter(support_deliveries::Column::MessageId.eq(message_id))
+					.filter(
+						support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver)
+					)
+					.filter(
+						support_deliveries::Column::Status
+							.eq(SupportDeliveryStatus::Pending)
+					)
+					.count(&txn)
+					.await?;
 				let latest_reply = SupportMessages::find()
 					.filter(support_messages::Column::TicketId.eq(ticket_id))
 					.filter(support_messages::Column::Internal.eq(false))
@@ -786,7 +795,9 @@ async fn sent(
 					.order_by_desc(support_messages::Column::Id)
 					.one(&txn)
 					.await?;
-				if latest_reply.is_some_and(|reply| reply.id == message_id) {
+				if pieces_left == 0
+					&& latest_reply.is_some_and(|reply| reply.id == message_id)
+				{
 					SupportTickets::update_many()
 						.col_expr(support_tickets::Column::PendingSince, Expr::value(now))
 						.filter(support_tickets::Column::Id.eq(ticket_id))
