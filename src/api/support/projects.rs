@@ -34,6 +34,7 @@ const CRASH_MARKERS: [&str; 3] = [
 ];
 const SUSPECTED: &str = "suspected mods:";
 const STACKTRACE: &str = "stacktrace:";
+const PLATFORM_IDS: [&str; 3] = ["minecraft", "java", "fabricloader"];
 const FRAME_PREFIXES: [&str; 3] = ["at ", "caused by:", "j "];
 const BY_CRASH_LOG: &str = "crash_log";
 const BY_KEYWORDS: &str = "keywords";
@@ -85,7 +86,7 @@ fn looks_like_crash(lower: &str) -> bool {
 	CRASH_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
-pub(super) fn crash_lines(lower: &str) -> Vec<&str> {
+fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 	let mut suspected = Vec::new();
 	let mut frames = Vec::new();
 	let mut in_section = false;
@@ -111,8 +112,37 @@ pub(super) fn crash_lines(lower: &str) -> Vec<&str> {
 			frames.push(trimmed);
 		}
 	}
-	suspected.extend(frames);
-	suspected
+	(suspected, frames)
+}
+
+fn first_named<'a>(line: &str, ids: &[&'a str]) -> Option<&'a str> {
+	ids.iter()
+		.filter_map(|id| find_word(line, id).map(|at| (at, *id)))
+		.min_by_key(|(at, _)| *at)
+		.map(|(_, id)| id)
+}
+
+/// The mod a crash most likely comes from. The suspected list is in no useful order,
+/// so among the mods it names, the one nearest the top of the stack trace wins.
+/// `ids` are lowercase.
+pub(super) fn crash_mod<'a>(
+	lower: &str,
+	ids: impl Iterator<Item = &'a str>
+) -> Option<&'a str> {
+	let (suspected, frames) = crash_lines(lower);
+	let ids: Vec<&str> = ids.filter(|id| !PLATFORM_IDS.contains(id)).collect();
+	let named: Vec<&str> = ids
+		.iter()
+		.copied()
+		.filter(|id| suspected.iter().any(|line| find_word(line, id).is_some()))
+		.collect();
+	let first = |lines: &[&str], ids: &[&'a str]| {
+		lines.iter().find_map(|line| first_named(line, ids))
+	};
+	if named.is_empty() {
+		return first(&frames, &ids);
+	}
+	first(&frames, &named).or_else(|| first(&suspected, &named))
 }
 
 pub(super) fn crash_hit(text: &str, projects: &[ProjectKeys]) -> Option<Uuid> {
@@ -120,18 +150,12 @@ pub(super) fn crash_hit(text: &str, projects: &[ProjectKeys]) -> Option<Uuid> {
 	if !looks_like_crash(&lower) {
 		return None;
 	}
-	crash_lines(&lower).into_iter().find_map(|line| {
-		projects
-			.iter()
-			.flat_map(|project| {
-				project
-					.mod_ids
-					.iter()
-					.filter_map(|id| find_word(line, id).map(|at| (at, project.id)))
-			})
-			.min_by_key(|(at, _)| *at)
-			.map(|(_, id)| id)
-	})
+	let ids = projects.iter().flat_map(|project| &project.mod_ids);
+	let found = crash_mod(&lower, ids.map(String::as_str))?;
+	projects
+		.iter()
+		.find(|project| project.mod_ids.iter().any(|id| id == found))
+		.map(|project| project.id)
 }
 
 pub(super) fn keyword_hit(text: &str, projects: &[ProjectKeys]) -> Option<Uuid> {
@@ -338,6 +362,19 @@ mod tests {
 		assert_eq!(crash_hit(report, &projects), Some(polydium.id));
 		let without = report.replace("Polydium (polydium), Version: 1.4.31", "NONE");
 		assert_eq!(crash_hit(&without, &projects), Some(sodium.id));
+	}
+
+	#[test]
+	fn the_stack_trace_orders_the_suspected_mods() {
+		let polydium = project(&["polydium"], &[]);
+		let bundles = project(&["iris", "minecraft"], &[]);
+		let report = "---- Minecraft Crash Report ----\njava.lang.IllegalStateException\n\tat \
+		              net.minecraft.client.Minecraft.run(Minecraft.java:1)\n\tat \
+		              org.polyfrost.polydium.client.Foo.bar(Foo.java:1)\n\tat \
+		              a.B.wrapMethod$eof000$iris$bar(MixinB.java:2)\n\tSuspected Mods: Iris \
+		              (iris), Minecraft (minecraft), Polydium (polydium)\n";
+		let projects = [bundles, polydium.clone()];
+		assert_eq!(crash_hit(report, &projects), Some(polydium.id));
 	}
 
 	#[test]
