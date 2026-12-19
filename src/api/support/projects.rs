@@ -1,3 +1,5 @@
+use std::{cmp::Reverse, collections::HashSet};
+
 use chrono::Utc;
 use entities::{
 	prelude::*,
@@ -118,7 +120,7 @@ fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 fn first_named<'a>(line: &str, ids: &[&'a str]) -> Option<&'a str> {
 	ids.iter()
 		.filter_map(|id| find_word(line, id).map(|at| (at, *id)))
-		.min_by_key(|(at, _)| *at)
+		.min_by_key(|(at, id)| (*at, Reverse(id.len())))
 		.map(|(_, id)| id)
 }
 
@@ -131,11 +133,14 @@ pub(super) fn crash_mod<'a>(
 ) -> Option<&'a str> {
 	let (suspected, frames) = crash_lines(lower);
 	let ids: Vec<&str> = ids.filter(|id| !PLATFORM_IDS.contains(id)).collect();
-	let named: Vec<&str> = ids
+	// The list reads `Sodium Extra (sodium-extra)`, so the brackets hold the exact ID.
+	let listed: HashSet<&str> = suspected
 		.iter()
-		.copied()
-		.filter(|id| suspected.iter().any(|line| find_word(line, id).is_some()))
+		.flat_map(|line| line.split('(').skip(1))
+		.filter_map(|rest| rest.split_once(')').map(|(id, _)| id))
 		.collect();
+	let named: Vec<&str> =
+		ids.iter().copied().filter(|id| listed.contains(id)).collect();
 	let first = |lines: &[&str], ids: &[&'a str]| {
 		lines.iter().find_map(|line| first_named(line, ids))
 	};
@@ -375,6 +380,17 @@ mod tests {
 		              (iris), Minecraft (minecraft), Polydium (polydium)\n";
 		let projects = [bundles, polydium.clone()];
 		assert_eq!(crash_hit(report, &projects), Some(polydium.id));
+	}
+
+	#[test]
+	fn a_longer_mod_id_does_not_make_its_prefix_suspected() {
+		let polydium = project(&["polydium"], &[]);
+		let sodium = project(&["sodium"], &[]);
+		let report = "---- Minecraft Crash Report ----\njava.lang.IllegalStateException\n\tat \
+		              net.caffeinemc.mods.sodium.client.Foo.bar(Foo.java:1)\n\tat \
+		              org.polyfrost.polydium.client.Foo.bar(Foo.java:1)\n\tSuspected Mods: \
+		              Sodium Extra (sodium-extra), Polydium (polydium)\n";
+		assert_eq!(crash_hit(report, &[sodium, polydium.clone()]), Some(polydium.id));
 	}
 
 	#[test]
