@@ -9,6 +9,7 @@ mod realtime;
 
 use std::{collections::HashSet, net::IpAddr, ops::Deref, sync::Arc, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use entities::prelude::*;
 use migrations::{Migrator, MigratorTrait};
 use moka::future::Cache;
@@ -59,7 +60,7 @@ use crate::{
 		v1::SyncStorage,
 		v1::party::PartyRuntime,
 	},
-	commands::ServeArgs,
+	commands::{Secret, ServeArgs},
 	paynow::PayNowClient,
 	store::pricing::RegionCache,
 	utils::{debounce::Debouncer, pending_codes::PendingCodes},
@@ -272,8 +273,7 @@ impl ApiState {
 			paynow: PayNowApiState::new(args),
 			client: build_http_client(),
 			asset_client: build_asset_client(),
-			paseto_key: SymmetricKey::generate()
-				.expect("Unable to generate paseto signing key"),
+			paseto_key: token_key(&args.token_key),
 			asset_cache,
 			realtime,
 			impersonations: Impersonations::default(),
@@ -572,6 +572,18 @@ fn connect_s3_bucket(args: &ServeArgs) -> Arc<Bucket> {
 	.expect("Unable to connect to s3 bucket")
 	.with_path_style()
 	.into()
+}
+
+/// Without a configured key every restart signs everyone out at once.
+fn token_key(configured: &Secret) -> SymmetricKey<V4> {
+	if configured.is_empty() {
+		return SymmetricKey::generate().expect("Unable to generate paseto signing key");
+	}
+	STANDARD
+		.decode(configured.expose())
+		.ok()
+		.and_then(|key| SymmetricKey::from(&key).ok())
+		.expect("TOKEN_KEY must be 32 random bytes in base64")
 }
 
 fn build_http_client() -> Client {
