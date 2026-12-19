@@ -23,12 +23,13 @@ use crate::api::{
 	ApiState,
 	impersonation::Impersonation,
 	message_privacy::seal,
+	state::RealtimeState,
 	v0::{
 		account::{AuthenticatedPlayer, Impersonated},
 		groups::{get_or_create_dm_group, unread::push_for_group},
 		sessions::{SessionError, find_user_by_uuid, load_session},
 		social::{are_friends, is_blocked_either_way},
-		websocket::{send_to_owner, structs::ClientBoundPacket},
+		websocket::{send_to_owner, send_to_owner_connections, structs::ClientBoundPacket},
 	},
 };
 
@@ -133,13 +134,7 @@ pub(super) async fn expire_invites_for_sessions(
 
 	for invite in &invites {
 		if let Some(&recipient) = recipients.get(&invite.recipient_id) {
-			send_to_owner(state, recipient, || {
-				ClientBoundPacket::SessionInviteUpdated {
-					invite_id: invite.id,
-					status: "expired".to_string(),
-				}
-			})
-			.await;
+			send_invite_status(&state.realtime, recipient, invite.id, "expired").await;
 		}
 
 		notify_invite_message_status(state, invite.id, SessionInviteStatus::Expired)
@@ -323,13 +318,13 @@ pub(in crate::api) async fn invite_to_session(
 	.exec_with_returning(&state.database)
 	.await?;
 
-	send_to_owner(state, recipient.minecraft_uuid, || {
-		ClientBoundPacket::SessionInviteReceived {
-			invite_id: invite.id,
-			session_id: session.id,
-			sender: sender.minecraft_uuid,
-		}
-	})
+	send_invite_received(
+		&state.realtime,
+		recipient.minecraft_uuid,
+		invite.id,
+		session.id,
+		sender.minecraft_uuid,
+	)
 	.await;
 
 	if post_message {
@@ -448,13 +443,7 @@ async fn accept(
 		.one(&state.database)
 		.await?
 	{
-		send_to_owner(&state, sender.minecraft_uuid, || {
-			ClientBoundPacket::SessionInviteUpdated {
-				invite_id: invite.id,
-				status: "accepted".to_string(),
-			}
-		})
-		.await;
+		send_invite_status(&state.realtime, sender.minecraft_uuid, invite.id, "accepted").await;
 	}
 
 	notify_invite_message_status(&state, invite.id, SessionInviteStatus::Accepted)
@@ -485,13 +474,7 @@ async fn decline(
 		.one(&state.database)
 		.await?
 	{
-		send_to_owner(&state, sender.minecraft_uuid, || {
-			ClientBoundPacket::SessionInviteUpdated {
-				invite_id: invite.id,
-				status: "declined".to_string(),
-			}
-		})
-		.await;
+		send_invite_status(&state.realtime, sender.minecraft_uuid, invite.id, "declined").await;
 	}
 
 	notify_invite_message_status(&state, invite.id, SessionInviteStatus::Declined)
@@ -500,9 +483,75 @@ async fn decline(
 	Ok(StatusCode::NO_CONTENT)
 }
 
+async fn send_invite_received(
+	realtime: &RealtimeState,
+	owner: Uuid,
+	invite_id: i32,
+	session_id: Uuid,
+	sender: Uuid,
+) {
+	send_to_owner_connections(realtime, owner, || ClientBoundPacket::SessionInviteReceived {
+		invite_id,
+		session_id,
+		sender,
+	})
+	.await;
+}
+
+async fn send_invite_status(realtime: &RealtimeState, owner: Uuid, invite_id: i32, status: &str) {
+	send_to_owner_connections(realtime, owner, || ClientBoundPacket::SessionInviteUpdated {
+		invite_id,
+		status: status.to_owned(),
+	})
+	.await;
+}
+
 #[cfg(test)]
 mod tests {
+	use std::collections::HashMap;
+
+	use tokio::sync::mpsc;
+
 	use super::*;
+	use crate::api::{
+		state::RealtimeConnection,
+		v0::account::{ClientKind, TokenAccess},
+	};
+
+	#[tokio::test]
+	async fn invite_packets_skip_delegates_and_staff_answering_as_the_owner() {
+		let rt = RealtimeState::default();
+		let owner = Uuid::new_v4();
+		let mut receivers = Vec::new();
+		for access in [TokenAccess::Player, TokenAccess::SpecialChat] {
+			let (tx, rx) = mpsc::unbounded_channel();
+			let subscriptions = Default::default();
+			let connection = RealtimeConnection {
+				owner,
+				tx,
+				subscriptions,
+				kind: ClientKind::Game,
+				access,
+				features: Default::default(),
+			};
+			let id = Uuid::new_v4();
+			rt.connections.write().await.insert(id, connection);
+			rt.connections_by_owner.write().await.entry(owner).or_default().insert(id);
+			receivers.push(rx);
+		}
+		let (tx, delegate) = mpsc::unbounded_channel();
+		rt.delegate_listeners.write().await.insert(owner, HashMap::from([(Uuid::new_v4(), tx)]));
+		receivers.push(delegate);
+
+		send_invite_received(&rt, owner, 1, Uuid::new_v4(), Uuid::new_v4()).await;
+		send_invite_status(&rt, owner, 1, "accepted").await;
+
+		let [player, staff, delegate] = &mut receivers[..] else { unreachable!() };
+		assert!(matches!(player.try_recv(), Ok(ClientBoundPacket::SessionInviteReceived { .. })));
+		assert!(matches!(player.try_recv(), Ok(ClientBoundPacket::SessionInviteUpdated { .. })));
+		assert!(staff.try_recv().is_err());
+		assert!(delegate.try_recv().is_err());
+	}
 
 	#[test]
 	fn accepted_invites_stay_open_for_rejoining() {
