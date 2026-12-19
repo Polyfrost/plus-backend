@@ -49,8 +49,6 @@ const ACK_WORDS: &[&str] = &[
 	"thank",
 	"you",
 	"u",
-	"so",
-	"much",
 	"ty",
 	"tysm",
 	"thx",
@@ -87,8 +85,12 @@ const ACK_WORDS: &[&str] = &[
 	"ок"
 ];
 
-const ACK_EMOJI: [char; 12] =
-	['👍', '👌', '🙏', '❤', '💖', '😊', '🙂', '😄', '😁', '🎉', '🫡', '✅'];
+const THANK_WORDS: &[&str] = &["thanks", "thank", "thx", "ty"];
+/// Count only next to a thank-you: "so much" alone can answer a question.
+const THANK_EXTRAS: &[&str] = &["so", "very", "much", "a", "lot"];
+const UNHAPPY_EMOJI: [char; 14] = [
+	'👎', '😡', '😠', '🤬', '😢', '😭', '😞', '😕', '🙁', '☹', '💀', '❌', '❓', '🤔'
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -133,11 +135,12 @@ pub(in crate::api) fn triage(content: &str, attachments: usize) -> Triage {
 	if content.chars().count() > SHORT_CHARS {
 		return Triage::Run;
 	}
-	let thanks = if words.is_empty() {
-		content.contains(ACK_EMOJI)
-	} else {
-		words.iter().all(|word| ACK_WORDS.contains(&word.as_str()))
-	};
+	let has_thanks = words.iter().any(|word| THANK_WORDS.contains(&word.as_str()));
+	let thanks = !content.contains(UNHAPPY_EMOJI)
+		&& words.iter().all(|word| {
+			ACK_WORDS.contains(&word.as_str())
+				|| has_thanks && THANK_EXTRAS.contains(&word.as_str())
+		});
 	if thanks {
 		return Triage::Ack;
 	}
@@ -289,7 +292,10 @@ mod tests {
 		assert_eq!(triage("thanks!", 0), Triage::Ack);
 		assert_eq!(triage("ok ty", 0), Triage::Ack);
 		assert_eq!(triage("thanks so much", 0), Triage::Ack);
+		assert_eq!(triage("thank you very much", 0), Triage::Ack);
+		assert_eq!(triage("thanks a lot", 0), Triage::Ack);
 		assert_eq!(triage("👍", 0), Triage::Ack);
+		assert_eq!(triage("💚", 0), Triage::Ack);
 		assert_eq!(triage("Danke", 0), Triage::Ack);
 	}
 
@@ -312,6 +318,7 @@ mod tests {
 		assert_eq!(triage("fabric", 0), Triage::Classify);
 		assert_eq!(triage("1.21.1", 0), Triage::Classify);
 		assert_eq!(triage("yes", 0), Triage::Classify);
+		assert_eq!(triage("so much", 0), Triage::Classify);
 		assert_eq!(triage("👎", 0), Triage::Classify);
 	}
 }
