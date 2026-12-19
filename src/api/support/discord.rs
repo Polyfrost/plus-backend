@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+	collections::{HashMap, HashSet},
+	time::Duration
+};
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use entities::{
@@ -644,8 +647,37 @@ pub(super) async fn resend_missed(
 			.iter()
 			.filter_map(|row| Some((row.message_id?, row.id)))
 			.collect();
+		let partly_sent: HashSet<i64> = SupportDeliveries::find()
+			.filter(support_deliveries::Column::MessageId.is_in(last_of.keys().copied()))
+			.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+			.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed))
+			.all(db)
+			.await?
+			.into_iter()
+			.filter_map(|row| row.message_id)
+			.collect();
 		let mut first = true;
 		for row in rows {
+			if row.message_id.is_some_and(|id| partly_sent.contains(&id)) {
+				let mut payload = row.payload.clone();
+				payload["resend"] = json!(true);
+				if ticket.status == SupportTicketStatus::Closed {
+					payload["components"] = json!([]);
+				}
+				deliveries::enqueue(
+					db,
+					Some(discord_user_id),
+					SupportDeliveryKind::Deliver,
+					payload,
+					Some(ticket.id),
+					row.message_id
+				)
+				.await?;
+				let mut active: support_deliveries::ActiveModel = row.into();
+				active.last_error = Set(Some(RESENT.to_owned()));
+				active.update(db).await?;
+				continue;
+			}
 			// Every piece of a split message holds the whole text, so one resend
 			// covers them all. The last piece has the buttons and files.
 			if row

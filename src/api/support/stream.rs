@@ -34,11 +34,13 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
+	ActiveEnum,
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
 	DatabaseTransaction,
 	DbBackend,
+	DbErr,
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
@@ -940,6 +942,11 @@ async fn fail(
 			if let Some(discord_user_id) = discord_user_id.as_deref() {
 				panel::clear_greeting_of(&txn, discord_user_id, row.id).await?;
 			}
+			if error == FORBIDDEN
+				&& let Some(message_id) = row.message_id
+			{
+				fail_pending_pieces(&txn, message_id).await?;
+			}
 			if let Some(ticket) = match ticket_id {
 				Some(id) => SupportTickets::find_by_id(id).one(&txn).await?,
 				None => None
@@ -1023,6 +1030,33 @@ async fn fail(
 			feed::delivery_failed(state, &ticket).await;
 		}
 	}
+	Ok(())
+}
+
+/// Closed DMs refuse every piece of a message, so one refusal settles them all
+/// and the ticket gets a single failure event.
+pub(super) async fn fail_pending_pieces(
+	db: &impl ConnectionTrait,
+	message_id: i64
+) -> Result<(), DbErr> {
+	SupportDeliveries::update_many()
+		.col_expr(
+			support_deliveries::Column::Status,
+			SupportDeliveryStatus::Failed.as_enum()
+		)
+		.col_expr(
+			support_deliveries::Column::AckedAt,
+			Expr::value(Utc::now().fixed_offset())
+		)
+		.col_expr(
+			support_deliveries::Column::LastError,
+			Expr::value(FORBIDDEN)
+		)
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending))
+		.exec(db)
+		.await?;
 	Ok(())
 }
 

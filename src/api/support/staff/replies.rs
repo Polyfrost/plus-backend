@@ -1070,7 +1070,9 @@ mod tests {
 	use crate::{
 		api::support::{
 			cards::{self, CARD, Card},
+			discord,
 			encrypted::open_delivery_components,
+			stream::fail_pending_pieces,
 			switcher
 		},
 		utils::encryption::MessageCipher
@@ -1133,6 +1135,17 @@ mod tests {
 			})
 			.await
 			.expect("test step")
+		}
+
+		async fn resend(&self) {
+			let contact = SupportContacts::find_by_id(self.contact)
+				.one(&self.db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			discord::resend_missed(&self.db, &self.cipher, &contact)
+				.await
+				.expect("test step");
 		}
 
 		async fn rows(
@@ -1223,6 +1236,53 @@ mod tests {
 		assert_eq!(edits[2].payload["discord_message_id"], json!(id(2)));
 		assert_eq!(setup.shown(&edits[2]), "then tell me");
 		assert!(!setup.has_buttons(&edits[2]));
+	}
+
+	#[tokio::test]
+	async fn closed_dms_fail_every_waiting_piece_and_only_those_are_resent() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo\nthree").await;
+		let other = setup.offer("later").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
+		fail_pending_pieces(&setup.db, sent.message.id)
+			.await
+			.expect("test step");
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		let statuses: Vec<_> = rows.iter().map(|row| row.status).collect();
+		assert_eq!(statuses, [
+			SupportDeliveryStatus::Sent,
+			SupportDeliveryStatus::Failed,
+			SupportDeliveryStatus::Failed,
+			SupportDeliveryStatus::Pending
+		]);
+		assert_eq!(rows[3].message_id, Some(other.message.id));
+
+		setup.resend().await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		let resent: Vec<String> = rows[4..].iter().map(|row| setup.shown(row)).collect();
+		assert_eq!(resent, ["two", "three"]);
+		setup.resend().await;
+		assert_eq!(setup.rows(SupportDeliveryKind::Deliver).await.len(), 6);
+	}
+
+	#[tokio::test]
+	async fn a_reply_that_never_arrived_is_resent_whole() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo").await;
+		fail_pending_pieces(&setup.db, sent.message.id)
+			.await
+			.expect("test step");
+		setup.resend().await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows.len(), 4);
+		assert!(setup.shown(&rows[2]).ends_with("one"));
+		assert_eq!(setup.shown(&rows[3]), "two");
+		assert!(setup.has_buttons(&rows[3]));
 	}
 
 	#[tokio::test]
