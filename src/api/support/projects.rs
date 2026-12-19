@@ -92,7 +92,11 @@ fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 	let mut suspected = Vec::new();
 	let mut frames = Vec::new();
 	let mut in_section = false;
-	for line in lower.lines() {
+	// A game log can hold older, unrelated traces above the crash report.
+	let report = lower
+		.rfind(CRASH_MARKERS[0])
+		.map_or(lower, |at| &lower[at..]);
+	for line in report.lines() {
 		let trimmed = line.trim();
 		if let Some(at) = line.find(SUSPECTED) {
 			in_section = true;
@@ -100,8 +104,11 @@ fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 			continue;
 		}
 		if in_section {
+			if trimmed.is_empty() {
+				continue;
+			}
 			let indented = line.starts_with([' ', '\t']);
-			if indented && !trimmed.is_empty() && !trimmed.starts_with(STACKTRACE) {
+			if indented && !trimmed.starts_with(STACKTRACE) {
 				suspected.push(trimmed);
 				continue;
 			}
@@ -111,7 +118,8 @@ fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 			.iter()
 			.any(|prefix| trimmed.starts_with(prefix))
 		{
-			frames.push(trimmed);
+			// Forge ends a frame with `{...}`, a list of every mod that patched the class.
+			frames.push(trimmed.split('{').next().unwrap_or(trimmed));
 		}
 	}
 	(suspected, frames)
@@ -391,6 +399,21 @@ mod tests {
 		              org.polyfrost.polydium.client.Foo.bar(Foo.java:1)\n\tSuspected Mods: \
 		              Sodium Extra (sodium-extra), Polydium (polydium)\n";
 		assert_eq!(crash_hit(report, &[sodium, polydium.clone()]), Some(polydium.id));
+	}
+
+	#[test]
+	fn only_the_crashing_frames_order_the_suspected_mods() {
+		let polydium = project(&["polydium"], &[]);
+		let iris = project(&["iris"], &[]);
+		let report = "java.lang.Exception: warning\n\tat \
+		              net.irisshaders.iris.Foo.bar(Foo.java:1)\n---- Minecraft Crash Report \
+		              ----\njava.lang.IllegalStateException\n\tat \
+		              net.minecraft.client.Minecraft.run(Minecraft.java:1) \
+		              {re:mixin,pl:mixin:APP:iris.mixins.json:MixinA}\n\tat \
+		              org.polyfrost.polydium.client.Foo.bar(Foo.java:1)\nSuspected Mods: \
+		              \n\tIris (iris), Version: 1\n\n\tPolydium (polydium), Version: \
+		              1\nStacktrace:\n";
+		assert_eq!(crash_hit(report, &[iris, polydium.clone()]), Some(polydium.id));
 	}
 
 	#[test]
