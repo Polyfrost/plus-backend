@@ -542,6 +542,7 @@ async fn settle(
 	active.status = Set(to);
 	active.pending_since = Set(seen.then_some(now));
 	active.reminded_at = Set(None);
+	active.greeting_hold_at = Set(None);
 	active.updated_at = Set(now);
 	let ticket = active.update(db).await?;
 	events::write(
@@ -555,6 +556,7 @@ async fn settle(
 	Ok(ticket)
 }
 
+#[derive(Debug)]
 pub(in crate::api) struct Reconciled {
 	pub(in crate::api) ticket: support_tickets::Model,
 	pub(in crate::api) reopened: bool,
@@ -645,14 +647,7 @@ pub(in crate::api) async fn reconcile(
 		ticket
 	};
 	if let Some(wake) = wake {
-		events::write(
-			db,
-			ticket.id,
-			actor,
-			EVENT_KIND,
-			json!({ "action": "woke", "keys": left.open, "wake": wake })
-		)
-		.await?;
+		woke(db, ticket.id, actor, &left.open, wake).await?;
 	}
 	Ok(Reconciled {
 		ticket,
@@ -748,37 +743,85 @@ pub(in crate::api) async fn attach(
 	reconcile(db, ticket, None, None).await
 }
 
+/// Keeps a ticket from resolving by itself while a tracked issue is still owed,
+/// and moves it to where it now rests. Gives the ticket back when nothing is.
+///
+/// `player` is how the player's own issues end when the resolve comes from the
+/// player's answer or silence: that settles every `waiting_player` issue, so
+/// only `open` and `waiting_release` ones are owed. With `None`, any unfinished
+/// issue is.
 pub(in crate::api) async fn keep_owed(
 	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model
-) -> SupportResult<Result<Reconciled, support_tickets::Model>> {
-	let left = unfinished(db, ticket.id).await?;
-	if ticket.solve_check.is_some() || (left.open.is_empty() && !left.release_wait) {
+	ticket: support_tickets::Model,
+	actor: Option<i32>,
+	player: Option<(SupportResolution, Option<String>)>,
+	reason: &str
+) -> Result<Result<Reconciled, support_tickets::Model>, DbErr> {
+	let mut left = unfinished(db, ticket.id).await?;
+	if let Some((resolution, detail)) = player {
+		if left.open.is_empty() && !left.release_wait {
+			return Ok(Err(ticket));
+		}
+		finish(
+			db,
+			FINISH_WAITING_PLAYER,
+			ticket.id,
+			resolution,
+			detail,
+			actor,
+			reason
+		)
+		.await?;
+		left = unfinished(db, ticket.id).await?;
+	} else if left.not_done.is_empty() {
 		return Ok(Err(ticket));
 	}
-	finish(
+	let snoozed = ticket.snoozed_until.is_some() || ticket.snooze_release.is_some();
+	let to = match ticket.status {
+		SupportTicketStatus::Open => SupportTicketStatus::Open,
+		_ if snoozed || ticket.incident_id.is_some() => SupportTicketStatus::OnHold,
+		_ if !left.open.is_empty() => SupportTicketStatus::Open,
+		_ if left.release_only => SupportTicketStatus::OnHold,
+		_ => SupportTicketStatus::Pending
+	};
+	let wake = (!snoozed
+		&& !left.open.is_empty()
+		&& ticket.assignment == Some(SupportAssignment::Agent))
+	.then_some(WAKE_OPEN);
+	let reopened =
+		to == SupportTicketStatus::Open && ticket.status != SupportTicketStatus::Open;
+	let ticket = if to == ticket.status {
+		ticket
+	} else {
+		let reason = if reopened { WAKE_OPEN } else { WAIT_REASON };
+		settle(db, ticket, actor, to, reason).await?
+	};
+	if let Some(wake) = wake {
+		woke(db, ticket.id, actor, &left.open, wake).await?;
+	}
+	Ok(Ok(Reconciled {
+		ticket,
+		reopened,
+		wake
+	}))
+}
+
+async fn woke(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	actor: Option<i32>,
+	keys: &[String],
+	wake: &str
+) -> Result<(), DbErr> {
+	events::write(
 		db,
-		FINISH_WAITING_PLAYER,
-		ticket.id,
-		SupportResolution::NoReply,
-		None,
-		None,
-		"no_reply"
+		ticket_id,
+		actor,
+		EVENT_KIND,
+		json!({ "action": "woke", "keys": keys, "wake": wake })
 	)
 	.await?;
-	if ticket.assignment == Some(SupportAssignment::Agent) {
-		return reconcile(db, ticket, None, Some(WAKE_OPEN)).await.map(Ok);
-	}
-	let (to, reason) = if left.open.is_empty() {
-		(SupportTicketStatus::OnHold, WAIT_REASON)
-	} else {
-		(SupportTicketStatus::Open, WAKE_OPEN)
-	};
-	Ok(Ok(Reconciled {
-		ticket: settle(db, ticket, None, to, reason).await?,
-		reopened: to == SupportTicketStatus::Open,
-		wake: None
-	}))
+	Ok(())
 }
 
 fn too_many() -> SupportError {
@@ -1342,13 +1385,13 @@ mod tests {
 
 	use super::{
 		Actor,
+		Reconciled,
 		TrackedFields,
 		TrackedState,
 		WAKE_OPEN,
 		clean,
 		clean_key,
 		keep_on_split,
-		keep_owed,
 		merge,
 		move_on_merge,
 		of_ticket,
@@ -1367,6 +1410,7 @@ mod tests {
 			releases,
 			settings::SupportSettings,
 			snooze::{self, SnoozeRelease},
+			solve_check::{self, By, Choice},
 			tickets
 		},
 		utils::encryption::MessageCipher
@@ -2292,10 +2336,7 @@ mod tests {
 				)
 			)
 			.await;
-			let done = keep_owed(&db, load(&db, id).await)
-				.await
-				.expect("test step");
-			assert!(done.is_ok());
+			no_reply(&db, id).await.expect_err("kept");
 			assert_eq!(status(&db, id).await, rests);
 			assert_eq!(
 				unfinished(&db, id).await.expect("test step").not_done,
@@ -2312,16 +2353,128 @@ mod tests {
 			)
 		)
 		.await;
-		assert!(
-			keep_owed(&db, load(&db, waiting).await)
-				.await
-				.expect("test step")
-				.is_err()
-		);
-		assert_eq!(
-			unfinished(&db, waiting).await.expect("test step").not_done,
-			["crash"]
-		);
+		no_reply(&db, waiting).await.expect("resolved");
+		assert_eq!(status(&db, waiting).await, SupportTicketStatus::Resolved);
+	}
+
+	async fn no_reply(
+		db: &DatabaseConnection,
+		id: Uuid
+	) -> Result<support_tickets::Model, Reconciled> {
+		tickets::auto_resolve(
+			db,
+			load(db, id).await,
+			SupportResolution::NoReply,
+			None,
+			None,
+			"no_reply",
+			true
+		)
+		.await
+		.expect("test step")
+	}
+
+	#[tokio::test]
+	async fn a_filed_issue_or_rule_never_resolves_unfinished_issues() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let contact = contact(&db).await;
+		for (state, snooze, rests) in [
+			("open", "NULL", SupportTicketStatus::Open),
+			("waiting_player", "NULL", SupportTicketStatus::Pending),
+			(
+				"open",
+				"now() + interval '1 day'",
+				SupportTicketStatus::OnHold
+			)
+		] {
+			let id = ticket(&db, contact, None).await;
+			run(
+				&db,
+				&format!(
+					"UPDATE support_tickets SET snoozed_until = {snooze} WHERE id = \
+					 '{id}'; INSERT INTO support_tracked_issues (ticket_id, key, state) \
+					 VALUES ('{id}', 'crash', '{state}')"
+				)
+			)
+			.await;
+			let before = load(&db, id).await;
+			assert_eq!(before.status, SupportTicketStatus::OnHold);
+			let kept = tickets::auto_resolve(
+				&db,
+				before.clone(),
+				SupportResolution::BugFiled,
+				None,
+				None,
+				"issue_filed",
+				false
+			)
+			.await
+			.expect("test step")
+			.expect_err("kept");
+			assert_eq!(kept.ticket.status, rests);
+			assert_eq!(kept.ticket.snoozed_until, before.snoozed_until);
+			assert_eq!(kept.wake.is_some(), rests == SupportTicketStatus::Open);
+			assert_eq!(unfinished(&db, id).await.expect("test step").not_done, [
+				"crash"
+			]);
+		}
+	}
+
+	#[tokio::test]
+	async fn the_solved_button_keeps_a_ticket_that_still_owes_work() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let contact_id = contact(&db).await;
+		let contact = SupportContacts::find_by_id(contact_id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let id = ticket(&db, contact_id, None).await;
+		run(
+			&db,
+			&format!(
+				"UPDATE support_tickets SET status = 'pending', solve_check = \
+				 '{{\"choice\": \"fixed\"}}' WHERE id = '{id}'; INSERT INTO \
+				 support_tracked_issues (ticket_id, key, state) VALUES ('{id}', \
+				 'crash', 'open'), ('{id}', 'hud', 'waiting_player')"
+			)
+		)
+		.await;
+		let press = async || {
+			solve_check::resolve_with(
+				&db,
+				&cipher(),
+				&contact,
+				load(&db, id).await,
+				None,
+				Choice::Fixed,
+				By::Player,
+				"solve_check_no_turn"
+			)
+			.await
+			.expect("test step")
+		};
+		let kept = press().await;
+		assert_eq!(kept.ticket.status, SupportTicketStatus::Open);
+		assert_eq!(kept.ticket.solve_check, None);
+		assert_eq!(kept.wake, Some(WAKE_OPEN));
+		assert_eq!(unfinished(&db, id).await.expect("test step").not_done, [
+			"crash"
+		]);
+		run(
+			&db,
+			&format!(
+				"UPDATE support_tracked_issues SET state = 'done', resolution = \
+				 'fixed', done_at = now() WHERE ticket_id = '{id}'"
+			)
+		)
+		.await;
+		let solved = press().await;
+		assert_eq!(solved.ticket.status, SupportTicketStatus::Resolved);
 	}
 
 	#[tokio::test]

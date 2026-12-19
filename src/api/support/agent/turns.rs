@@ -878,6 +878,7 @@ pub(super) async fn apply_stop(
 	contact: &support_contacts::Model,
 	stop: Stop
 ) -> SupportResult<Stopped> {
+	let mut ticket = ticket;
 	if matches!(stop, Stop::Paused | Stop::Screened)
 		&& let Some(check) = solve_check::read(&ticket)
 	{
@@ -893,11 +894,14 @@ pub(super) async fn apply_stop(
 			"solve_check_no_turn"
 		)
 		.await?;
-		let user = match contact.user_id {
-			Some(id) => User::find_by_id(id).one(db).await?,
-			None => None
-		};
-		return Ok(Stopped::Solved(Box::new((solved, user))));
+		if solved.ticket.status != SupportTicketStatus::Open {
+			let user = match contact.user_id {
+				Some(id) => User::find_by_id(id).one(db).await?,
+				None => None
+			};
+			return Ok(Stopped::Solved(Box::new((solved, user))));
+		}
+		ticket = solved.ticket;
 	}
 	let ticket = if stop == Stop::HandOff(SELF_HARM) {
 		raise_priority(db, ticket, SELF_HARM).await?

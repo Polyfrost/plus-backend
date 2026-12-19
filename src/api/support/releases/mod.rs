@@ -1337,26 +1337,26 @@ pub(in crate::api) async fn fix_ticket(
 	);
 	let mut reopened = false;
 	let mut wake = None;
-	if live
-		&& tracked::unfinished(db, delivered.ticket.id)
-			.await?
-			.not_done
-			.is_empty()
-	{
-		delivered.ticket = tickets::resolve(
+	if live {
+		let resolved = tickets::auto_resolve(
 			db,
 			delivered.ticket.clone(),
 			SupportResolution::KnownIssue,
 			None,
 			None,
-			"incident_fix"
+			"incident_fix",
+			false
 		)
 		.await?;
-	} else if live {
-		let left = incidents::leave(db, delivered.ticket.clone(), None, "fix").await?;
-		delivered.ticket = left.ticket;
-		reopened = left.reopened;
-		wake = left.wake;
+		delivered.ticket = match resolved {
+			Ok(resolved) => resolved,
+			Err(kept) => {
+				let left = incidents::leave(db, kept.ticket, None, "fix").await?;
+				reopened = left.reopened;
+				wake = left.wake;
+				left.ticket
+			}
+		};
 	}
 	events::write(
 		db,

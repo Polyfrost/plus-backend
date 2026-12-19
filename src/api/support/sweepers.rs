@@ -57,7 +57,6 @@ use crate::{
 				pacing,
 				quality,
 				regression,
-				tracked,
 				watchdog
 			},
 			bridge::announce_settled,
@@ -74,7 +73,6 @@ use crate::{
 			rules,
 			screening,
 			settings::{SupportAgentSettings, SupportClockSettings},
-			snooze,
 			solve_check::{self, By, Check, Choice},
 			staff::{exports, pause},
 			test_builds,
@@ -247,7 +245,8 @@ async fn who(db: &impl ConnectionTrait, contact_id: Uuid) -> Result<Option<Who>,
 struct Swept {
 	ticket: support_tickets::Model,
 	lines: Vec<support_messages::Model>,
-	queued: bool
+	queued: bool,
+	wake: Option<&'static str>
 }
 
 impl Swept {
@@ -255,6 +254,12 @@ impl Swept {
 		let events = state.support_runtime.staff_events();
 		events.ticket_updated(&self.ticket);
 		events.messages(&self.ticket, &self.lines);
+		if let Some(wake) = self.wake {
+			state
+				.support_runtime
+				.agent_events()
+				.wake(&self.ticket, wake);
+		}
 		if let Some(user) = &who.user {
 			announce_messages(state, user, &self.ticket, self.lines).await;
 			announce_ticket(state, user, &self.ticket).await;
@@ -351,7 +356,19 @@ async fn resolve_no_reply(
 ) -> SupportResult<Swept> {
 	let cipher = state.support_runtime.cipher()?;
 	let resolution = SupportResolution::NoReply;
-	let resolved = tickets::resolve(db, ticket, resolution, None, None, reason).await?;
+	let resolved =
+		match tickets::auto_resolve(db, ticket, resolution, None, None, reason, true)
+			.await?
+		{
+			Ok(resolved) => resolved,
+			Err(kept) =>
+				return Ok(Swept {
+					ticket: kept.ticket,
+					lines: Vec::new(),
+					queued: false,
+					wake: kept.wake
+				}),
+		};
 	let mut lines = vec![messages::system_line(db, cipher, resolved.id, line).await?];
 	let discord_text = match &cause {
 		CauseLine::Sent(cause) => {
@@ -371,7 +388,8 @@ async fn resolve_no_reply(
 	Ok(Swept {
 		ticket: resolved,
 		lines,
-		queued: queued.is_some()
+		queued: queued.is_some(),
+		wake: None
 	})
 }
 
@@ -502,22 +520,6 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	) else {
 		return Ok(false);
 	};
-	let ticket = if step == PendingStep::Remind {
-		ticket
-	} else {
-		match tracked::keep_owed(&txn, ticket).await? {
-			Ok(kept) => {
-				txn.commit().await?;
-				state
-					.support_runtime
-					.staff_events()
-					.ticket_updated(&kept.ticket);
-				snooze::wake_after(state, &kept.ticket, kept.wake, kept.reopened).await;
-				return Ok(true);
-			}
-			Err(ticket) => ticket
-		}
-	};
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
 	};
@@ -542,7 +544,8 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		let swept = Swept {
 			ticket: solved.ticket,
 			lines: solved.lines,
-			queued: solved.queued
+			queued: solved.queued,
+			wake: solved.wake
 		};
 		return Ok(swept.announce(state, &who).await);
 	}
@@ -563,7 +566,8 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 			Swept {
 				ticket,
 				lines: vec![line],
-				queued: queued.is_some()
+				queued: queued.is_some(),
+				wake: None
 			}
 		}
 		PendingStep::NoReply => {
@@ -721,7 +725,8 @@ async fn solve_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	let swept = Swept {
 		ticket: solved.ticket,
 		lines: solved.lines,
-		queued: solved.queued
+		queued: solved.queued,
+		wake: solved.wake
 	};
 	Ok(swept.announce(state, &who).await)
 }
@@ -863,7 +868,8 @@ async fn close_one(
 	let swept = Swept {
 		ticket: closed,
 		lines: vec![line],
-		queued: enqueued
+		queued: enqueued,
+		wake: None
 	};
 	Ok(swept.announce(state, &who).await)
 }

@@ -1004,15 +1004,15 @@ pub(super) fn file_draft_doc(op: TransformOperation) -> TransformOperation {
 		.summary("File a draft issue on GitHub")
 		.description(
 			"Runs the privacy check on the draft's fields again (`422 personal_data`), \
-			 files it with the `support` label and the repo's own bug label (`bug` \
-			 when it has none) and resolves its linked \
-			 tickets as `bug_filed`. `409 not_draft` when it's already filed, `409 \
-			 issue_filing` while it's being filed, `503 github_not_configured` without \
-			 the GitHub app, `502 github_unavailable` when GitHub fails (the draft \
-			 stays, with `draft_reason: github_error`, and is retried for a week when \
-			 GitHub surely didn't file it), `500 filed_not_recorded` when the issue was \
-			 filed but its tickets couldn't be updated. Drafts filed by staff don't \
-			 count toward the daily cap. Requires `MANAGE_SUPPORT`."
+			 files it with the `support` label and the repo's own bug label (`bug` when \
+			 it has none) and resolves its linked tickets as `bug_filed`, except those \
+			 with unfinished tracked issues. `409 not_draft` when it's already filed, \
+			 `409 issue_filing` while it's being filed, `503 github_not_configured` \
+			 without the GitHub app, `502 github_unavailable` when GitHub fails (the \
+			 draft stays, with `draft_reason: github_error`, and is retried for a week \
+			 when GitHub surely didn't file it), `500 filed_not_recorded` when the \
+			 issue was filed but its tickets couldn't be updated. Drafts filed by staff \
+			 don't count toward the daily cap. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -1210,13 +1210,13 @@ async fn file_saved(
 			issue_event(&txn, ticket.id, staff.map(|staff| staff.user.id), &filed)
 				.await?;
 			let (contact, user) = owner(&txn, &ticket).await?;
-			let (ticket, lines) =
+			let (ticket, lines, wake) =
 				if staff.is_none() && !waits_for_filing(&ticket, unowned) {
-					(ticket, Vec::new())
+					(ticket, Vec::new(), None)
 				} else {
 					resolve_filed(&txn, cipher, staff, &contact, ticket).await?
 				};
-			done.push((ticket, user, lines));
+			done.push((ticket, user, lines, wake));
 		}
 		txn.commit().await?;
 		Ok((filed, done))
@@ -1237,8 +1237,11 @@ async fn file_saved(
 		}
 	};
 	runtime.stream().wake();
-	for (ticket, user, lines) in done {
+	for (ticket, user, lines, wake) in done {
 		runtime.staff_events().ticket_updated(&ticket);
+		if let Some(wake) = wake {
+			runtime.agent_events().wake(&ticket, wake);
+		}
 		runtime.staff_events().messages(&ticket, &lines);
 		if let Some(user) = &user {
 			announce_messages(state, user, &ticket, lines).await;
@@ -1371,10 +1374,11 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Link a ticket to an issue")
 		.description(
 			"Links the ticket to this issue row. On an open filed issue, an unsolved \
-			 ticket resolves as `bug_filed`. On a draft, an open or pending ticket \
-			 moves to `on_hold`. On an issue closed as completed with its fixed version \
-			 set, the ticket gets a release watch. `409 issue_gone` when the issue is \
-			 gone from GitHub. Requires `MANAGE_SUPPORT`."
+			 ticket resolves as `bug_filed` unless it has unfinished tracked issues. On \
+			 a draft, an open or pending ticket moves to `on_hold`. On an issue closed \
+			 as completed with its fixed version set, the ticket gets a release watch. \
+			 `409 issue_gone` when the issue is gone from GitHub. Requires \
+			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -1510,21 +1514,22 @@ async fn link_ticket(
 	let mut finished: Option<(
 		support_tickets::Model,
 		Option<user::Model>,
-		Vec<support_messages::Model>
+		Vec<support_messages::Model>,
+		Option<&'static str>
 	)> = None;
 	let mut fire = Vec::new();
 	match issue.state {
 		SupportIssueState::Draft => {
 			let held = hold(&txn, ticket, Some(me)).await?;
-			finished = Some((held, None, Vec::new()));
+			finished = Some((held, None, Vec::new(), None));
 		}
 		SupportIssueState::Open => {
 			let (contact, user) = owner(&txn, &ticket)
 				.await
 				.map_err(|_| SupportError::NotFound)?;
-			let (ticket, lines) =
+			let (ticket, lines, wake) =
 				resolve_filed(&txn, cipher, Some(staff), &contact, ticket).await?;
-			finished = Some((ticket, user, lines));
+			finished = Some((ticket, user, lines, wake));
 		}
 		SupportIssueState::ClosedCompleted =>
 			if issue.fixed_in_version.is_some() {
@@ -1544,9 +1549,12 @@ async fn link_ticket(
 		Some(reported) => reported.announce(state).await,
 		None => count_comment::kick()
 	}
-	if let Some((ticket, user, lines)) = finished {
+	if let Some((ticket, user, lines, wake)) = finished {
 		runtime.stream().wake();
 		runtime.staff_events().ticket_updated(&ticket);
+		if let Some(wake) = wake {
+			runtime.agent_events().wake(&ticket, wake);
+		}
 		runtime.staff_events().messages(&ticket, &lines);
 		if let Some(user) = &user {
 			announce_messages(state, user, &ticket, lines).await;

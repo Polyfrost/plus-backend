@@ -238,6 +238,31 @@ pub(super) async fn close(
 	Ok((closed, choices))
 }
 
+/// Resolves for anything but a person choosing to resolve this ticket: a clock,
+/// the player's answer, a rule, a filed issue or a sent fix. While a tracked
+/// issue is owed it answers `Err` with the kept ticket. See
+/// [`tracked::keep_owed`] for what `by_player` changes.
+pub(super) async fn auto_resolve(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	resolution: SupportResolution,
+	detail: Option<String>,
+	actor: Option<i32>,
+	reason: &str,
+	by_player: bool
+) -> Result<Result<support_tickets::Model, tracked::Reconciled>, DbErr> {
+	let player = by_player.then(|| (resolution, detail.clone()));
+	match tracked::keep_owed(db, ticket, actor, player, reason).await? {
+		Ok(kept) => Ok(Err(kept)),
+		Err(ticket) => resolve(db, ticket, resolution, detail, actor, reason)
+			.await
+			.map(Ok)
+	}
+}
+
+/// Resolves whatever is still owed and finishes every tracked issue. Only for a
+/// person's own choice, or after the caller checked the issues; anything
+/// automatic goes through [`auto_resolve`].
 pub(super) async fn resolve(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,

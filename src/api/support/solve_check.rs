@@ -27,6 +27,7 @@ use crate::{
 	api::{
 		settings::Settings,
 		support::{
+			agent::tracked,
 			copy,
 			discord,
 			events,
@@ -136,7 +137,8 @@ pub(super) struct Solved {
 	pub(super) ticket: support_tickets::Model,
 	pub(super) lines: Vec<support_messages::Model>,
 	pub(super) queued: bool,
-	pub(super) started: bool
+	pub(super) started: bool,
+	pub(super) wake: Option<&'static str>
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +161,13 @@ pub(super) async fn resolve_with(
 	let checked = ticket.solve_check.is_some();
 	let (resolution, detail) = tickets::player_choice(&ticket, choice.self_resolved());
 	let resolved =
-		tickets::resolve(db, ticket, resolution, detail, actor, reason).await?;
+		match tickets::auto_resolve(db, ticket, resolution, detail, actor, reason, true)
+			.await?
+		{
+			Ok(resolved) => resolved,
+			Err(kept) =>
+				return still_owed(db, cipher, contact, kept, actor, choice, by).await,
+		};
 	if checked {
 		events::write(
 			db,
@@ -182,7 +190,43 @@ pub(super) async fn resolve_with(
 		ticket: resolved,
 		lines: vec![line],
 		queued: queued.is_some(),
-		started: false
+		started: false,
+		wake: None
+	})
+}
+
+async fn still_owed(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	kept: tracked::Reconciled,
+	actor: Option<i32>,
+	choice: Choice,
+	by: By
+) -> Result<Solved, DbErr> {
+	let mut ticket = kept.ticket;
+	if ticket.solve_check.is_some() {
+		let mut active: support_tickets::ActiveModel = ticket.into();
+		active.solve_check = Set(None);
+		ticket = active.update(db).await?;
+		write_ended(db, ticket.id, actor, "tracked_issues").await?;
+	}
+	let mut lines = Vec::new();
+	let mut queued = false;
+	if by == By::Player {
+		lines.push(messages::system_note(db, cipher, ticket.id, choice.note()).await?);
+		let text = copy::SOLVED_STILL_OWED;
+		lines.push(messages::system_line(db, cipher, ticket.id, text).await?);
+		queued = discord::line(db, cipher, contact, &ticket, text, json!([]))
+			.await?
+			.is_some();
+	}
+	Ok(Solved {
+		ticket,
+		lines,
+		queued,
+		started: false,
+		wake: kept.wake
 	})
 }
 
@@ -200,7 +244,8 @@ pub(super) async fn press(
 			ticket,
 			lines: Vec::new(),
 			queued: false,
-			started: false
+			started: false,
+			wake: None
 		});
 	}
 	let now = Utc::now().fixed_offset();
@@ -280,7 +325,8 @@ pub(super) async fn press(
 		ticket: updated,
 		lines: Vec::new(),
 		queued: false,
-		started: true
+		started: true,
+		wake: None
 	})
 }
 

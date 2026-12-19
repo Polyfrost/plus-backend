@@ -960,7 +960,7 @@ mod tests {
 		))
 		.await
 		.expect("test step");
-		let mut make = async |status: &str, extra: &str, issues: &[&str]| {
+		let make = async |status: &str, extra: &str, issues: &[&str]| {
 			let id = Uuid::new_v4();
 			let snooze = if extra.is_empty() { "NULL" } else { extra };
 			db.execute_unprepared(&format!(
