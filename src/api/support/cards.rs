@@ -281,8 +281,8 @@ pub(super) fn replace(card: &Card, body: &str, rows: &Value) -> BotReply {
 	}
 }
 
-// shortcut: a code block that crosses the limit loses its fence in the next
-// message, close and reopen it if staff paste long ones.
+// shortcut: a code block or a link that crosses the limit breaks in two, keep
+// them whole if staff paste long ones.
 fn pieces(text: &str) -> Vec<&str> {
 	let mut pieces = Vec::new();
 	let mut rest = text;

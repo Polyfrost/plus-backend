@@ -466,7 +466,8 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 github_unavailable` with the draft's `issue_id`. `409 issue_filing` while \
 			 another filing for the ticket runs, `409 reply_first` in shadow and draft \
 			 until the turn has a reply, `409 turn_stale`, `409 gathering_only`, `409 \
-			 not_agent_owned`, `403` when the agent is off for the repo's bug issues."
+			 not_agent_owned`, `409 category_first` as for a reply, `403` when the \
+			 agent is off for the repo's bug issues."
 		)
 		.tag("support-agent")
 }
@@ -493,6 +494,7 @@ pub(super) async fn file(
 	let ticket = held.ticket;
 	agent_owned(&ticket)?;
 	let mode = require_on(&settings, &ticket)?;
+	require_category(&settings, &ticket, mode)?;
 	let act = drafts::act(&txn, mode, &held.turn).await?;
 	if filing_in_progress(&txn, ticket.id).await? {
 		return Err(SupportError::conflict(

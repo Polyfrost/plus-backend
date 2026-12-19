@@ -1237,6 +1237,7 @@ pub(super) async fn end(
 	let prompt_version = label(body.prompt_version)?;
 	let now = Utc::now().fixed_offset();
 	let txn = state.database.begin().await?;
+	let ticket = lock_ticket(&txn, path.id).await?;
 	let turn = SupportAgentTurns::find_by_id(path.turn_id)
 		.filter(support_agent_turns::Column::TicketId.eq(path.id))
 		.lock_exclusive()
@@ -1270,7 +1271,6 @@ pub(super) async fn end(
 	active.skip_breaker = Set(skip_breaker);
 	let ended = active.update(&txn).await?;
 	if !ended.replied
-		&& let Some(ticket) = tickets::by_id(&txn, path.id).await?
 		&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
 	{
 		let added = requests::unannounced(&txn, &ended).await?;
