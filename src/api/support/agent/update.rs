@@ -49,6 +49,7 @@ use crate::{
 				AgentTicketPath,
 				drafts::{self, Act},
 				fanout,
+				handoff::{self, Handoff, Outcome, hand_off},
 				require_category,
 				require_on,
 				triage::covered_since,
@@ -58,6 +59,7 @@ use crate::{
 			copy,
 			discord,
 			events,
+			guardrails::{HUMAN_ONLY, human_only_category},
 			held::LINK_APPROVAL,
 			macros::MacroActions,
 			messages,
@@ -880,8 +882,27 @@ pub(super) async fn put(
 			}
 		}
 	};
+	let mut ticket = applied.ticket;
+	let handed = if ticket.category != category_before
+		&& ticket.assignment == Some(SupportAssignment::Agent)
+		&& human_only_category(ticket.category.as_deref(), &settings.support_agent)
+	{
+		let outcome = hand_off(&txn, cipher, ticket.clone(), Handoff {
+			reason: HUMAN_ONLY,
+			note: None,
+			run_id: Some(caller.run_id),
+			turn_id: Some(body.turn_id),
+			extra: json!({ "by": "backend" })
+		})
+		.await?;
+		if let Outcome::Handed { ticket: passed, .. } = &outcome {
+			ticket = passed.clone();
+		}
+		Some(outcome)
+	} else {
+		None
+	};
 	txn.commit().await?;
-	let ticket = applied.ticket;
 	let runtime = &state.support_runtime;
 	runtime.stream().wake();
 	runtime.staff_events().ticket_updated(&ticket);
@@ -895,6 +916,9 @@ pub(super) async fn put(
 	{
 		announce_messages(&state, &user, &ticket, applied.lines).await;
 		announce_ticket(&state, &user, &ticket).await;
+	}
+	if let Some(outcome) = &handed {
+		handoff::after(&state, outcome).await;
 	}
 	if ticket.category != category_before || ticket.project_ids != projects_before {
 		fanout::release_if_off(&state, ticket.id).await;
