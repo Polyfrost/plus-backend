@@ -109,7 +109,7 @@ async fn together_now(
 				watching
 					.entry(connection.owner)
 					.or_default()
-					.extend(connection.subscriptions.iter().copied());
+					.extend(connection.subscriptions.lock().iter().copied());
 			}
 		}
 		let online = connections

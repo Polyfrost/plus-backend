@@ -212,7 +212,7 @@ fn visible_rows<T>(
 }
 
 fn worn_live(
-	runtime: &HashMap<Uuid, PlayerRuntimeState>,
+	runtime: &HashMap<Uuid, Box<PlayerRuntimeState>>,
 	hidden: &[i32],
 ) -> HashSet<i32> {
 	runtime
@@ -323,7 +323,7 @@ mod tests {
 		let groups = groups();
 		let wearing = |ids: &[i32]| {
 			let equipped = ids.iter().zip([BodySlot::Cape, BodySlot::Hat]).map(|(id, slot)| (slot, *id)).collect();
-			HashMap::from([(Uuid::new_v4(), PlayerRuntimeState { equipped, ..Default::default() })])
+			HashMap::from([(Uuid::new_v4(), Box::new(PlayerRuntimeState { equipped, ..Default::default() }))])
 		};
 		let found = || vec![cosmetic(10, true, None), cosmetic(11, true, Some(1)), cosmetic(20, false, None), cosmetic(21, true, Some(2))];
 
