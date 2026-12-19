@@ -5,7 +5,6 @@ use entities::{
 	github_webhook_deliveries,
 	prelude::*,
 	sea_orm_active_enums::{
-		SupportAssignment,
 		SupportAuthorKind,
 		SupportChoiceOutcome,
 		SupportDeliveryKind,
@@ -504,18 +503,22 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	) else {
 		return Ok(false);
 	};
-	if step != PendingStep::Remind
-		&& ticket.assignment == Some(SupportAssignment::Agent)
-		&& ticket.solve_check.is_none()
-		&& tracked::unfinished(&txn, ticket.id).await?.owes_work()
-	{
-		let settled =
-			tracked::reconcile(&txn, ticket, None, Some(tracked::WAKE_OPEN)).await?;
-		txn.commit().await?;
-		state.support_runtime.staff_events().ticket_updated(&settled.ticket);
-		snooze::wake_after(state, &settled.ticket, settled.wake, settled.reopened).await;
-		return Ok(true);
-	}
+	let ticket = if step == PendingStep::Remind {
+		ticket
+	} else {
+		match tracked::keep_owed(&txn, ticket).await? {
+			Ok(kept) => {
+				txn.commit().await?;
+				state
+					.support_runtime
+					.staff_events()
+					.ticket_updated(&kept.ticket);
+				snooze::wake_after(state, &kept.ticket, kept.wake, kept.reopened).await;
+				return Ok(true);
+			}
+			Err(ticket) => ticket
+		}
+	};
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
 	};
