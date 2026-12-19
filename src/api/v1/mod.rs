@@ -28,7 +28,8 @@ mod tokens;
 
 pub(super) use oneclient::{MAX_UNCOMPRESSED_BYTES, SyncStorage, spawn_sync_sweeper};
 pub(super) use events::{
-	GIFT_CODES_SKIPPED_HEADER, resume_gift_code_generation, spawn_gift_code_revoke_sweeper,
+	GIFT_CODES_SKIPPED_HEADER, resume_gift_code_generation, spawn_coupon_mirror_sweeper,
+	spawn_gift_code_revoke_sweeper,
 };
 pub(super) use audit::index_actions;
 pub(super) use impact::{Impact, assess};
