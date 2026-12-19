@@ -37,7 +37,7 @@
                 stdenvSelector =
                     p: if p.stdenv.hostPlatform.isElf then p.stdenvAdapters.useMoldLinker p.stdenv else p.stdenv;
                 commonArgs = {
-                    # cleanCargoSource, plus the fixtures tests embed with include_bytes!
+                    # cleanCargoSource, plus the fixtures tests embed with include_bytes!, plus the pages included with include_str!
                     src = lib.cleanSourceWith {
                         src = lib.cleanSource ./.;
                         filter =

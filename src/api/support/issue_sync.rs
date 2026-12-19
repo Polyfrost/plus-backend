@@ -1089,6 +1089,13 @@ pub(super) async fn move_tickets(
 			.filter(support_ticket_issues::Column::IssueId.eq(from.id))
 			.exec(db)
 			.await?;
+		db.execute(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"UPDATE support_tracked_issues SET issue_id = $1 WHERE ticket_id = $2 AND \
+			 issue_id = $3",
+			[target.id.into(), link.ticket_id.into(), from.id.into()]
+		))
+		.await?;
 		events::write(
 			db,
 			link.ticket_id,

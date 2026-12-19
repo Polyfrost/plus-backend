@@ -72,7 +72,7 @@ use crate::{
 			feed,
 			panel,
 			rules,
-			staff::replies::MESSAGE_DELETED,
+			staff::replies::{DISCORD_ID, MESSAGE_DELETED, PART},
 			switcher
 		}
 	},
@@ -638,6 +638,19 @@ async fn process_ack(state: &ApiState, ack: Ack) -> SupportResult<()> {
 	Ok(())
 }
 
+async fn parts_pending(
+	db: &impl ConnectionTrait,
+	message_id: Option<i64>
+) -> SupportResult<bool> {
+	Ok(SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending))
+		.count(db)
+		.await?
+		> 0)
+}
+
 async fn sent(
 	state: &ApiState,
 	txn: DatabaseTransaction,
@@ -657,7 +670,15 @@ async fn sent(
 		SupportDeliveryKind::Panel => ack.discord_message_id.clone(),
 		_ => None
 	};
+	let part = payload.get(PART).and_then(Value::as_u64);
 	let mut active: support_deliveries::ActiveModel = row.into();
+	if part.is_some()
+		&& let Some(discord_message_id) = ack.discord_message_id.as_deref()
+	{
+		let mut with_id = payload.clone();
+		with_id[DISCORD_ID] = discord_message_id.into();
+		active.payload = Set(with_id);
+	}
 	active.status = Set(SupportDeliveryStatus::Sent);
 	active.acked_at = Set(Some(now));
 	active.last_error = Set(None);
@@ -706,8 +727,10 @@ async fn sent(
 			) {
 				choices::set_prompt(&txn, choice_id, discord_message_id).await?;
 			}
-			if let (Some(message_id), Some(discord_message_id)) =
-				(message_id, ack.discord_message_id.as_deref())
+			// The message points at its first part, so later parts that land
+			// first must not claim it.
+			if let (Some(message_id), Some(discord_message_id), None | Some(0)) =
+				(message_id, ack.discord_message_id.as_deref(), part)
 			{
 				let taken = SupportMessages::find()
 					.filter(
@@ -823,6 +846,7 @@ async fn sent(
 	if kind == SupportDeliveryKind::Deliver
 		&& payload.get(switcher::SWITCHER).is_none()
 		&& let Some(ticket_id) = ticket_id
+		&& (part.is_none() || !parts_pending(&txn, message_id).await?)
 	{
 		let welcome = payload.get("welcome_mode").is_some();
 		follow_up |= switcher::after_delivery(&txn, cipher, ticket_id, welcome).await?;

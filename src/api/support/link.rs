@@ -68,6 +68,7 @@ use crate::{
 			SupportError,
 			SupportResult,
 			SupportRuntime,
+			agent::findings,
 			alerts,
 			choices,
 			contacts,
@@ -395,6 +396,7 @@ async fn merge_discord_contact(
 			.filter(support_regression_cases::Column::ContactId.eq(orphan.id))
 			.exec(db)
 			.await?;
+		findings::move_contact(db, orphan.id, contact.id).await?;
 
 		let dm_channel = orphan
 			.discord_dm_channel_id

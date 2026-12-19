@@ -79,7 +79,7 @@ const EMPTY: &str = "empty";
 
 const PROMPT: &str =
 	"You audit support tickets that Polyfrost's AI support agent owns while they wait \
-	 on the player or sit on hold. You get the agent's working notes and the recent \
+	 on the player, sit on hold or stay open with unfinished issues. You get the agent's working notes and the recent \
 	 conversation, oldest first, with timestamps and the current time.\n\nThe notes \
 	 list each issue with a key, a class, whose turn it is (us or player) and any open \
 	 promise, such as a release to announce or a file to check.\n\nReport a problem \
@@ -104,9 +104,17 @@ const CANDIDATES_SQL: &str =
 	 CROSS JOIN LATERAL unnest(r.ticket_ids) AS u(id) WHERE r.status = 'ended' AND \
 	 r.created_at > now() - interval '60 days' GROUP BY u.id) SELECT t.id, t.category, \
 	 t.project_ids FROM support_tickets t LEFT JOIN audited d ON d.id = t.id WHERE \
-	 t.assignment = 'agent' AND t.status IN ('pending', 'on_hold') AND t.agent_notes IS \
-	 NOT NULL AND (t.agent_paused_until IS NULL OR t.agent_paused_until <= now()) AND \
-	 NOT EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = \
+	 t.assignment = 'agent' AND t.agent_notes IS NOT NULL AND t.snoozed_until IS NULL AND t.snooze_release IS NULL \
+	 AND (t.agent_paused_until IS NULL OR t.agent_paused_until <= now()) AND \
+	 (t.status IN ('pending', 'on_hold') OR (t.status = 'open' AND EXISTS (SELECT 1 FROM \
+	 support_tracked_issues i WHERE i.ticket_id = t.id AND i.state = 'open') AND NOT \
+	 EXISTS (SELECT 1 FROM support_agent_turns q WHERE q.ticket_id = t.id AND \
+	 q.started_at > now() - interval '2 hours') AND NOT EXISTS (SELECT 1 FROM \
+	 support_messages q WHERE q.ticket_id = t.id AND q.created_at > now() - interval \
+	 '2 hours'))) AND NOT (EXISTS (SELECT 1 FROM support_tracked_issues i WHERE \
+	 i.ticket_id = t.id AND i.state = 'waiting_release') AND NOT EXISTS (SELECT 1 FROM \
+	 support_tracked_issues i WHERE i.ticket_id = t.id AND i.state IN ('open', \
+	 'waiting_player'))) AND NOT EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = \
 	 'audit' AND e.created_at > COALESCE((SELECT MAX(a.started_at) FROM \
 	 support_agent_turns a WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND \
 	 a.outcome IS DISTINCT FROM 'error'), '-infinity'::timestamptz)) ORDER BY (t.id = \
@@ -333,6 +341,7 @@ async fn transcript(
 		ticket.number,
 		match ticket.status {
 			SupportTicketStatus::OnHold => "on hold",
+			SupportTicketStatus::Open => "open with unfinished tracked issues",
 			_ => "waiting on the player"
 		},
 		now.to_rfc3339(),
@@ -601,8 +610,12 @@ async fn record_finding(
 	if ticket.assignment != Some(SupportAssignment::Agent)
 		|| !matches!(
 			ticket.status,
-			SupportTicketStatus::Pending | SupportTicketStatus::OnHold
-		) {
+			SupportTicketStatus::Open
+				| SupportTicketStatus::Pending
+				| SupportTicketStatus::OnHold
+		) || ticket.snoozed_until.is_some()
+		|| ticket.snooze_release.is_some()
+	{
 		return Ok(false);
 	}
 	let event_id = events::write(
@@ -925,5 +938,78 @@ mod tests {
 			cache_read_input_tokens: 0
 		};
 		assert!((cost("claude-sonnet-5-5", &usage) - 1.0).abs() < 1e-9);
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn candidates_skip_snoozed_and_release_waiting_tickets() {
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{ConnectionTrait, Database, DbBackend, FromQueryResult, Statement};
+
+		use super::{CANDIDATES_SQL, Candidate};
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let contact = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}')"
+		))
+		.await
+		.expect("test step");
+		let mut make = async |status: &str, extra: &str, issues: &[&str]| {
+			let id = Uuid::new_v4();
+			let snooze = if extra.is_empty() { "NULL" } else { extra };
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_tickets (id, contact_id, source, status, assignment, \
+				 agent_notes, snooze_release) VALUES ('{id}', '{contact}', 'discord', \
+				 '{status}', 'agent', 'n', {snooze})"
+			))
+			.await
+			.expect("test step");
+			for (n, state) in issues.iter().enumerate() {
+				let release = if *state == "waiting_release" {
+					", '{\"project_id\":\"00000000-0000-0000-0000-000000000000\",\"version\":\"1\"}'"
+				} else {
+					", NULL"
+				};
+				db.execute_unprepared(&format!(
+					"INSERT INTO support_tracked_issues (ticket_id, key, state, \
+					 snooze_release) VALUES ('{id}', 'k{n}', '{state}'{release})"
+				))
+				.await
+				.expect("test step");
+			}
+			id
+		};
+		let open_tracked = make("open", "", &["open"]).await;
+		let open_plain = make("open", "", &[]).await;
+		let on_hold_waiting_player = make("on_hold", "", &["waiting_player"]).await;
+		let pending_plain = make("pending", "", &[]).await;
+		let snoozed = make("on_hold", "'{}'", &[]).await;
+		let release_only = make("on_hold", "", &["waiting_release"]).await;
+		let release_and_player =
+			make("pending", "", &["waiting_release", "waiting_player"]).await;
+
+		let found: Vec<Uuid> = Candidate::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			CANDIDATES_SQL,
+			[Vec::<Uuid>::new().into(), 100_000i64.into()]
+		))
+		.all(&db)
+		.await
+		.expect("test step")
+		.into_iter()
+		.map(|row| row.id)
+		.collect();
+		for id in [open_tracked, on_hold_waiting_player, pending_plain, release_and_player] {
+			assert!(found.contains(&id));
+		}
+		for id in [open_plain, snoozed, release_only] {
+			assert!(!found.contains(&id));
+		}
 	}
 }

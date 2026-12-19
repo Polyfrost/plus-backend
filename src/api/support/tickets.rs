@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::{
 	api::support::{
-		agent::assign,
+		agent::{assign, tracked},
 		attachments,
 		copy,
 		discord::{self, Say},
@@ -211,6 +211,11 @@ pub(super) async fn close(
 		.map(|choice| choice.id)
 		.collect();
 	held::drop_held(db, ticket.id, "closed").await?;
+	let (resolution, detail) = match ticket.resolution {
+		Some(resolution) => (resolution, ticket.resolution_detail.clone()),
+		None => (SupportResolution::WontFix, None)
+	};
+	tracked::finish_all(db, ticket.id, resolution, detail, actor, reason).await?;
 	let previous = ticket.status;
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.into();
@@ -242,6 +247,7 @@ pub(super) async fn resolve(
 	reason: &str
 ) -> Result<support_tickets::Model, DbErr> {
 	held::drop_held(db, ticket.id, "resolved").await?;
+	tracked::finish_all(db, ticket.id, resolution, detail.clone(), actor, reason).await?;
 	let previous = ticket.status;
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.into();

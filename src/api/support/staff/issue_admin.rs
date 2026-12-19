@@ -105,6 +105,7 @@ use crate::api::{
 		read_log::{self, Reach},
 		releases::SOURCE_BUNDLES,
 		settings::AgentMode,
+		snooze,
 		staff::access::{
 			APPEAL,
 			ManageGate,
@@ -1140,7 +1141,8 @@ pub(super) fn discard_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Discard a draft issue")
 		.description(
 			"Deletes the draft. Each linked ticket that isn't resolved or closed goes \
-			 back to `open` and Up for grabs, with a note on the ticket. `409 \
+			 back to `open` and Up for grabs, with a note on the ticket; one still \
+			 snoozed or waiting on a tracked issue's release stays `on_hold`. `409 \
 			 not_draft` for a filed issue, `409 issue_filing` while it's being filed. \
 			 Requires `MANAGE_SUPPORT`."
 		)
@@ -1217,7 +1219,9 @@ async fn reopen_to_staff(
 	actor: i32
 ) -> Result<support_tickets::Model, DbErr> {
 	let from = ticket.status;
-	let ticket = if from == SupportTicketStatus::Open {
+	let waiting =
+		from == SupportTicketStatus::OnHold && snooze::still_waiting(db, &ticket).await?;
+	let ticket = if from == SupportTicketStatus::Open || waiting {
 		ticket
 	} else {
 		let mut active: support_tickets::ActiveModel = ticket.into();

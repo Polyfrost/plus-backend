@@ -7,6 +7,7 @@ use entities::{
 	sea_orm_active_enums::{
 		SupportAuthorKind,
 		SupportChoiceOutcome,
+		SupportDeliveryKind,
 		SupportDeliveryStatus,
 		SupportResolution,
 		SupportTicketStatus
@@ -57,6 +58,7 @@ use crate::{
 				pacing,
 				quality,
 				regression,
+				tracked,
 				watchdog
 			},
 			bridge::announce_settled,
@@ -73,6 +75,7 @@ use crate::{
 			rules,
 			screening,
 			settings::{SupportAgentSettings, SupportClockSettings},
+			snooze,
 			solve_check::{self, By, Check, Choice},
 			staff::{exports, pause},
 			test_builds,
@@ -499,6 +502,22 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		replied
 	) else {
 		return Ok(false);
+	};
+	let ticket = if step == PendingStep::Remind {
+		ticket
+	} else {
+		match tracked::keep_owed(&txn, ticket).await? {
+			Ok(kept) => {
+				txn.commit().await?;
+				state
+					.support_runtime
+					.staff_events()
+					.ticket_updated(&kept.ticket);
+				snooze::wake_after(state, &kept.ticket, kept.wake, kept.reopened).await;
+				return Ok(true);
+			}
+			Err(ticket) => ticket
+		}
 	};
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
@@ -1068,22 +1087,41 @@ async fn prune_rows(state: &ApiState) -> SupportResult<bool> {
 	let now = Utc::now();
 	let db = &state.database;
 	let sent_before = days_before(now, retention.sent_delivery_days);
+	let expired = Condition::all()
+		.add(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
+		.add(
+			Condition::any()
+				.add(support_deliveries::Column::AckedAt.lte(sent_before))
+				.add(
+					Condition::all()
+						.add(support_deliveries::Column::AckedAt.is_null())
+						.add(support_deliveries::Column::CreatedAt.lte(sent_before))
+				)
+		);
+	let split_part = Condition::all()
+		.add(Expr::cust("payload->>'part' IS NOT NULL"))
+		.add(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver));
 	prune::<SupportDeliveries>(
 		db,
 		support_deliveries::Column::Id,
-		Condition::all()
-			.add(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Sent))
-			.add(
-				Condition::any()
-					.add(support_deliveries::Column::AckedAt.lte(sent_before))
-					.add(
-						Condition::all()
-							.add(support_deliveries::Column::AckedAt.is_null())
-							.add(support_deliveries::Column::CreatedAt.lte(sent_before))
-					)
-			)
+		expired.clone().add(split_part.clone().not())
 	)
 	.await?;
+	// A split reply keeps every part's row so deleting it reaches each Discord
+	// message, but only the part number and message ID past retention.
+	SupportDeliveries::update_many()
+		.col_expr(
+			support_deliveries::Column::Payload,
+			Expr::cust(
+				"jsonb_build_object('part', payload->'part', 'discord_message_id', \
+				 payload->'discord_message_id')"
+			)
+		)
+		.filter(expired.add(split_part).add(Expr::cust(
+			"payload - 'part' - 'discord_message_id' <> '{}'::jsonb"
+		)))
+		.exec(db)
+		.await?;
 	prune::<SupportReadLog>(
 		db,
 		support_read_log::Column::Id,
@@ -1179,11 +1217,25 @@ mod tests {
 		let watchdog = Some(hours_ago(now, 1));
 		let old_reply = hours_ago(now, 24 * 30);
 		assert_eq!(
-			solve_step(now, &clocks, &check(None, 2), None, old_reply, watchdog),
+			solve_step(
+				now,
+				&clocks,
+				&check(None, 2),
+				None,
+				old_reply,
+				watchdog
+			),
 			Some(SolveStep::NoTurn)
 		);
 		assert_eq!(
-			solve_step(now, &clocks, &check(None, 0), None, old_reply, watchdog),
+			solve_step(
+				now,
+				&clocks,
+				&check(None, 0),
+				None,
+				old_reply,
+				watchdog
+			),
 			None
 		);
 		assert_eq!(

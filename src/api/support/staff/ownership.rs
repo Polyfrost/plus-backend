@@ -321,7 +321,8 @@ pub(super) fn takeover_doc(op: TransformOperation) -> TransformOperation {
 			 question yet, the ticket goes back to `open` with a note for you; if it \
 			 had, it stays `pending` and the pending clocks start now, resolving with \
 			 the player's choice when they run out. `409 closed` on a closed ticket, \
-			 `429 claim_limit` as for claims. Requires `MANAGE_SUPPORT`."
+			 `429 claim_limit` as for claims. \
+			 Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
