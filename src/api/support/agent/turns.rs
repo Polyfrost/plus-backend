@@ -646,6 +646,27 @@ async fn repeat_contact(
 	Ok((repeats >= REPEAT_LIMIT).then_some("repeat_tickets"))
 }
 
+/// The checks at the start of a turn that depend on the category, for when the
+/// agent sets one in the middle of it.
+pub(super) async fn category_stop(
+	db: &impl ConnectionTrait,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model,
+	first: bool
+) -> Result<Option<&'static str>, DbErr> {
+	let category = ticket.category.as_deref();
+	if guardrails::human_only_category(category, agent) {
+		return Ok(Some(HUMAN_ONLY));
+	}
+	if let Some(reason) = repeat_contact(db, ticket).await? {
+		return Ok(Some(reason));
+	}
+	if first && pacing::paces(category) && agent_stint(db, ticket).await?.intake {
+		return Ok(Some("pacing"));
+	}
+	Ok(None)
+}
+
 async fn data_loss_state(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid

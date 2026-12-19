@@ -53,13 +53,12 @@ use crate::{
 				require_category,
 				require_on,
 				triage::covered_since,
-				turns::{gathering_only, hold_turn}
+				turns::{category_stop, gathering_only, hold_turn}
 			},
 			contacts,
 			copy,
 			discord,
 			events,
-			guardrails::{HUMAN_ONLY, human_only_category},
 			held::LINK_APPROVAL,
 			macros::MacroActions,
 			messages,
@@ -531,11 +530,8 @@ pub(super) async fn apply(
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.clone().into();
 	let mut changed = false;
-	let for_person = fields.category.is_some()
-		&& fields.category != ticket.category
-		&& ticket.assignment == Some(SupportAssignment::Agent)
-		&& ticket.status != SupportTicketStatus::Resolved
-		&& human_only_category(fields.category.as_deref(), &settings.support_agent);
+	let first_category = ticket.category.is_none();
+	let recategorized = fields.category.is_some() && fields.category != ticket.category;
 	let by = json!({ "by": BY_AGENT, "run_id": run_id });
 	let write = |kind: &'static str, from: Value, to: Value| {
 		let mut data = json!({ "from": from, "to": to });
@@ -590,21 +586,6 @@ pub(super) async fn apply(
 		active.agent_notes_updated_at = Set(Some(now));
 		changed = true;
 	}
-	if fields.snoozing() && !for_person {
-		let until = fields.snoozed_until;
-		let release = fields.snooze_release.as_ref();
-		events::write(db, ticket.id, None, snooze::EVENT_KIND, {
-			let mut data = snooze::set_event(until, release);
-			if let Some(data) = data.as_object_mut() {
-				data.insert("by".to_owned(), json!(BY_AGENT));
-			}
-			data
-		})
-		.await?;
-		active.snoozed_until = Set(until);
-		active.snooze_release = Set(release.map(SnoozeRelease::stored));
-		changed = true;
-	}
 	for (kind, data) in pending_events {
 		events::write(db, ticket.id, None, kind, data).await?;
 	}
@@ -614,11 +595,15 @@ pub(super) async fn apply(
 	} else {
 		ticket
 	};
-	// Before any status change, so a ticket only a person may handle isn't
-	// resolved.
-	if for_person {
+	// Before any status change, so a ticket that needs a person isn't resolved.
+	if recategorized
+		&& ticket.assignment == Some(SupportAssignment::Agent)
+		&& ticket.status != SupportTicketStatus::Resolved
+		&& let Some(reason) =
+			category_stop(db, &settings.support_agent, &ticket, first_category).await?
+	{
 		let outcome = hand_off(db, cipher, ticket, Handoff {
-			reason: HUMAN_ONLY,
+			reason,
 			note: None,
 			run_id,
 			turn_id: None,
@@ -635,6 +620,23 @@ pub(super) async fn apply(
 				lines: Vec::new()
 			}
 		});
+	}
+	if fields.snoozing() {
+		let until = fields.snoozed_until;
+		let release = fields.snooze_release.as_ref();
+		events::write(db, ticket.id, None, snooze::EVENT_KIND, {
+			let mut data = snooze::set_event(until, release);
+			if let Some(data) = data.as_object_mut() {
+				data.insert("by".to_owned(), json!(BY_AGENT));
+			}
+			data
+		})
+		.await?;
+		let mut active: support_tickets::ActiveModel = ticket.into();
+		active.snoozed_until = Set(until);
+		active.snooze_release = Set(release.map(SnoozeRelease::stored));
+		active.updated_at = Set(now);
+		ticket = active.update(db).await?;
 	}
 	let target = if fields.snoozing() {
 		Some(SupportTicketStatus::OnHold)
