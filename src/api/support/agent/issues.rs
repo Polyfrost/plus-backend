@@ -1,4 +1,4 @@
-use std::slice;
+use std::{slice, time::Duration};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -34,6 +34,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::api::{
@@ -88,6 +89,7 @@ const MODE_REASON: &str = "mode";
 const CAP_REASON: &str = "cap";
 const MAX_RESULTS: usize = 20;
 const MAX_PULL_REQUESTS: usize = 5;
+const PULL_REQUEST_WAIT: Duration = Duration::from_secs(5);
 pub(super) const MAX_QUERY_CHARS: usize = 256;
 const FILED_TODAY_SQL: &str =
 	"SELECT count(*) AS n FROM support_issues WHERE agent_run_id IS NOT NULL AND \
@@ -444,32 +446,36 @@ pub(super) async fn search(
 	if !github.configured() {
 		return Err(IssueError::NotConfigured);
 	}
-	let issue_query = format!("repo:{repo} is:issue is:open {words}");
-	let pull_query = format!("repo:{repo} is:pr is:open {words}");
-	let (found, pulls) = tokio::join!(
-		github.search::<FoundIssue>(
+	let found = github
+		.search::<FoundIssue>(
 			&state.client,
 			&repo,
 			"issues",
-			&issue_query,
+			&format!("repo:{repo} is:issue is:open {words}"),
 			MAX_RESULTS
-		),
-		github.search::<FoundIssue>(
-			&state.client,
-			&repo,
-			"issues",
-			&pull_query,
-			MAX_PULL_REQUESTS
 		)
+		.await
+		.map_err(github_error)?;
+	// Runs second and with a short limit, so it can't cost the agent the issues.
+	let pull_query = format!("repo:{repo} is:pr is:open {words}");
+	let pulls = github.search::<FoundIssue>(
+		&state.client,
+		&repo,
+		"issues",
+		&pull_query,
+		MAX_PULL_REQUESTS
 	);
-	let found = found.map_err(github_error)?;
-	let pulls = pulls.map_or_else(
-		|error| {
+	let pulls = match timeout(PULL_REQUEST_WAIT, pulls).await {
+		Ok(Ok(page)) => pull_hits(&repo, page.items),
+		Ok(Err(error)) => {
 			tracing::warn!(%error, repo, "couldn't search the open pull requests");
 			Vec::new()
-		},
-		|page| pull_hits(&repo, page.items)
-	);
+		}
+		Err(_) => {
+			tracing::warn!(repo, "the open pull request search took too long");
+			Vec::new()
+		}
+	};
 	let mut items = hits(&repo, found.items);
 	let numbers = items
 		.iter()
