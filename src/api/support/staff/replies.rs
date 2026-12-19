@@ -811,12 +811,14 @@ async fn push_discord_change(
 	let Some(delivery) = original_delivery(db, message.id).await? else {
 		return Ok(false);
 	};
+	let edited = discord::latest_edit(db, message.id).await?;
+	let shown = edited.as_ref().unwrap_or(&delivery);
 	let (kind, payload) = match change {
 		Change::Edit => (
 			SupportDeliveryKind::Edit,
 			json!({
 				"discord_message_id": discord_message_id,
-				"content": cipher.encrypt(&discord_text(cipher, &delivery, before, after)?),
+				"content": cipher.encrypt(&discord_text(cipher, shown, before, after)?),
 				"components": live_components(&delivery),
 				"card": delivery.payload.get(CARD).cloned().unwrap_or(Value::Null),
 			})

@@ -8,7 +8,8 @@ use entities::{
 		SupportAuthorKind,
 		SupportDraftState,
 		SupportMessageDelivery,
-		SupportTicketStatus
+		SupportTicketStatus,
+		SupportTurnOutcome
 	},
 	support_agent_turns,
 	support_attachments,
@@ -17,6 +18,7 @@ use entities::{
 	support_messages
 };
 use sea_orm::{
+	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
 	DbBackend,
@@ -26,6 +28,7 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
+	Set,
 	Statement,
 	TransactionTrait,
 	sea_query::Expr
@@ -313,13 +316,20 @@ async fn timeout_one(
 	if let Some(turn) = SupportAgentTurns::find()
 		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
 		.filter(support_agent_turns::Column::EndedAt.is_null())
-		.filter(support_agent_turns::Column::Replied.eq(false))
 		.one(&txn)
 		.await?
-		&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
 	{
-		let added = requests::unannounced(&txn, &turn).await?;
-		ticket_requests::tell_discord(state, &txn, &ticket, &contact, &added).await?;
+		if !turn.replied
+			&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
+		{
+			let added = requests::unannounced(&txn, &turn).await?;
+			ticket_requests::tell_discord(state, &txn, &ticket, &contact, &added).await?;
+		}
+		let mut active: support_agent_turns::ActiveModel = turn.into();
+		active.ended_at = Set(Some(now));
+		active.outcome = Set(Some(SupportTurnOutcome::Error));
+		active.failed = Set(true);
+		active.update(&txn).await?;
 	}
 	let outcome = hand_off(&txn, cipher, ticket, Handoff {
 		reason: "agent_timeout",

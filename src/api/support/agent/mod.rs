@@ -236,7 +236,8 @@ pub(super) fn require_on(
 	ticket: &support_tickets::Model
 ) -> SupportResult<AgentMode> {
 	match ticket_mode(settings, ticket) {
-		AgentMode::Off => Err(SupportError::Forbidden(
+		AgentMode::Off => Err(SupportError::conflict(
+			"agent_off",
 			"The support agent is off for this ticket"
 		)),
 		mode => Ok(mode)
@@ -256,7 +257,11 @@ pub(super) fn require_category(
 	{
 		return Err(SupportError::conflict(
 			"category_first",
-			"Set the ticket's category with update_ticket first, then try again"
+			format!(
+				"Set the ticket's category with update_ticket first, then try again. \
+				 Categories: {}",
+				settings.support.categories.join(", ")
+			)
 		));
 	}
 	Ok(())

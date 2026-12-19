@@ -49,6 +49,7 @@ use crate::{
 				AgentTicketPath,
 				drafts::{self, Act},
 				fanout,
+				require_category,
 				require_on,
 				triage::covered_since,
 				turns::{gathering_only, hold_turn}
@@ -225,7 +226,8 @@ fn check(settings: &Settings, fields: &mut Fields) -> SupportResult<()> {
 		&& !settings.support.categories.contains(category)
 	{
 		return Err(SupportError::invalid(format!(
-			"Unknown category {category}"
+			"Unknown category {category}. Categories: {}",
+			settings.support.categories.join(", ")
 		)));
 	}
 	if let Some(priority) = fields.priority
@@ -812,6 +814,13 @@ pub(super) async fn put(
 		});
 	}
 	let mode = require_on(&settings, &ticket)?;
+	let moves = fields.status.is_some()
+		|| fields.resolution.is_some()
+		|| fields.snoozed_until.is_some()
+		|| fields.snooze_release.is_some();
+	if moves && ticket.assignment == Some(SupportAssignment::Agent) {
+		require_category(&settings, &ticket, mode)?;
+	}
 	if fields.resolution == Some(SupportResolution::SelfResolved)
 		&& !player_wrote(&txn, ticket.id).await?
 	{

@@ -280,6 +280,22 @@ pub(super) fn solved_row(ticket_id: Uuid) -> Value {
 
 pub(super) const SOLVED_BUTTONS: &str = "solved_buttons";
 
+pub(super) async fn latest_edit(
+	db: &impl ConnectionTrait,
+	message_id: i64
+) -> Result<Option<support_deliveries::Model>, DbErr> {
+	SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Edit))
+		.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed))
+		.filter(Expr::cust(
+			"support_deliveries.payload->>'content' IS NOT NULL"
+		))
+		.order_by_desc(support_deliveries::Column::CreatedAt)
+		.one(db)
+		.await
+}
+
 pub(super) async fn drop_older_solved_buttons(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
@@ -308,13 +324,7 @@ pub(super) async fn drop_older_solved_buttons(
 				None => None
 			} && let Some(discord_message_id) = message.discord_message_id.as_deref()
 		{
-			let latest = SupportDeliveries::find()
-				.filter(support_deliveries::Column::MessageId.eq(message.id))
-				.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Edit))
-				.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed))
-				.filter(Expr::cust("support_deliveries.payload->>'content' IS NOT NULL"))
-				.order_by_desc(support_deliveries::Column::CreatedAt)
-				.one(db)
+			let latest = latest_edit(db, message.id)
 				.await?
 				.unwrap_or_else(|| row.clone());
 			if let Some(content) = latest.payload.get("content").cloned() {
