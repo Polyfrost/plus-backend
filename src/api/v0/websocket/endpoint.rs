@@ -526,8 +526,8 @@ async fn load_runtime(
 	state: &ApiState,
 	player: &entities::user::Model,
 ) -> Result<PlayerRuntimeState, WebsocketError> {
-	state.equipment_persist.flushed().await;
-	state.particle_color_persist.flushed().await;
+	state.equipment_persist.flushed(|_| true).await;
+	state.particle_color_persist.flushed(|_| true).await;
 
 	// The row loaded at handshake can predate a status change made since.
 	// shortcut: narrows the race to this read, not closed; lock per player if it ever matters.
@@ -1740,8 +1740,8 @@ async fn stored_aura_adoption(
 ) -> Result<Option<Option<i32>>, sea_orm::DbErr> {
 	use entities::{player_equipped_cosmetic, prelude::*, user};
 
-	state.equipment_persist.flushed().await;
-	state.particle_color_persist.flushed().await;
+	state.equipment_persist.flushed(|_| true).await;
+	state.particle_color_persist.flushed(|_| true).await;
 	let Some(user) = User::find()
 		.filter(user::Column::MinecraftUuid.eq(player))
 		.one(&state.database)
