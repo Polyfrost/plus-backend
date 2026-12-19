@@ -837,7 +837,9 @@ fn scrub(text: &str) -> String {
 
 fn source_line(text: &str) -> bool {
 	text.rsplit_once(':')
-		.is_some_and(|(file, _)| file.ends_with(".java") || file.ends_with(".kt"))
+		.is_some_and(|(file, _)| {
+			[".java", ".kt", ".scala"].iter().any(|end| file.ends_with(end))
+		})
 }
 
 pub(super) fn scrub_fields(fields: IssueFields) -> IssueFields {
