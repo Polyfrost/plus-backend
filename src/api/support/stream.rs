@@ -771,7 +771,9 @@ async fn sent(
 					follow_up = true;
 				}
 			}
-			if let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id) {
+			if payload.get(discord::MORE).is_none()
+				&& let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id)
+			{
 				let latest_reply = SupportMessages::find()
 					.filter(support_messages::Column::TicketId.eq(ticket_id))
 					.filter(support_messages::Column::Internal.eq(false))
