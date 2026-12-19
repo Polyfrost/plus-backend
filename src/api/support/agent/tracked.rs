@@ -824,6 +824,19 @@ async fn woke(
 	Ok(())
 }
 
+/// [`reconcile`] for a turn that just ended. A ticket on hold stays there: its
+/// hold can be a draft issue, a staff snooze or an incident.
+pub(super) async fn after_turn(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model
+) -> SupportResult<Option<Reconciled>> {
+	match ticket.status {
+		SupportTicketStatus::Open | SupportTicketStatus::Pending =>
+			reconcile(db, ticket, None, None).await.map(Some),
+		_ => Ok(None)
+	}
+}
+
 fn too_many() -> SupportError {
 	SupportError::unprocessable("too_many", "A ticket tracks at most 20 issues")
 }
@@ -1389,6 +1402,7 @@ mod tests {
 		TrackedFields,
 		TrackedState,
 		WAKE_OPEN,
+		after_turn,
 		clean,
 		clean_key,
 		keep_on_split,
@@ -2475,6 +2489,39 @@ mod tests {
 		.await;
 		let solved = press().await;
 		assert_eq!(solved.ticket.status, SupportTicketStatus::Resolved);
+	}
+
+	#[tokio::test]
+	async fn a_turn_end_leaves_holds_alone() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let contact = contact(&db).await;
+		for (status, snooze, after) in [
+			("on_hold", "NULL", SupportTicketStatus::OnHold),
+			(
+				"on_hold",
+				"now() + interval '1 day'",
+				SupportTicketStatus::OnHold
+			),
+			("pending", "NULL", SupportTicketStatus::Open)
+		] {
+			let id = ticket(&db, contact, None).await;
+			run(
+				&db,
+				&format!(
+					"UPDATE support_tickets SET status = '{status}', snoozed_until = \
+					 {snooze} WHERE id = '{id}'; INSERT INTO support_tracked_issues \
+					 (ticket_id, key) VALUES ('{id}', 'crash')"
+				)
+			)
+			.await;
+			let before = load(&db, id).await;
+			after_turn(&db, before.clone()).await.expect("test step");
+			let now = load(&db, id).await;
+			assert_eq!(now.status, after);
+			assert_eq!(now.snoozed_until, before.snoozed_until);
+		}
 	}
 
 	#[tokio::test]

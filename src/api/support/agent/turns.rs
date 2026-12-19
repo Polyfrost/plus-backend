@@ -1338,16 +1338,7 @@ pub(super) async fn end(
 		};
 		let settled = if handed.is_none() {
 			let ticket = lock_ticket(&txn, path.id).await?;
-			if matches!(
-				ticket.status,
-				SupportTicketStatus::Open
-					| SupportTicketStatus::Pending
-					| SupportTicketStatus::OnHold
-			) {
-				Some(tracked::reconcile(&txn, ticket, None, None).await?)
-			} else {
-				None
-			}
+			tracked::after_turn(&txn, ticket).await?
 		} else {
 			None
 		};
