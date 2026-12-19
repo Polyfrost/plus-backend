@@ -130,7 +130,10 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 held reply or a draft carries the resolve and applies it only once it goes \
 			 out (`macro_resolve: waiting`); it's dropped with the reply. The resolve \
 			 passes the same checks as `updateSupportAgentTicket`, and the reply fails \
-			 with it."
+			 with it. On Discord a reply of two to six lines goes out as one message \
+			 per line, spaced like typing: blank lines are dropped, a code block stays \
+			 whole and the buttons go on the last. It's still one reply, and one \
+			 message in game."
 		)
 		.tag("support-agent")
 }

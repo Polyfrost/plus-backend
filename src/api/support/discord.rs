@@ -45,7 +45,7 @@ use crate::{
 	api::support::{
 		SupportResult,
 		attachments::{self, Sniffed},
-		cards::{CARD, Card},
+		cards::{self, CARD, Card},
 		copy,
 		deliveries::{self, Outgoing, SECONDARY, SUCCESS},
 		encrypted::open_delivery_components,
@@ -229,13 +229,14 @@ pub(super) async fn say(
 	}
 	card.plain = true;
 	let last = card.parts(say.content) - 1;
+	let mut ids = Vec::new();
 	for part in 0..last {
 		let piece = Card {
 			part,
 			files: Vec::new(),
 			..card.clone()
 		};
-		deliveries::enqueue_message(db, cipher, Outgoing {
+		let id = deliveries::enqueue_message(db, cipher, Outgoing {
 			discord_user_id,
 			ticket_id: say.ticket_id,
 			message_id: say.message_id,
@@ -244,11 +245,12 @@ pub(super) async fn say(
 			extra: json!({ CARD: piece.to_value() })
 		})
 		.await?;
+		ids.push(id);
 	}
 	card.part = last;
 	let mut extra = say.extra;
 	extra[CARD] = card.to_value();
-	deliveries::enqueue_message(db, cipher, Outgoing {
+	let id = deliveries::enqueue_message(db, cipher, Outgoing {
 		discord_user_id,
 		ticket_id: say.ticket_id,
 		message_id: say.message_id,
@@ -256,7 +258,29 @@ pub(super) async fn say(
 		components: say.components,
 		extra
 	})
-	.await
+	.await?;
+	ids.push(id);
+	if card.lines {
+		let mut due = Utc::now();
+		for (part, id) in ids.into_iter().enumerate().skip(1) {
+			card.part = part;
+			due += typing_gap(&cards::plain(&card, say.content));
+			SupportDeliveries::update_many()
+				.col_expr(
+					support_deliveries::Column::NextAttemptAt,
+					Expr::value(due.fixed_offset())
+				)
+				.filter(support_deliveries::Column::Id.eq(id))
+				.exec(db)
+				.await?;
+		}
+	}
+	Ok(id)
+}
+
+fn typing_gap(text: &str) -> TimeDelta {
+	let chars = i64::try_from(text.chars().count()).unwrap_or(i64::MAX);
+	TimeDelta::milliseconds(800 + 35 * chars.min(1_000)).min(TimeDelta::seconds(4))
 }
 
 #[cfg(test)]
@@ -1054,7 +1078,15 @@ async fn store_into(
 
 #[cfg(test)]
 mod tests {
-	use super::{cdn_url, url_expires_at};
+	use chrono::TimeDelta;
+
+	use super::{cdn_url, typing_gap, url_expires_at};
+
+	#[test]
+	fn typing_gaps_grow_with_length_and_stop_at_four_seconds() {
+		assert_eq!(typing_gap("hi"), TimeDelta::milliseconds(870));
+		assert_eq!(typing_gap(&"x".repeat(500)), TimeDelta::seconds(4));
+	}
 
 	#[test]
 	fn only_discord_cdn_links_are_fetched() {

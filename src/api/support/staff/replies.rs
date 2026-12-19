@@ -240,6 +240,10 @@ async fn deliver_reply(
 		),
 		None => Card::system()
 	};
+	let card = Card {
+		lines: agent,
+		..card
+	};
 	let discord_delivery = match discord::route(db, &ticket, &contact).await? {
 		Some(route) => {
 			let text = if disclose { reply.content } else { content.as_str() };
@@ -1028,9 +1032,234 @@ pub(super) async fn delete_message(
 
 #[cfg(test)]
 mod tests {
-	use entities::sea_orm_active_enums::SupportTicketStatus;
+	use entities::{
+		prelude::*,
+		sea_orm_active_enums::{
+			SupportAuthorKind,
+			SupportDeliveryKind,
+			SupportDeliveryStatus,
+			SupportTicketStatus
+		},
+		support_deliveries
+	};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ActiveModelTrait,
+		ColumnTrait,
+		ConnectionTrait,
+		Database,
+		DatabaseConnection,
+		EntityTrait,
+		QueryFilter,
+		QueryOrder,
+		Set
+	};
+	use serde_json::json;
+	use uuid::Uuid;
 
-	use super::{edited_text, next_status, spare_pieces};
+	use super::{
+		Change,
+		Reply,
+		SentReply,
+		edited_text,
+		next_status,
+		push_discord_change,
+		send_reply,
+		spare_pieces
+	};
+	use crate::{
+		api::support::{
+			cards::{self, CARD, Card},
+			encrypted::open_delivery_components,
+			switcher
+		},
+		utils::encryption::MessageCipher
+	};
+
+	struct Setup {
+		db: DatabaseConnection,
+		cipher: MessageCipher,
+		contact: Uuid,
+		ticket: Uuid
+	}
+
+	impl Setup {
+		async fn new() -> Option<Self> {
+			let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
+			let db = Database::connect(url).await.expect("test step");
+			Migrator::up(&db, None).await.expect("test step");
+			let cipher = MessageCipher::from_config(
+				"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+				"a"
+			)
+			.expect("test step")
+			.expect("test step");
+			let (contact, ticket) = (Uuid::new_v4(), Uuid::new_v4());
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_contacts (id, discord_user_id) VALUES \
+				 ('{contact}', '{contact}'); INSERT INTO support_tickets (id, \
+				 contact_id, source, status, assignment, ai_disclosed) VALUES \
+				 ('{ticket}', '{contact}', 'discord', 'open', 'agent', true); INSERT \
+				 INTO support_messages (ticket_id, author_kind, channel, content) \
+				 VALUES ('{ticket}', 'contact', 'discord', '')"
+			))
+			.await
+			.expect("test step");
+			Some(Self {
+				db,
+				cipher,
+				contact,
+				ticket
+			})
+		}
+
+		async fn offer(&self, content: &str) -> SentReply {
+			let ticket = SupportTickets::find_by_id(self.ticket)
+				.one(&self.db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			send_reply(&self.db, &self.cipher, ticket, Reply {
+				author_kind: SupportAuthorKind::Agent,
+				author_user_id: None,
+				card: None,
+				content,
+				macro_id: None,
+				article_id: None,
+				agent_run_id: None,
+				keep_status: false,
+				offers_fix: true,
+				files_ask: None
+			})
+			.await
+			.expect("test step")
+		}
+
+		async fn rows(
+			&self,
+			kind: SupportDeliveryKind
+		) -> Vec<support_deliveries::Model> {
+			SupportDeliveries::find()
+				.filter(support_deliveries::Column::TicketId.eq(self.ticket))
+				.filter(support_deliveries::Column::Kind.eq(kind))
+				.order_by_asc(support_deliveries::Column::CreatedAt)
+				.order_by_asc(support_deliveries::Column::Id)
+				.all(&self.db)
+				.await
+				.expect("test step")
+		}
+
+		async fn ack(&self, row: support_deliveries::Model, sent_as: &str) {
+			let mut payload = row.payload.clone();
+			payload["discord_message_id"] = json!(sent_as);
+			let mut active: support_deliveries::ActiveModel = row.into();
+			active.status = Set(SupportDeliveryStatus::Sent);
+			active.payload = Set(payload);
+			active.update(&self.db).await.expect("test step");
+		}
+
+		fn has_buttons(&self, row: &support_deliveries::Model) -> bool {
+			open_delivery_components(&self.cipher, row.payload.get("components"))
+				.expect("test step")
+				.as_array()
+				.is_some_and(|rows| !rows.is_empty())
+		}
+
+		fn shown(&self, row: &support_deliveries::Model) -> String {
+			let sealed = row.payload["content"].as_str().expect("test step");
+			let text = self.cipher.decrypt(sealed).expect("test step");
+			cards::plain(&Card::from_value(row.payload.get(CARD)), &text)
+		}
+	}
+
+	#[tokio::test]
+	async fn a_staff_edit_reaches_every_message_of_a_split_reply() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let before = "try this\nthen restart\nthen tell me";
+		let sent = setup.offer(before).await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		let shown: Vec<String> = rows.iter().map(|row| setup.shown(row)).collect();
+		assert_eq!(shown, ["try this", "then restart", "then tell me"]);
+		assert!(rows.is_sorted_by(|a, b| a.next_attempt_at < b.next_attempt_at));
+		assert!(!setup.has_buttons(&rows[0]));
+		assert!(setup.has_buttons(&rows[2]));
+		for (index, row) in rows.into_iter().enumerate() {
+			setup.ack(row, &format!("{}-{index}", setup.contact)).await;
+		}
+
+		push_discord_change(
+			&setup.db,
+			&setup.cipher,
+			&sent.message,
+			Change::Edit,
+			before,
+			"try that\nthen tell me"
+		)
+		.await
+		.expect("test step");
+		let edits = setup.rows(SupportDeliveryKind::Edit).await;
+		let edited: Vec<(String, &str)> = edits
+			.iter()
+			.map(|row| {
+				let id = row.payload["discord_message_id"].as_str();
+				(setup.shown(row), id.expect("test step"))
+			})
+			.collect();
+		let id = |index: usize| format!("{}-{index}", setup.contact);
+		assert_eq!(edited, [
+			("try that".to_owned(), id(1).as_str()),
+			("then tell me".to_owned(), id(2).as_str())
+		]);
+		assert!(setup.has_buttons(&edits[1]));
+		let deleted = setup.rows(SupportDeliveryKind::Delete).await;
+		assert_eq!(deleted.len(), 1);
+		assert_eq!(deleted[0].payload["discord_message_id"], json!(id(0)));
+
+		setup.offer("or this").await;
+		let edits = setup.rows(SupportDeliveryKind::Edit).await;
+		assert_eq!(edits.len(), 3);
+		assert_eq!(edits[2].payload["discord_message_id"], json!(id(2)));
+		assert_eq!(setup.shown(&edits[2]), "then tell me");
+		assert!(!setup.has_buttons(&edits[2]));
+	}
+
+	#[tokio::test]
+	async fn the_switcher_is_queued_even_if_a_later_line_fails() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let other = Uuid::new_v4();
+		setup
+			.db
+			.execute_unprepared(&format!(
+				"INSERT INTO support_tickets (id, contact_id, source, status) VALUES \
+				 ('{other}', '{0}', 'discord', 'open'); UPDATE support_contacts SET \
+				 active_ticket_id = '{other}' WHERE id = '{0}'",
+				setup.contact
+			))
+			.await
+			.expect("test step");
+		setup.offer("one\ntwo").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
+		let queued =
+			switcher::after_delivery(&setup.db, &setup.cipher, setup.ticket, false)
+				.await
+				.expect("test step");
+		assert!(queued);
+		let switcher = SupportDeliveries::find()
+			.filter(
+				support_deliveries::Column::DiscordUserId.eq(setup.contact.to_string())
+			)
+			.filter(support_deliveries::Column::TicketId.is_null())
+			.one(&setup.db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		assert!(switcher.created_at > rows[1].created_at);
+	}
 
 	#[test]
 	fn pieces_with_buttons_or_files_go_last() {

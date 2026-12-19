@@ -12,6 +12,8 @@ pub(super) const SUPPRESS_EMBEDS: u64 = 1 << 2;
 const TEXT_LIMIT: usize = 4000;
 const PLAIN_LIMIT: usize = 2000;
 const COMPONENT_LIMIT: usize = 40;
+const MAX_LINES: usize = 6;
+const FENCE: &str = "```";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Author {
@@ -69,8 +71,11 @@ pub(super) struct Card {
 	/// Sent as a normal message. Discord can't turn a card into one or back, so
 	/// edits follow what the message was sent as.
 	pub(super) plain: bool,
+	/// Sent like a person types in chat: one plain message per line.
+	pub(super) lines: bool,
 	/// Which piece of the text a plain message shows. Text over Discord's limit
-	/// goes out as several messages, each stored with the whole text.
+	/// or sent by line goes out as several messages, each stored with the whole
+	/// text.
 	pub(super) part: usize
 }
 
@@ -115,8 +120,29 @@ impl Card {
 		self
 	}
 
-	pub(super) fn parts(&self, body: &str) -> usize {
-		pieces(&self.compose(body)).len()
+	pub(super) fn parts(&self, body: &str) -> usize { self.split(body).len() }
+
+	fn split(&self, body: &str) -> Vec<String> {
+		let lines = if self.lines {
+			by_line(body)
+		} else {
+			vec![body.to_owned()]
+		};
+		let last = lines.len() - 1;
+		let mut split = Vec::new();
+		for (index, line) in lines.iter().enumerate() {
+			let mut around = self.clone();
+			if index > 0 {
+				around.note = None;
+				around.name = None;
+				around.label = None;
+			}
+			if index < last {
+				around.number = None;
+			}
+			split.extend(pieces(&around.compose(line)).into_iter().map(str::to_owned));
+		}
+		split
 	}
 
 	fn compose(&self, body: &str) -> String {
@@ -159,6 +185,9 @@ impl Card {
 		if self.plain {
 			card["plain"] = json!(true);
 		}
+		if self.lines {
+			card["lines"] = json!(true);
+		}
 		if self.part > 0 {
 			card["part"] = json!(self.part);
 		}
@@ -195,6 +224,7 @@ impl Card {
 			category: text("category"),
 			previous: value.get("previous").and_then(Value::as_i64),
 			plain: value.get("plain").and_then(Value::as_bool) == Some(true),
+			lines: value.get("lines").and_then(Value::as_bool) == Some(true),
 			part: value
 				.get("part")
 				.and_then(Value::as_u64)
@@ -281,6 +311,47 @@ pub(super) fn replace(card: &Card, body: &str, rows: &Value) -> BotReply {
 	}
 }
 
+/// Blank lines are dropped and a code block stays whole. Text that needs more
+/// than [`MAX_LINES`] messages stays in one.
+fn by_line(body: &str) -> Vec<String> {
+	let mut lines = Vec::new();
+	let mut block: Option<(String, usize)> = None;
+	for line in body.lines() {
+		let (run, info) = fence(line);
+		match &mut block {
+			Some((code, open)) => {
+				code.push('\n');
+				code.push_str(line);
+				if run >= *open && info.trim().is_empty() {
+					lines.extend(block.take().map(|(code, _)| code));
+				}
+			}
+			None if run > 0 => block = Some((line.to_owned(), run)),
+			None if line.trim().is_empty() => {}
+			None => lines.push(line.trim_end().to_owned())
+		}
+	}
+	lines.extend(block.map(|(code, _)| code));
+	if (1..=MAX_LINES).contains(&lines.len()) {
+		lines
+	} else {
+		vec![body.to_owned()]
+	}
+}
+
+/// The length of the backtick run that opens or closes a code block on `line`,
+/// or 0, and the text after it. A fence's info string can't hold a backtick.
+fn fence(line: &str) -> (usize, &str) {
+	let trimmed = line.trim_start();
+	let rest = trimmed.trim_start_matches('`');
+	let run = trimmed.len() - rest.len();
+	if run >= FENCE.len() && !rest.contains('`') {
+		(run, rest)
+	} else {
+		(0, rest)
+	}
+}
+
 // shortcut: a code block or a link that crosses the limit breaks in two, keep
 // them whole if staff paste long ones.
 fn pieces(text: &str) -> Vec<&str> {
@@ -299,11 +370,10 @@ fn pieces(text: &str) -> Vec<&str> {
 }
 
 pub(super) fn plain(card: &Card, body: &str) -> String {
-	pieces(&card.compose(body))
-		.get(card.part)
-		.copied()
+	card.split(body)
+		.into_iter()
+		.nth(card.part)
 		.unwrap_or_default()
-		.to_owned()
 }
 
 pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
@@ -371,7 +441,7 @@ pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-	use super::{Card, PLAIN_LIMIT, plain};
+	use super::{Card, PLAIN_LIMIT, by_line, plain};
 
 	#[test]
 	fn plain_messages_keep_the_text_and_who_wrote_it() {
@@ -395,14 +465,49 @@ mod tests {
 	}
 
 	#[test]
+	fn text_splits_by_line_and_keeps_code_blocks_whole() {
+		assert_eq!(
+			by_line("hey\n\ntry this:\n```\na\n\nb\n```\nthen restart"),
+			["hey", "try this:", "```\na\n\nb\n```", "then restart"]
+		);
+		assert_eq!(by_line("one line"), ["one line"]);
+		assert_eq!(by_line(""), [""]);
+		assert_eq!(by_line("run `a```b` now\nok"), ["run `a```b` now", "ok"]);
+		assert_eq!(by_line("see:\n````\n```\nx\n````\nok"), [
+			"see:",
+			"````\n```\nx\n````",
+			"ok"
+		]);
+		let long = "a\nb\nc\nd\ne\nf\ng";
+		assert_eq!(by_line(long), [long]);
+		assert_eq!(by_line("a\nb\nc\nd\ne\nf").len(), 6);
+	}
+
+	#[test]
+	fn the_first_line_says_who_wrote_it_and_the_last_names_the_ticket() {
+		let card = Card {
+			lines: true,
+			number: Some(7),
+			..Card::staff("Sam")
+		};
+		let split = card.split("one\ntwo\nthree");
+		assert_eq!(split[0], "**Sam** · Polyfrost team\none");
+		assert_eq!(split[1], "two");
+		assert!(split[2].starts_with("three\n-# "));
+		let long = format!("one\n{}", "a".repeat(PLAIN_LIMIT + 1));
+		assert_eq!(card.parts(&long), 3);
+	}
+
+	#[test]
 	fn plain_and_part_survive_storage() {
 		let card = Card {
 			plain: true,
+			lines: true,
 			part: 2,
 			..Card::system()
 		};
 		let stored = Card::from_value(Some(&card.to_value()));
-		assert!(stored.plain);
+		assert!(stored.plain && stored.lines);
 		assert_eq!(stored.part, 2);
 		assert!(!Card::from_value(Some(&Card::system().to_value())).plain);
 	}
