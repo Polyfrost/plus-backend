@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, collections::HashSet};
+use std::cmp::Reverse;
 
 use chrono::Utc;
 use entities::{
@@ -29,13 +29,13 @@ use crate::api::{
 	support::{SupportError, SupportResult, agent::fanout, events, rules}
 };
 
-const CRASH_MARKERS: [&str; 3] = [
+const CRASH_MARKERS: [&str; 4] = [
 	"---- minecraft crash report ----",
 	"suspected mods:",
+	"suspected mod:",
 	"a fatal error has been detected by the java runtime environment"
 ];
-const SUSPECTED: &str = "suspected mods:";
-const STACKTRACE: &str = "stacktrace:";
+const SUSPECTED: &str = "suspected mod";
 const PLATFORM_IDS: [&str; 3] = ["minecraft", "java", "fabricloader"];
 const FRAME_PREFIXES: [&str; 3] = ["at ", "caused by:", "j "];
 const BY_CRASH_LOG: &str = "crash_log";
@@ -91,7 +91,8 @@ fn looks_like_crash(lower: &str) -> bool {
 fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 	let mut suspected = Vec::new();
 	let mut frames = Vec::new();
-	let mut in_section = false;
+	let indent = |line: &str| line.len() - line.trim_start().len();
+	let mut section = None;
 	// A game log can hold older, unrelated traces above the crash report.
 	let report = lower
 		.rfind(CRASH_MARKERS[0])
@@ -99,20 +100,19 @@ fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 	for line in report.lines() {
 		let trimmed = line.trim();
 		if let Some(at) = line.find(SUSPECTED) {
-			in_section = true;
+			section = Some(indent(line));
 			suspected.push(&line[at + SUSPECTED.len()..]);
 			continue;
 		}
-		if in_section {
+		if let Some(header) = section {
 			if trimmed.is_empty() {
 				continue;
 			}
-			let indented = line.starts_with([' ', '\t']);
-			if indented && !trimmed.starts_with(STACKTRACE) {
+			if indent(line) > header {
 				suspected.push(trimmed);
 				continue;
 			}
-			in_section = false;
+			section = None;
 		}
 		if FRAME_PREFIXES
 			.iter()
@@ -125,10 +125,14 @@ fn crash_lines(lower: &str) -> (Vec<&str>, Vec<&str>) {
 	(suspected, frames)
 }
 
+/// A mixin method reads `handler$abc000$polydium$name` and sits in the class it patches,
+/// so the mod between the `$`s owns the code, not the mod in the package name.
 fn first_named<'a>(line: &str, ids: &[&'a str]) -> Option<&'a str> {
 	ids.iter()
 		.filter_map(|id| find_word(line, id).map(|at| (at, *id)))
-		.min_by_key(|(at, id)| (*at, Reverse(id.len())))
+		.min_by_key(|(at, id)| {
+			(!line.contains(&format!("${id}$")), *at, Reverse(id.len()))
+		})
 		.map(|(_, id)| id)
 }
 
@@ -142,20 +146,19 @@ pub(super) fn crash_mod<'a>(
 	let (suspected, frames) = crash_lines(lower);
 	let ids: Vec<&str> = ids.filter(|id| !PLATFORM_IDS.contains(id)).collect();
 	// The list reads `Sodium Extra (sodium-extra)`, so the brackets hold the exact ID.
-	let listed: HashSet<&str> = suspected
+	let listed: Vec<&str> = suspected
 		.iter()
 		.flat_map(|line| line.split('(').skip(1))
 		.filter_map(|rest| rest.split_once(')').map(|(id, _)| id))
 		.collect();
 	let named: Vec<&str> =
 		ids.iter().copied().filter(|id| listed.contains(id)).collect();
-	let first = |lines: &[&str], ids: &[&'a str]| {
-		lines.iter().find_map(|line| first_named(line, ids))
-	};
-	if named.is_empty() {
-		return first(&frames, &ids);
-	}
-	first(&frames, &named).or_else(|| first(&suspected, &named))
+	let pool = if named.is_empty() { &ids } else { &named };
+	frames.iter().find_map(|line| first_named(line, pool)).or_else(|| {
+		listed
+			.iter()
+			.find_map(|id| named.iter().copied().find(|name| name == id))
+	})
 }
 
 pub(super) fn crash_hit(text: &str, projects: &[ProjectKeys]) -> Option<Uuid> {
@@ -398,6 +401,36 @@ mod tests {
 		              net.caffeinemc.mods.sodium.client.Foo.bar(Foo.java:1)\n\tat \
 		              org.polyfrost.polydium.client.Foo.bar(Foo.java:1)\n\tSuspected Mods: \
 		              Sodium Extra (sodium-extra), Polydium (polydium)\n";
+		assert_eq!(crash_hit(report, &[sodium, polydium.clone()]), Some(polydium.id));
+	}
+
+	#[test]
+	fn a_mixin_belongs_to_the_mod_that_added_it() {
+		let polydium = project(&["polydium"], &[]);
+		let sodium = project(&["sodium"], &[]);
+		let report = "---- Minecraft Crash Report ----\njava.lang.IllegalStateException\n\tat \
+		              net.caffeinemc.mods.sodium.client.Foo.handler$abc000$polydium$bar(Foo.\
+		              java:1)\n\tSuspected Mods: Sodium (sodium), Polydium (polydium)\n";
+		assert_eq!(crash_hit(report, &[sodium, polydium.clone()]), Some(polydium.id));
+	}
+
+	#[test]
+	fn a_suspected_mod_outside_the_trace_is_found_by_its_id() {
+		let sodium = project(&["sodium"], &[]);
+		let extra = project(&["sodium-extra"], &[]);
+		let report = "---- Minecraft Crash Report ----\njava.lang.IllegalStateException\n\tat \
+		              net.minecraft.client.Minecraft.run(Minecraft.java:1)\n\tSuspected Mod: \
+		              \n\t\tSodium Extra (sodium-extra), Version: 1\n\t\tSodium (sodium), \
+		              Version: 1\n";
+		assert_eq!(crash_hit(report, &[sodium, extra.clone()]), Some(extra.id));
+	}
+
+	#[test]
+	fn the_mod_list_after_the_suspected_mods_is_not_suspected() {
+		let sodium = project(&["sodium"], &[]);
+		let polydium = project(&["polydium"], &[]);
+		let report = "\tSuspected Mod: Polydium (polydium)\n\tFabric Mods: \n\t\tfoo: Foo \
+		              (sodium)\nStacktrace:\n\tat net.sodium.Foo.bar(Foo.java:1)\n";
 		assert_eq!(crash_hit(report, &[sodium, polydium.clone()]), Some(polydium.id));
 	}
 
