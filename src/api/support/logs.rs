@@ -36,7 +36,7 @@ use crate::api::{
 		SupportResult,
 		crashes,
 		discord,
-		projects::{crash_lines, find_word},
+		projects::crash_mod,
 		redaction,
 		rules::{self, LogRead},
 		staff::attachments::{discord_bytes, expired},
@@ -590,6 +590,9 @@ pub(in crate::api) fn parse(text: &str, file_name: &str) -> Parsed {
 				parsed.os = field(value);
 			}
 		}
+		if let Some(value) = trimmed.strip_prefix("Graphics Backend: ") {
+			parsed.renderer = field(value).map(|name| name.to_ascii_lowercase());
+		}
 		if parsed.gpu.is_none() {
 			const VULKAN: [&str; 3] = [
 				"Vulkan device: ",
@@ -638,13 +641,7 @@ pub(in crate::api) fn parse(text: &str, file_name: &str) -> Parsed {
 }
 
 fn suspect(text: &str, ids: &[String]) -> Option<String> {
-	let lower = text.to_lowercase();
-	crash_lines(&lower).into_iter().find_map(|line| {
-		ids.iter()
-			.filter_map(|id| find_word(line, id).map(|at| (at, id)))
-			.min_by_key(|(at, _)| *at)
-			.map(|(_, id)| id.clone())
-	})
+	crash_mod(&text.to_lowercase(), ids.iter().map(String::as_str)).map(str::to_owned)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -1138,6 +1135,14 @@ mod tests {
 		assert_eq!(ids, ["fabric-api", "polyplus", "sodium"]);
 		let ids = ["polyplus".to_owned(), "sodium".to_owned()];
 		assert_eq!(suspect(CRASH, &ids).as_deref(), Some("sodium"));
+	}
+
+	#[test]
+	fn the_crash_reports_backend_wins_over_the_graphics_card_line() {
+		let report = format!("{CRASH}\tGraphics Backend: Vulkan\n");
+		let parsed = parse(&report, "crash-2026-12-13_10.50.55-client.txt");
+		assert_eq!(parsed.renderer.as_deref(), Some("vulkan"));
+		assert_eq!(parsed.gpu.as_deref(), Some("AMD Radeon RX 6600"));
 	}
 
 	#[test]

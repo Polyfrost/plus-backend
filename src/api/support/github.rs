@@ -46,7 +46,21 @@ pub(in crate::api) enum GitHubError {
 	#[error("GitHub answered {status}: {body}")]
 	Status { status: StatusCode, body: String },
 	#[error("GitHub sent an answer that couldn't be read: {0}")]
-	Shape(String)
+	Shape(String),
+	#[error(transparent)]
+	NotSent(Box<Self>)
+}
+
+impl GitHubError {
+	/// Whether the write surely didn't happen, so sending it again can't duplicate it.
+	pub(in crate::api) fn safe_to_retry(&self) -> bool {
+		match self {
+			Self::NotConfigured | Self::Signing(_) | Self::NotSent(_) => true,
+			Self::Request(error) => error.is_connect(),
+			Self::Status { status, .. } => status.is_client_error(),
+			Self::Shape(_) => false
+		}
+	}
 }
 
 struct AppKey {
@@ -147,6 +161,8 @@ pub(in crate::api) struct RemoteIssue {
 	pub(in crate::api) state: String,
 	#[serde(default)]
 	pub(in crate::api) state_reason: Option<String>,
+	#[serde(default)]
+	pub(in crate::api) pull_request: Option<Value>,
 	pub(in crate::api) repository_url: String
 }
 
@@ -359,7 +375,24 @@ impl GitHubApp {
 		})
 	}
 
+	/// GitHub answers 404 or 422 here when the app isn't installed or lacks a
+	/// permission, so any refusal counts against the app's health.
+	fn noted(&self, token: Result<String, GitHubError>) -> Result<String, GitHubError> {
+		if token.is_err() {
+			self.health().failed(Utc::now());
+		}
+		token
+	}
+
 	async fn installation_token(
+		&self,
+		client: &Client,
+		repo: &str
+	) -> Result<String, GitHubError> {
+		self.noted(self.fetch_installation_token(client, repo).await)
+	}
+
+	async fn fetch_installation_token(
 		&self,
 		client: &Client,
 		repo: &str
@@ -369,28 +402,25 @@ impl GitHubApp {
 		}
 		let jwt = self.app_token()?;
 		let installation: Installation = read(
-			self.send(request(
-				client.get(format!("{API}/repos/{repo}/installation")),
-				&jwt
-			))
-			.await?
+			request(client.get(format!("{API}/repos/{repo}/installation")), &jwt)
+				.send()
+				.await?
 		)
 		.await?;
 		let name = repo.split_once('/').map_or(repo, |(_, name)| name);
 		let access: AccessToken = read(
-			self.send(
-				request(
-					client.post(format!(
-						"{API}/app/installations/{}/access_tokens",
-						installation.id
-					)),
-					&jwt
-				)
-				.json(&json!({
-					"repositories": [name],
-					"permissions": { "issues": "write", "contents": "read" },
-				}))
+			request(
+				client.post(format!(
+					"{API}/app/installations/{}/access_tokens",
+					installation.id
+				)),
+				&jwt
 			)
+			.json(&json!({
+				"repositories": [name],
+				"permissions": { "issues": "write", "contents": "read" },
+			}))
+			.send()
 			.await?
 		)
 		.await?;
@@ -405,30 +435,35 @@ impl GitHubApp {
 		client: &Client,
 		owner: &str
 	) -> Result<String, GitHubError> {
+		self.noted(self.fetch_org_token(client, owner).await)
+	}
+
+	async fn fetch_org_token(
+		&self,
+		client: &Client,
+		owner: &str
+	) -> Result<String, GitHubError> {
 		let key = org_key(owner);
 		if let Some(token) = self.tokens.get(&key).await {
 			return Ok(token);
 		}
 		let jwt = self.app_token()?;
 		let installation: Installation = read(
-			self.send(request(
-				client.get(format!("{API}/orgs/{owner}/installation")),
-				&jwt
-			))
-			.await?
+			request(client.get(format!("{API}/orgs/{owner}/installation")), &jwt)
+				.send()
+				.await?
 		)
 		.await?;
 		let access: AccessToken = read(
-			self.send(
-				request(
-					client.post(format!(
-						"{API}/app/installations/{}/access_tokens",
-						installation.id
-					)),
-					&jwt
-				)
-				.json(&json!({ "permissions": { "issues": "write" } }))
+			request(
+				client.post(format!(
+					"{API}/app/installations/{}/access_tokens",
+					installation.id
+				)),
+				&jwt
 			)
+			.json(&json!({ "permissions": { "issues": "write" } }))
+			.send()
 			.await?
 		)
 		.await?;
@@ -571,7 +606,10 @@ impl GitHubApp {
 		title: &str,
 		body: &str
 	) -> Result<CreatedIssue, GitHubError> {
-		let token = self.installation_token(client, repo).await?;
+		let token = self
+			.installation_token(client, repo)
+			.await
+			.map_err(|error| GitHubError::NotSent(Box::new(error)))?;
 		let labels = [
 			SUPPORT_LABEL.to_owned(),
 			self.bug_label(client, repo, &token).await
@@ -672,7 +710,8 @@ impl GitHubApp {
 	) -> Result<T, GitHubError> {
 		let url = format!("{API}/repos/{repo}/{path}");
 		if self.configured() {
-			match self.installation_token(client, repo).await {
+			// The app has no access to other owners' repos, so a refusal here is normal.
+			match self.fetch_installation_token(client, repo).await {
 				Ok(token) => {
 					let response = self.send(request(client.get(&url), &token)).await?;
 					let status = response.status();
@@ -690,14 +729,12 @@ impl GitHubApp {
 				}
 			}
 		}
-		let response = self
-			.send(
-				client
-					.get(&url)
-					.header("accept", ACCEPT)
-					.header("x-github-api-version", API_VERSION)
-					.timeout(REQUEST_TIMEOUT)
-			)
+		let response = client
+			.get(&url)
+			.header("accept", ACCEPT)
+			.header("x-github-api-version", API_VERSION)
+			.timeout(REQUEST_TIMEOUT)
+			.send()
 			.await?;
 		read(response).await
 	}
@@ -813,14 +850,19 @@ async fn read<T: for<'de> Deserialize<'de>>(
 
 #[cfg(test)]
 mod tests {
+	use std::sync::{Mutex, atomic::AtomicU32};
+
 	use chrono::{TimeDelta, Utc};
 	use hmac::{Hmac, Mac};
+	use moka::future::Cache;
 	use reqwest::StatusCode;
 	use sha2::Sha256;
 
 	use super::{
 		FoundCode,
 		FoundIssue,
+		GitHubApp,
+		GitHubError,
 		Health,
 		RepoInfo,
 		SearchPage,
@@ -829,6 +871,20 @@ mod tests {
 		repo_of_api_url,
 		signature_matches
 	};
+
+	#[test]
+	fn only_filings_github_surely_dropped_are_safe_to_retry() {
+		let status = |status| GitHubError::Status {
+			status,
+			body: String::new()
+		};
+		assert!(status(StatusCode::FORBIDDEN).safe_to_retry());
+		assert!(!status(StatusCode::SERVICE_UNAVAILABLE).safe_to_retry());
+		assert!(!status(StatusCode::BAD_GATEWAY).safe_to_retry());
+		assert!(!GitHubError::Shape(String::new()).safe_to_retry());
+		let token = GitHubError::NotSent(Box::new(status(StatusCode::BAD_GATEWAY)));
+		assert!(token.safe_to_retry());
+	}
 
 	fn sign(secret: &[u8], body: &[u8]) -> String {
 		let mut mac = Hmac::<Sha256>::new_from_slice(secret)
@@ -905,6 +961,25 @@ mod tests {
 		assert!(health.ok(true, start + TimeDelta::minutes(45)));
 		assert!(!health.ok(true, start + TimeDelta::minutes(51)));
 		assert_eq!(health.last_success, Some(start + TimeDelta::minutes(11)));
+	}
+
+	#[test]
+	fn a_refused_token_counts_as_failing() {
+		let app = GitHubApp {
+			app: None,
+			webhook_secret: None,
+			tokens: Cache::new(1),
+			bug_labels: Cache::new(1),
+			direct: None,
+			failures: AtomicU32::new(0),
+			health: Mutex::default()
+		};
+		let refused = app.noted(Err(GitHubError::Status {
+			status: StatusCode::NOT_FOUND,
+			body: String::new()
+		}));
+		assert!(refused.is_err());
+		assert!(app.health().failing_since.is_some());
 	}
 
 	#[test]
