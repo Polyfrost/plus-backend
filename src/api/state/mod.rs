@@ -42,7 +42,7 @@ pub(in crate::api) use self::{
 	realtime::{
 		ActiveEmote, Activity, ActivityKind, ClientFeature, ConnectionCounts,
 		ConnectionId, CustomStatus, EncounterTracker, EndedActivity, PairAccrual,
-		PlayerRuntimeState, PlaytimeSession, PresenceView,
+		PlayerLocks, PlayerRuntimeState, PlaytimeSession, PresenceView,
 		RealtimeConnection, RealtimeState, effective_status, holds_game_connection,
 		shows_badge, visible_custom_status,
 	},
