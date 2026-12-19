@@ -1089,10 +1089,13 @@ pub(in crate::api) async fn write(
 		let before = existing.get(&change.key);
 		let issue_ref = change.fields.issue_ref.as_ref();
 		let mut merged = merge(before, change)?;
-		if let Actor::Staff(_) = actor
-			&& let Some(resolution) = merged.resolution
-		{
-			check_staff_resolution(resolution, before.and_then(|row| row.resolution))?;
+		if let Some(resolution) = merged.resolution {
+			if let Actor::Staff(_) = actor {
+				check_staff_resolution(
+					resolution,
+					before.and_then(|row| row.resolution)
+				)?;
+			}
 			if resolution == SupportResolution::BugFiled
 				&& !has_filed_issue(db, ticket_id).await?
 			{
@@ -1306,26 +1309,26 @@ pub(super) fn upsert_doc(op: TransformOperation) -> TransformOperation {
 			 problem the player raised. Fields left out keep their value; a new key \
 			 starts `open`. `state` is `open` (your move), `waiting_player`, \
 			 `waiting_release` or `done`. `done` needs a `resolution` (the ticket \
-			 resolutions the agent may use; `bug_filed` is refused like on the ticket) \
-			 and `resolution_detail` with `third_party_mod`. `snooze_release` \
-			 (`{project_id, mod_id?, version}`) implies `waiting_release`, which needs \
-			 one; when that version reaches the player the issue goes back to `open`, the ticket \
-			 reopens from `on_hold` and you're woken with `release`. `issue_ref` \
-			 (`{repo, number}`) attaches a GitHub issue already linked to the ticket \
-			 (`422 not_linked`). `title` and `resolution_detail` are redacted, at most \
-			 200 characters each. The ticket can't be resolved while any tracked issue \
-			 isn't `done`, nor put `on_hold` or `pending` while one is `open`, nor set \
-			 `pending` while every unfinished one is `waiting_release` (use \
-			 `on_hold`). Your replies leave the ticket `open` in those cases. Setting \
-			 one `open` on a `pending` or `on_hold` ticket reopens it, unless it's in \
-			 an incident. When staff, a \
-			 rule resolve or close the ticket, its unfinished issues become `done` with \
-			 the ticket's resolution. The no-reply clock finishes only the \
-			 `waiting_player` ones while another is `open` or `waiting_release`, and \
-			 the ticket goes back to `open` or `on_hold`. At most 20 per ticket \
-			 (`422 too_many`). Same ownership rules as the ticket update: `409 \
-			 gathering_only`, `409 not_agent_owned`, `409 turn_stale`. On a resolved or \
-			 closed ticket every issue must stay `done` (`409 resolved`)."
+			 resolutions the agent may use; `bug_filed` needs a filed issue linked to \
+			 the ticket, `422 no_issue`) and `resolution_detail` with \
+			 `third_party_mod`. `snooze_release` (`{project_id, mod_id?, version}`) \
+			 implies `waiting_release`, which needs one; when that version reaches the \
+			 player the issue goes back to `open`, the ticket reopens from `on_hold` \
+			 and you're woken with `release`. `issue_ref` (`{repo, number}`) attaches a \
+			 GitHub issue already linked to the ticket (`422 not_linked`). `title` and \
+			 `resolution_detail` are redacted, at most 200 characters each. The ticket \
+			 can't be resolved while any tracked issue isn't `done`, nor put `on_hold` \
+			 or `pending` while one is `open`, nor set `pending` while every unfinished \
+			 one is `waiting_release` (use `on_hold`). Your replies leave the ticket \
+			 `open` in those cases. Setting one `open` on a `pending` or `on_hold` \
+			 ticket reopens it, unless it's in an incident. When staff, a rule resolve \
+			 or close the ticket, its unfinished issues become `done` with the ticket's \
+			 resolution. The no-reply clock finishes only the `waiting_player` ones \
+			 while another is `open` or `waiting_release`, and the ticket goes back to \
+			 `open` or `on_hold`. At most 20 per ticket (`422 too_many`). Same \
+			 ownership rules as the ticket update: `409 gathering_only`, `409 \
+			 not_agent_owned`, `409 turn_stale`. On a resolved or closed ticket every \
+			 issue must stay `done` (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
