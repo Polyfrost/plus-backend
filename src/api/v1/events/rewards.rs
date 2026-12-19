@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration as StdDuration};
 
 use chrono::{Duration, Utc};
 use entities::{
@@ -6,8 +6,10 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
-	Set, prelude::DateTimeWithTimeZone,
+	ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
+	EntityTrait, Order, QueryFilter, QueryOrder, QuerySelect, Set,
+	prelude::{DateTimeWithTimeZone, Expr},
+	sea_query::Func,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +37,10 @@ use crate::{
 /// so this alone is what keeps a code secret.
 const RANDOM_LENGTH: usize = 10;
 const MAX_PREFIX_LENGTH: usize = 12;
+const MIRROR_EVERY: StdDuration = StdDuration::from_secs(5 * 60);
+/// Leaves the push in `deliver` time to finish before the sweep retries it.
+const MIRROR_GRACE: Duration = Duration::minutes(2);
+const MIRROR_BATCH: u64 = 100;
 
 /// What claiming a slot hands out. New kinds of reward are new variants.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -249,7 +255,7 @@ pub(super) async fn deliver(
 		}
 		(Reward::Coupon(_), Granted::Coupon { discount_id, .. }) => {
 			if let Err(error) = push_coupon(state, *discount_id).await {
-				warn!(%error, discount_id, "event coupon not mirrored to PayNow");
+				warn!(%error, discount_id, "event coupon not mirrored to PayNow, sweep will retry");
 			}
 		}
 		_ => {}
@@ -258,6 +264,53 @@ pub(super) async fn deliver(
 
 pub(super) async fn push_coupon(state: &ApiState, discount_id: i32) -> Result<(), SyncError> {
 	push_locked(&state.database, &state.paynow.client, discount_id, None).await?;
+	Ok(())
+}
+
+/// Retries coupons that never reached PayNow, so a failed push in `deliver`
+/// does not leave a claimed code that checkout rejects.
+pub(in crate::api) fn spawn_coupon_mirror_sweeper(state: ApiState) {
+	tokio::spawn(async move {
+		let mut every = tokio::time::interval(MIRROR_EVERY);
+		loop {
+			every.tick().await;
+			if let Err(error) = mirror_unmirrored(&state).await {
+				warn!(%error, "could not read coupons missing from PayNow");
+			}
+		}
+	});
+}
+
+async fn mirror_unmirrored(state: &ApiState) -> Result<(), DbErr> {
+	let now = Utc::now().fixed_offset();
+	let pending: Vec<i32> = Discount::find()
+		.select_only()
+		.column(discount::Column::Id)
+		.filter(discount::Column::PaynowId.is_null())
+		.filter(discount::Column::Code.is_not_null())
+		.filter(discount::Column::Enabled.eq(true))
+		.filter(discount::Column::CreatedAt.lt(now - MIRROR_GRACE))
+		.filter(
+			Condition::any()
+				.add(discount::Column::EndsAt.is_null())
+				.add(discount::Column::EndsAt.gt(now)),
+		)
+		.filter(
+			Condition::any()
+				.add(discount::Column::AmountOffMinor.is_null())
+				.add(Expr::expr(Func::lower(Expr::col(discount::Column::Currency))).eq("usd")),
+		)
+		// Random, so rows PayNow keeps refusing cannot starve the rest.
+		.order_by(Expr::cust("random()"), Order::Asc)
+		.limit(MIRROR_BATCH)
+		.into_tuple()
+		.all(&state.database)
+		.await?;
+	for discount_id in pending {
+		if let Err(error) = push_coupon(state, discount_id).await {
+			warn!(%error, discount_id, "coupon still not mirrored to PayNow");
+		}
+	}
 	Ok(())
 }
 
