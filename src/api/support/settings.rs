@@ -748,14 +748,10 @@ impl SupportAgentSettings {
 	}
 
 	fn scope_mode(&self, category: Option<&str>, project: Option<Uuid>) -> AgentMode {
-		let base = match category {
-			Some(category) => self
-				.category_modes
-				.get(category)
-				.copied()
-				.unwrap_or(self.mode),
-			None => self.uncategorised_mode()
-		};
+		let base = category
+			.and_then(|category| self.category_modes.get(category))
+			.copied()
+			.unwrap_or(self.mode);
 		match project.and_then(|id| self.project_modes.get(&id)) {
 			Some(&project) if category.is_some() => base.stricter(project),
 			_ => base
@@ -1373,6 +1369,20 @@ mod tests {
 		let mut after = before.clone();
 		after.enabled = false;
 		after.mode = AgentMode::Shadow;
+		assert!(!before.turns_on_send(&after, &categories));
+
+		let mut before = SupportAgentSettings {
+			mode: AgentMode::Off,
+			..Default::default()
+		};
+		before
+			.category_modes
+			.insert("crash".to_owned(), AgentMode::Send);
+		before
+			.category_modes
+			.insert("bug".to_owned(), AgentMode::Draft);
+		let mut after = before.clone();
+		after.category_modes.remove("bug");
 		assert!(!before.turns_on_send(&after, &categories));
 	}
 
