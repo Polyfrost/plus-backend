@@ -530,8 +530,8 @@ pub(super) async fn apply(
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.clone().into();
 	let mut changed = false;
-	let first_category = ticket.category.is_none();
-	let recategorized = fields.category.is_some() && fields.category != ticket.category;
+	let category_before = ticket.category.clone();
+	let project_before = ticket.project_ids.first().copied();
 	let by = json!({ "by": BY_AGENT, "run_id": run_id });
 	let write = |kind: &'static str, from: Value, to: Value| {
 		let mut data = json!({ "from": from, "to": to });
@@ -596,11 +596,12 @@ pub(super) async fn apply(
 		ticket
 	};
 	// Before any status change, so a ticket that needs a person isn't resolved.
-	if recategorized
+	if (ticket.category != category_before
+		|| ticket.project_ids.first().copied() != project_before)
 		&& ticket.assignment == Some(SupportAssignment::Agent)
 		&& ticket.status != SupportTicketStatus::Resolved
 		&& let Some(reason) =
-			category_stop(db, &settings.support_agent, &ticket, first_category).await?
+			category_stop(db, &settings.support_agent, &ticket, category_before.is_none()).await?
 	{
 		let outcome = hand_off(db, cipher, ticket, Handoff {
 			reason,

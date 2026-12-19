@@ -23,7 +23,7 @@ mod requests;
 mod screen;
 mod tickets;
 pub(in crate::api) mod triage;
-mod turns;
+pub(in crate::api) mod turns;
 mod update;
 mod usage;
 pub(in crate::api) mod watchdog;

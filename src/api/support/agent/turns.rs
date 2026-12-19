@@ -646,9 +646,9 @@ async fn repeat_contact(
 	Ok((repeats >= REPEAT_LIMIT).then_some("repeat_tickets"))
 }
 
-/// The checks at the start of a turn that depend on the category, for when the
-/// agent sets one in the middle of it.
-pub(super) async fn category_stop(
+/// Why a ticket the agent already owns needs a person now that its category or
+/// project changed. `first` is whether it had no category before.
+pub(in crate::api) async fn category_stop(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
