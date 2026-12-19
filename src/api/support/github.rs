@@ -57,8 +57,7 @@ impl GitHubError {
 		match self {
 			Self::NotConfigured | Self::Signing(_) | Self::NotSent(_) => true,
 			Self::Request(error) => error.is_connect(),
-			Self::Status { status, .. } =>
-				status.is_client_error() || *status == StatusCode::SERVICE_UNAVAILABLE,
+			Self::Status { status, .. } => status.is_client_error(),
 			Self::Shape(_) => false
 		}
 	}
@@ -856,7 +855,7 @@ mod tests {
 			body: String::new()
 		};
 		assert!(status(StatusCode::FORBIDDEN).safe_to_retry());
-		assert!(status(StatusCode::SERVICE_UNAVAILABLE).safe_to_retry());
+		assert!(!status(StatusCode::SERVICE_UNAVAILABLE).safe_to_retry());
 		assert!(!status(StatusCode::BAD_GATEWAY).safe_to_retry());
 		assert!(!GitHubError::Shape(String::new()).safe_to_retry());
 		let token = GitHubError::NotSent(Box::new(status(StatusCode::BAD_GATEWAY)));

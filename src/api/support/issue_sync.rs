@@ -88,7 +88,7 @@ const TICK: Duration = Duration::from_secs(60);
 const HOURLY: Duration = Duration::from_secs(60 * 60);
 const FIRST_RETRY: TimeDelta = TimeDelta::minutes(2);
 const SLOWEST_RETRY: TimeDelta = TimeDelta::hours(6);
-const RETRY_FOR: TimeDelta = TimeDelta::days(7);
+pub(super) const RETRY_FOR: TimeDelta = TimeDelta::days(7);
 const RECENT_CLOSE: TimeDelta = TimeDelta::days(30);
 const REASK_AFTER: TimeDelta = TimeDelta::days(7);
 const ALERT_AFTER: TimeDelta = TimeDelta::days(14);
@@ -1806,10 +1806,7 @@ async fn sweep_unfiled(state: &ApiState) -> SupportResult<()> {
 		.one(&state.database)
 		.await?;
 	match stuck {
-		Some(issue) => {
-			let data = json!({ "issue_id": issue.id, "repo": issue.repo });
-			raise_once(state, ISSUE_NOT_FILED, data).await
-		}
+		Some(_) => raise_once(state, ISSUE_NOT_FILED, json!({})).await,
 		None => clear_alerts(state, ISSUE_NOT_FILED).await
 	}
 }

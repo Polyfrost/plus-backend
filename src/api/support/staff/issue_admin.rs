@@ -20,6 +20,7 @@ use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
+		SupportAssignment,
 		SupportAuthorKind,
 		SupportChannel,
 		SupportIssueState,
@@ -128,7 +129,7 @@ const MAX_SEARCH_CHARS: usize = 200;
 const LIST_ROUTE: &str = "GET /admin/support/issues";
 const MAX_SIMILAR: usize = 3;
 const RETRY_BATCH: u64 = 20;
-const CAP_RETRY: TimeDelta = TimeDelta::hours(1);
+const LATER: TimeDelta = TimeDelta::hours(1);
 const SIMILAR_AT: f64 = 0.3;
 const DUPLICATE_AT: f64 = 0.6;
 const MIN_WORD_CHARS: usize = 3;
@@ -1021,17 +1022,12 @@ pub(super) async fn file_draft(
 	Ok(Json(row(&state, &staff, filed).await?))
 }
 
-async fn set_retry(
-	db: &impl ConnectionTrait,
-	issue_id: Uuid,
-	at: Option<DateTime<FixedOffset>>
-) -> Result<(), DbErr> {
-	SupportIssues::update_many()
-		.col_expr(support_issues::Column::RetryAt, Expr::value(at))
-		.filter(support_issues::Column::Id.eq(issue_id))
-		.exec(db)
-		.await?;
-	Ok(())
+fn waits_for_filing(ticket: &support_tickets::Model) -> bool {
+	ticket.status == SupportTicketStatus::OnHold
+		&& ticket.assignment == Some(SupportAssignment::Agent)
+		&& ticket.snoozed_until.is_none()
+		&& ticket.snooze_release.is_none()
+		&& ticket.incident_id.is_none()
 }
 
 pub(in crate::api::support) async fn retry_filings(
@@ -1050,13 +1046,28 @@ pub(in crate::api::support) async fn retry_filings(
 		.limit(RETRY_BATCH)
 		.all(db)
 		.await?;
-	let cap = u64::from(state.settings.get().support.issues.daily_cap);
+	let settings = state.settings.get();
+	let cap = u64::from(settings.support.issues.daily_cap);
 	for issue in due {
-		if issue.created_by.is_none() && filed_today(db, &issue.repo).await? >= cap {
-			set_retry(db, issue.id, Some(now + CAP_RETRY)).await?;
+		let expired = now - issue.created_at >= issue_sync::RETRY_FOR;
+		let next = (!expired).then(|| now + LATER);
+		// Matching the old time leaves a draft alone that staff just tried to file.
+		let claimed = SupportIssues::update_many()
+			.col_expr(support_issues::Column::RetryAt, Expr::value(next))
+			.filter(support_issues::Column::Id.eq(issue.id))
+			.filter(support_issues::Column::RetryAt.eq(issue.retry_at))
+			.exec(db)
+			.await?
+			.rows_affected;
+		if claimed == 0 || expired {
 			continue;
 		}
-		set_retry(db, issue.id, None).await?;
+		if issue.created_by.is_none()
+			&& (settings.support_agent.issue_mode(issue.project_id) != AgentMode::Send
+				|| filed_today(db, &issue.repo).await? >= cap)
+		{
+			continue;
+		}
 		if let Err(error) = file_saved(state, issue.id, None).await {
 			tracing::warn!(%error, issue_id = %issue.id, "retrying a GitHub filing failed");
 		}
@@ -1089,7 +1100,7 @@ async fn file_saved(
 	if issue.state != SupportIssueState::Draft || issue.number.is_some() {
 		return Err(not_draft().into());
 	}
-	if issue.draft_reason.is_none() {
+	if issue.draft_reason.is_none() || (staff.is_none() && issue.retry_at.is_none()) {
 		return Err(filing_now().into());
 	}
 	let repo = issue_sync::require_repo(state, &issue.repo).await?;
@@ -1117,7 +1128,14 @@ async fn file_saved(
 	);
 	let title = neutralize(&fields.title);
 	// Cleared before GitHub is called: if the result is lost, a retry could file it twice.
-	set_retry(db, issue.id, None).await?;
+	SupportIssues::update_many()
+		.col_expr(
+			support_issues::Column::RetryAt,
+			Expr::value(None::<DateTime<FixedOffset>>)
+		)
+		.filter(support_issues::Column::Id.eq(issue.id))
+		.exec(db)
+		.await?;
 	let created = match github
 		.create_issue(&state.client, &repo, &title, &rendered)
 		.await
@@ -1161,7 +1179,7 @@ async fn file_saved(
 				.await?;
 			let (contact, user) = owner(&txn, &ticket).await?;
 			let (ticket, lines) =
-				if staff.is_none() && ticket.status != SupportTicketStatus::OnHold {
+				if staff.is_none() && !waits_for_filing(&ticket) {
 					(ticket, Vec::new())
 				} else {
 					resolve_filed(&txn, cipher, staff, &contact, ticket).await?
