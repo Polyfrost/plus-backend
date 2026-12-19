@@ -78,7 +78,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		agent::issues::filed_today,
+		agent::{issues::filed_today, ticket_mode},
 		alerts,
 		count_comment,
 		events,
@@ -1022,9 +1022,9 @@ pub(super) async fn file_draft(
 	Ok(Json(row(&state, &staff, filed).await?))
 }
 
-fn waits_for_filing(ticket: &support_tickets::Model) -> bool {
+fn waits_for_filing(ticket: &support_tickets::Model, agent_draft: bool) -> bool {
 	ticket.status == SupportTicketStatus::OnHold
-		&& ticket.assignment == Some(SupportAssignment::Agent)
+		&& (!agent_draft || ticket.assignment == Some(SupportAssignment::Agent))
 		&& ticket.snoozed_until.is_none()
 		&& ticket.snooze_release.is_none()
 		&& ticket.incident_id.is_none()
@@ -1064,6 +1064,10 @@ pub(in crate::api::support) async fn retry_filings(
 		}
 		if issue.created_by.is_none()
 			&& (settings.support_agent.issue_mode(issue.project_id) != AgentMode::Send
+				|| linked_tickets(db, issue.id)
+					.await?
+					.iter()
+					.any(|ticket| ticket_mode(&settings, ticket) != AgentMode::Send)
 				|| filed_today(db, &issue.repo).await? >= cap)
 		{
 			continue;
@@ -1179,7 +1183,7 @@ async fn file_saved(
 				.await?;
 			let (contact, user) = owner(&txn, &ticket).await?;
 			let (ticket, lines) =
-				if staff.is_none() && !waits_for_filing(&ticket) {
+				if staff.is_none() && !waits_for_filing(&ticket, unowned) {
 					(ticket, Vec::new())
 				} else {
 					resolve_filed(&txn, cipher, staff, &contact, ticket).await?
