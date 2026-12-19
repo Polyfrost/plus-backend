@@ -67,6 +67,7 @@ use crate::{
 			player::{announce_messages, announce_ticket},
 			releases,
 			reviews,
+			rules,
 			snooze::{self, SnoozeRelease},
 			staff::tickets::{
 				clean_language,
@@ -927,6 +928,9 @@ pub(super) async fn put(
 	}
 	if ticket.category != category_before || ticket.project_ids != projects_before {
 		fanout::release_if_off(&state, ticket.id).await;
+	}
+	if category_before.is_none() && ticket.category.is_some() {
+		rules::spawn_for_first_message(&state, ticket.id);
 	}
 	Ok(Json(Updated {
 		status: ticket.status,
