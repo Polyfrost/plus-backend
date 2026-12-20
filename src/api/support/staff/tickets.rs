@@ -1416,16 +1416,10 @@ pub(super) async fn put(
 			};
 			validate_resolution(resolution, detail.as_deref())?;
 			let (closed, choices) =
-				tickets::close(&txn, ticket, Some(me), "staff").await?;
+				tickets::close(&txn, ticket, Some((resolution, detail)), Some(me), "staff")
+					.await?;
 			orphans = choices;
-			let never_resolved = closed.resolved_at.is_none();
-			let mut active: support_tickets::ActiveModel = closed.into();
-			active.resolution = Set(Some(resolution));
-			active.resolution_detail = Set(detail);
-			if never_resolved {
-				active.resolved_at = Set(Some(now));
-			}
-			ticket = active.update(&txn).await?;
+			ticket = closed;
 			lines.push(
 				messages::system_line(&txn, cipher, ticket.id, copy::CLOSED_LINE).await?
 			);

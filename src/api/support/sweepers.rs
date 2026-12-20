@@ -887,7 +887,7 @@ async fn close_one(
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
 	};
-	let (closed, orphans) = tickets::close(&txn, ticket, None, "auto_close").await?;
+	let (closed, orphans) = tickets::close(&txn, ticket, None, None, "auto_close").await?;
 	let line = messages::system_line(&txn, cipher, closed.id, copy::CLOSED_LINE).await?;
 	let enqueued = !orphans.is_empty();
 	let context = Context {

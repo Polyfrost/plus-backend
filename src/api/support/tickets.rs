@@ -209,9 +209,11 @@ pub(super) async fn waiting_choices(
 		.await
 }
 
+/// `picked` is the resolution to close with. Without one the ticket keeps its own.
 pub(super) async fn close(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
+	picked: Option<(SupportResolution, Option<String>)>,
 	actor: Option<i32>,
 	reason: &str
 ) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
@@ -221,14 +223,20 @@ pub(super) async fn close(
 		.map(|choice| choice.id)
 		.collect();
 	held::drop_held(db, ticket.id, "closed").await?;
-	let (resolution, detail) = match ticket.resolution {
-		Some(resolution) => (resolution, ticket.resolution_detail.clone()),
-		None => (SupportResolution::WontFix, None)
-	};
+	let (resolution, detail) = picked
+		.clone()
+		.or_else(|| Some((ticket.resolution?, ticket.resolution_detail.clone())))
+		.unwrap_or((SupportResolution::WontFix, None));
 	tracked::finish_all(db, ticket.id, resolution, detail, actor, reason).await?;
 	let previous = ticket.status;
 	let now = Utc::now().fixed_offset();
+	let resolved_at = ticket.resolved_at.unwrap_or(now);
 	let mut active: support_tickets::ActiveModel = ticket.into();
+	if let Some((resolution, detail)) = picked {
+		active.resolution = Set(Some(resolution));
+		active.resolution_detail = Set(detail);
+		active.resolved_at = Set(Some(resolved_at));
+	}
 	active.status = Set(SupportTicketStatus::Closed);
 	active.closed_at = Set(Some(now));
 	active.updated_at = Set(now);

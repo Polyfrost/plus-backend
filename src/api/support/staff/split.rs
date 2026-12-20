@@ -762,15 +762,16 @@ pub(super) async fn merge(
 	.await?;
 	let target = reconciled.ticket.clone();
 
-	let (closed, orphans) = tickets::close(&txn, merged, Some(me), "merge").await?;
-	let never_resolved = closed.resolved_at.is_none();
+	let (closed, orphans) = tickets::close(
+		&txn,
+		merged,
+		Some((SupportResolution::Duplicate, None)),
+		Some(me),
+		"merge"
+	)
+	.await?;
 	let mut active: support_tickets::ActiveModel = closed.into();
-	active.resolution = Set(Some(SupportResolution::Duplicate));
-	active.resolution_detail = Set(None);
 	active.incident_id = Set(None);
-	if never_resolved {
-		active.resolved_at = Set(Some(now));
-	}
 	let merged = active.update(&txn).await?;
 	if let Some(incident_id) = left_incident {
 		events::write(

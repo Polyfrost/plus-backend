@@ -1128,7 +1128,8 @@ mod tests {
 				.map(|key| (*key).to_owned())
 				.collect(),
 			release_wait: !waiting.is_empty(),
-			release_only: open.is_empty() && !waiting.is_empty()
+			release_only: open.is_empty() && !waiting.is_empty(),
+			reply_waits: false
 		}
 	}
 
