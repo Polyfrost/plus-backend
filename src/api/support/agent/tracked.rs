@@ -964,6 +964,23 @@ pub(super) async fn after_delivery(
 	})
 }
 
+/// Takes `issue_id` off the ticket's tracked issues when the two are unlinked. Run
+/// it under the ticket lock.
+pub(in crate::api) async fn clear_issue(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	issue_id: Uuid
+) -> Result<(), DbErr> {
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"UPDATE support_tracked_issues SET issue_id = NULL, updated_at = now() WHERE \
+		 ticket_id = $1 AND issue_id = $2",
+		[ticket_id.into(), issue_id.into()]
+	))
+	.await?;
+	Ok(())
+}
+
 fn too_many() -> SupportError {
 	SupportError::unprocessable("too_many", "A ticket tracks at most 20 issues")
 }
@@ -1587,6 +1604,7 @@ mod tests {
 		answered,
 		clean,
 		clean_key,
+		clear_issue,
 		keep_on_split,
 		merge,
 		move_on_merge,
@@ -2163,10 +2181,15 @@ mod tests {
 		let waiting = ticket(&db, contact, Some(incident)).await;
 		let plain = ticket(&db, contact, Some(incident)).await;
 		let mixed = ticket(&db, contact, Some(incident)).await;
+		let asked = ticket(&db, contact, Some(incident)).await;
+		let claimed = ticket(&db, contact, Some(incident)).await;
 		run(
 			&db,
 			&format!(
-				"INSERT INTO support_tracked_issues (ticket_id, key, state, \
+				"UPDATE support_tickets SET assignment = 'claimed' WHERE id = \
+				 '{claimed}'; INSERT INTO support_tracked_issues (ticket_id, key, \
+				 state) VALUES ('{asked}', 'crash', 'waiting_player'); \
+				 INSERT INTO support_tracked_issues (ticket_id, key, state, \
 				 snooze_release) VALUES ('{mixed}', 'hud', 'waiting_release', '{}'), \
 				 ('{mixed}', 'crash', 'open', NULL)",
 				release(project(&db).await).stored()
@@ -2188,13 +2211,25 @@ mod tests {
 		.expect("test step");
 
 		let mut wakes = Vec::new();
-		for id in [waiting, plain, mixed] {
+		for id in [waiting, claimed, plain, mixed, asked] {
 			let left = incidents::detach(&db, load(&db, id).await, None, "staff")
 				.await
 				.expect("test step");
 			wakes.push(left.wake);
+			let stored = EventRow::find_by_statement(Statement::from_sql_and_values(
+				DbBackend::Postgres,
+				"SELECT actor_user_id, data FROM support_events WHERE ticket_id = $1 \
+				 AND data->>'wake' IS NOT NULL",
+				[id.into()]
+			))
+			.all(&db)
+			.await
+			.expect("test step");
+			assert_eq!(stored.len(), usize::from(left.wake.is_some()));
 		}
-		assert_eq!(wakes, [None, None, Some(WAKE_OPEN)]);
+		let woken = Some(WAKE_OPEN);
+		assert_eq!(wakes, [None, None, woken, woken, woken]);
+		assert_eq!(status(&db, asked).await, SupportTicketStatus::Open);
 		assert_eq!(status(&db, waiting).await, SupportTicketStatus::OnHold);
 		assert_eq!(status(&db, plain).await, SupportTicketStatus::Open);
 		assert_eq!(status(&db, mixed).await, SupportTicketStatus::Open);
@@ -3418,5 +3453,108 @@ mod tests {
 		let listed = of_ticket(&db, &cipher, id).await.expect("test step");
 		assert_eq!(listed[0].state, TrackedState::Done);
 		assert_eq!(listed[0].resolution, Some(SupportResolution::Fixed));
+	}
+
+	#[tokio::test]
+	async fn only_the_reply_the_ticket_waits_on_counts_as_taken_by_discord() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let contact = contact(&db).await;
+		for (status, error, wrote, seen) in [
+			("failed", "cannot_dm", false, false),
+			("failed", "cannot_dm", true, true),
+			("failed", "resent", false, false),
+			("sent", "", false, false)
+		] {
+			let id = ticket(&db, contact, None).await;
+			let mut sent = Vec::new();
+			for (author, minutes) in [
+				(SupportAuthorKind::Agent, 3),
+				(SupportAuthorKind::Contact, if wrote { 2 } else { 4 }),
+				(SupportAuthorKind::Auto, 1)
+			] {
+				let at = Utc::now() - TimeDelta::minutes(minutes);
+				let message = messages::insert(&db, &cipher, NewMessage {
+					ticket_id: id,
+					author_kind: Some(author),
+					content: "hi",
+					created_at: Some(at.fixed_offset()),
+					..Default::default()
+				})
+				.await
+				.expect("test step");
+				sent.push(message.id);
+			}
+			let [reply, _, notice] = sent[..] else {
+				panic!("three messages");
+			};
+			run(
+				&db,
+				&format!(
+					"UPDATE support_tickets SET last_reply_at = (SELECT created_at FROM \
+					 support_messages WHERE id = {reply}) WHERE id = '{id}'; INSERT \
+					 INTO support_deliveries (id, discord_user_id, kind, payload, \
+					 message_id, ticket_id, status, last_error) VALUES \
+					 (gen_random_uuid(), 'x', 'deliver', '{{}}', {reply}, '{id}', \
+					 '{status}', NULLIF('{error}', '')), (gen_random_uuid(), 'x', \
+					 'deliver', '{{}}', {notice}, '{id}', 'sent', NULL)"
+				)
+			)
+			.await;
+			let taken = async |message: i64| {
+				tickets::discord_took(&db, id, message)
+					.await
+					.expect("test step");
+				load(&db, id).await.player_seen_at.is_some()
+			};
+			assert_eq!(taken(notice).await, seen);
+			if !wrote {
+				assert_eq!(taken(reply).await, error != "cannot_dm");
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn relinking_an_issue_does_not_bring_back_its_tracked_wait() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let id = ticket(&db, contact(&db).await, None).await;
+		let project = project(&db).await;
+		let issue = Uuid::new_v4();
+		let link = format!(
+			"INSERT INTO support_ticket_issues (ticket_id, issue_id) VALUES ('{id}', \
+			 '{issue}')"
+		);
+		run(
+			&db,
+			&format!(
+				"INSERT INTO support_issues (id, repo, title, state) VALUES ('{issue}', \
+				 'test/{issue}', 'Crash', 'open'); {link}; INSERT INTO \
+				 support_tracked_issues (ticket_id, key, state, snooze_release, \
+				 issue_id) VALUES ('{id}', 'crash', 'waiting_release', '{}', '{issue}')",
+				release(project).stored()
+			)
+		)
+		.await;
+		let waits = async |issue: Option<Uuid>| {
+			release_waits(&db, project, issue)
+				.await
+				.expect("test step")
+				.len()
+		};
+		assert_eq!(waits(Some(issue)).await, 1);
+		clear_issue(&db, id, issue).await.expect("test step");
+		run(
+			&db,
+			&format!(
+				"DELETE FROM support_ticket_issues WHERE ticket_id = '{id}'; {link}"
+			)
+		)
+		.await;
+		assert_eq!(waits(Some(issue)).await, 0);
+		assert_eq!(waits(None).await, 1);
 	}
 }

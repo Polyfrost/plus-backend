@@ -362,8 +362,9 @@ pub(in crate::api) async fn detach(
 }
 
 /// Takes the ticket out of its incident. `tracked::reconcile` reopens and wakes
-/// it for an `open` tracked issue; otherwise it reopens unless it still waits
-/// on a snooze or a tracked release. Who owns it doesn't change.
+/// it for an `open` tracked issue; otherwise it reopens and wakes the agent
+/// unless it still waits on a snooze or a tracked release. Who owns it doesn't
+/// change.
 pub(in crate::api) async fn leave(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
@@ -405,18 +406,17 @@ pub(in crate::api) async fn leave(
 	active.status = Set(SupportTicketStatus::Open);
 	left.ticket = active.update(db).await?;
 	left.moved = true;
-	events::write(
-		db,
-		left.ticket.id,
-		actor,
-		"status",
-		json!({
-			"from": SupportTicketStatus::OnHold,
-			"to": SupportTicketStatus::Open,
-			"reason": "incident_detach",
-		})
-	)
-	.await?;
+	left.wake = (left.ticket.assignment == Some(SupportAssignment::Agent))
+		.then_some(tracked::WAKE_OPEN);
+	let mut data = json!({
+		"from": SupportTicketStatus::OnHold,
+		"to": SupportTicketStatus::Open,
+		"reason": "incident_detach",
+	});
+	if let Some(wake) = left.wake {
+		data["wake"] = wake.into();
+	}
+	events::write(db, left.ticket.id, actor, "status", data).await?;
 	Ok(left)
 }
 

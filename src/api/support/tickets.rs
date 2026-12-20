@@ -5,11 +5,14 @@ use entities::{
 		SupportAuthorKind,
 		SupportChannel,
 		SupportChoiceOutcome,
+		SupportDeliveryKind,
+		SupportDeliveryStatus,
 		SupportResolution,
 		SupportTicketStatus
 	},
 	support_attachments,
 	support_contacts,
+	support_deliveries,
 	support_dm_choices,
 	support_messages,
 	support_screenings,
@@ -18,6 +21,7 @@ use entities::{
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
+	Condition,
 	ConnectionTrait,
 	DbBackend,
 	DbErr,
@@ -47,9 +51,11 @@ use crate::{
 		messages::{self, NewMessage},
 		persona,
 		projects,
+		realtime,
 		screening,
 		settings::{AgentMode, SupportAgentSettings, SupportSettings},
 		solve_check,
+		staff::replies::MESSAGE_DELETED,
 		sweepers
 	},
 	utils::encryption::MessageCipher
@@ -705,6 +711,40 @@ pub(super) async fn player_saw(
 		]
 	))
 	.await?;
+	Ok(())
+}
+
+/// [`player_saw`] for a message Discord just took, once every piece of it got there
+/// and it's the reply the ticket waits on.
+pub(super) async fn discord_took(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	message_id: i64
+) -> Result<(), DbErr> {
+	let missing = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(
+			Condition::any()
+				.add(
+					support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending)
+				)
+				.add(
+					support_deliveries::Column::Status
+						.eq(SupportDeliveryStatus::Failed)
+						.and(
+							support_deliveries::Column::LastError
+								.is_not_in([discord::RESENT, MESSAGE_DELETED])
+						)
+				)
+		)
+		.count(db)
+		.await?;
+	if missing == 0
+		&& realtime::latest_reply_id(db, ticket_id).await? == Some(message_id)
+	{
+		player_saw(db, ticket_id, message_id).await?;
+	}
 	Ok(())
 }
 

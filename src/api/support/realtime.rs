@@ -30,7 +30,8 @@ use sea_orm::{
 	EntityTrait,
 	QueryFilter,
 	QueryOrder,
-	QuerySelect
+	QuerySelect,
+	sea_query::Expr
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -372,6 +373,8 @@ pub(in crate::api) async fn on_connection_closed(
 	}
 }
 
+/// The reply the player has to see before the no-reply clock can run: our latest
+/// staff or agent reply, or an automatic one when the player wrote after that.
 pub(super) async fn latest_reply_id(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid
@@ -387,6 +390,12 @@ pub(super) async fn latest_reply_id(
 			SupportAuthorKind::Agent,
 			SupportAuthorKind::Auto
 		]))
+		.order_by_desc(Expr::cust(
+			"support_messages.author_kind <> 'auto' AND NOT EXISTS (SELECT 1 FROM \
+			 support_messages c WHERE c.ticket_id = support_messages.ticket_id AND \
+			 c.author_kind = 'contact' AND NOT c.internal AND c.deleted_at IS NULL AND \
+			 c.created_at > support_messages.created_at)"
+		))
 		// A sent draft keeps its id, so only the time it went out orders it.
 		.order_by_desc(support_messages::Column::CreatedAt)
 		.order_by_desc(support_messages::Column::Id)

@@ -77,7 +77,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		agent::{issues::filed_today, ticket_mode},
+		agent::{issues::filed_today, ticket_mode, tracked},
 		alerts,
 		count_comment,
 		events,
@@ -1557,7 +1557,8 @@ pub(super) fn unlink_doc(op: TransformOperation) -> TransformOperation {
 	op.id("unlinkSupportIssueTicket")
 		.summary("Unlink a ticket from an issue")
 		.description(
-			"Removes the link. The ticket's status doesn't change. Requires \
+			"Removes the link, also from the ticket's tracked issues. The ticket's status \
+			 doesn't change. Requires \
 			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
@@ -1584,6 +1585,7 @@ pub(super) async fn unlink(
 	if removed == 0 {
 		return Err(SupportError::NotFound);
 	}
+	tracked::clear_issue(&txn, ticket.id, path.id).await?;
 	events::write(
 		&txn,
 		ticket.id,

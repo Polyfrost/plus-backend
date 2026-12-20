@@ -72,7 +72,6 @@ use crate::{
 			events,
 			feed,
 			panel,
-			realtime,
 			rules,
 			staff::replies::MESSAGE_DELETED,
 			switcher,
@@ -796,22 +795,7 @@ async fn sent(
 				}
 			}
 			if let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id) {
-				let pieces_left = SupportDeliveries::find()
-					.filter(support_deliveries::Column::MessageId.eq(message_id))
-					.filter(
-						support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver)
-					)
-					.filter(
-						support_deliveries::Column::Status
-							.eq(SupportDeliveryStatus::Pending)
-					)
-					.count(&txn)
-					.await?;
-				if pieces_left == 0
-					&& realtime::latest_reply_id(&txn, ticket_id).await? == Some(message_id)
-				{
-					tickets::player_saw(&txn, ticket_id, message_id).await?;
-				}
+				tickets::discord_took(&txn, ticket_id, message_id).await?;
 			}
 		}
 		SupportDeliveryKind::Refresh => {
