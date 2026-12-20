@@ -16,6 +16,7 @@ use entities::{
 		SupportWatchSource
 	},
 	support_alerts,
+	support_events,
 	support_issues,
 	support_messages,
 	support_needs_you,
@@ -54,6 +55,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		agent::tracked,
 		alerts::{
 			self,
 			FIXED_VERSION_UNANSWERED,
@@ -73,6 +75,7 @@ use crate::api::{
 		player::announce_ticket,
 		push::{self, Audience, PushKind},
 		releases::{self, Delivered, SOURCE_NONE, WATCH_EVENT, after_deliver, deliver},
+		snooze,
 		staff::issue_admin::retry_filings,
 		tracker::{attach_later, force_later},
 		webhooks
@@ -84,6 +87,7 @@ pub(super) const FIXED_VERSION: &str = "fixed_version";
 pub(super) const DUPLICATE_OF: &str = "duplicate_of";
 pub(super) const FILING_WINDOW: TimeDelta = TimeDelta::minutes(2);
 pub(super) const GITHUB_ERROR: &str = "github_error";
+const HELD_FOR_DRAFT: &str = "issue_draft";
 const GONE_DELETED: &str = "deleted";
 const GONE_TRANSFERRED: &str = "transferred_out";
 const TICK: Duration = Duration::from_secs(60);
@@ -1685,10 +1689,44 @@ pub(super) async fn hold(
 		held.id,
 		actor,
 		"status",
-		json!({ "from": from, "to": SupportTicketStatus::OnHold, "reason": "issue_draft" })
+		json!({ "from": from, "to": SupportTicketStatus::OnHold, "reason": HELD_FOR_DRAFT })
 	)
 	.await?;
 	Ok(held)
+}
+
+/// Ends the hold [`hold`] put on a ticket once none of its issues is a draft. A
+/// ticket held for anything else stays on hold.
+pub(super) async fn end_hold(
+	db: &impl ConnectionTrait,
+	kept: tracked::Reconciled,
+	actor: Option<i32>
+) -> Result<tracked::Reconciled, DbErr> {
+	let ticket = &kept.ticket;
+	let held = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket.id))
+		.filter(support_events::Column::Kind.eq("status"))
+		.order_by_desc(support_events::Column::Id)
+		.one(db)
+		.await?
+		.is_some_and(|event| event.data["reason"] == HELD_FOR_DRAFT);
+	if !held || ticket.incident_id.is_some() || has_draft(db, ticket.id).await? {
+		return Ok(kept);
+	}
+	snooze::end_hold(db, kept, actor, "issue_filed").await
+}
+
+pub(super) async fn has_draft(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	Ok(SupportTicketIssues::find()
+		.inner_join(SupportIssues)
+		.filter(support_ticket_issues::Column::TicketId.eq(ticket_id))
+		.filter(support_issues::Column::State.eq(SupportIssueState::Draft))
+		.count(db)
+		.await?
+		> 0)
 }
 
 enum Outcome {

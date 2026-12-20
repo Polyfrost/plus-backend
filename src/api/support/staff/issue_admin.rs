@@ -1001,13 +1001,14 @@ pub(super) fn file_draft_doc(op: TransformOperation) -> TransformOperation {
 			"Runs the privacy check on the draft's fields again (`422 personal_data`), \
 			 files it with the `support` label and the repo's own bug label (`bug` when \
 			 it has none) and resolves its linked tickets as `bug_filed`, except those \
-			 with unfinished tracked issues. `409 not_draft` when it's already filed, \
-			 `409 issue_filing` while it's being filed, `503 github_not_configured` \
-			 without the GitHub app, `502 github_unavailable` when GitHub fails (the \
-			 draft stays, with `draft_reason: github_error`, and is retried for a week \
-			 when GitHub surely didn't file it), `500 filed_not_recorded` when the \
-			 issue was filed but its tickets couldn't be updated. Drafts filed by staff \
-			 don't count toward the daily cap. Requires `MANAGE_SUPPORT`."
+			 with unfinished tracked issues, which reopen when only the draft held \
+			 them. `409 not_draft` when it's already filed, `409 issue_filing` while \
+			 it's being filed, `503 github_not_configured` without the GitHub app, `502 \
+			 github_unavailable` when GitHub fails (the draft stays, with \
+			 `draft_reason: github_error`, and is retried for a week when GitHub surely \
+			 didn't file it), `500 filed_not_recorded` when the issue was filed but its \
+			 tickets couldn't be updated. Drafts filed by staff don't count toward the \
+			 daily cap. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -1557,9 +1558,8 @@ pub(super) fn unlink_doc(op: TransformOperation) -> TransformOperation {
 	op.id("unlinkSupportIssueTicket")
 		.summary("Unlink a ticket from an issue")
 		.description(
-			"Removes the link, also from the ticket's tracked issues. The ticket's status \
-			 doesn't change. Requires \
-			 `MANAGE_SUPPORT`."
+			"Removes the link, also from the ticket's tracked issues. The ticket's \
+			 status doesn't change. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }

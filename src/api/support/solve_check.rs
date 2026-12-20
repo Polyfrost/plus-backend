@@ -145,8 +145,9 @@ pub(super) struct Solved {
 pub(super) enum By {
 	/// The player pressed Solved. That ends every tracked issue.
 	Player,
-	/// The player pressed Solved, a person took over and the player went quiet.
-	TakenOver,
+	/// The player pressed Solved earlier, and neither the agent nor a person
+	/// who took over answered it since.
+	Unanswered,
 	Silence
 }
 
@@ -184,7 +185,7 @@ pub(super) async fn resolve_with(
 		.await?;
 	}
 	let text = match by {
-		By::Player | By::TakenOver => copy::YOU_SOLVED.to_owned(),
+		By::Player | By::Unanswered => copy::YOU_SOLVED.to_owned(),
 		By::Silence => copy::persona_solved(persona::name(&resolved))
 	};
 	let line = messages::system_line(db, cipher, resolved.id, &text).await?;

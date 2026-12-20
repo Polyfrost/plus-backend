@@ -890,7 +890,7 @@ pub(super) async fn apply_stop(
 			ticket,
 			None,
 			choice,
-			By::Player,
+			By::Unanswered,
 			"solve_check_no_turn"
 		)
 		.await?;

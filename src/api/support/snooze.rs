@@ -189,6 +189,38 @@ pub(super) async fn still_waiting(
 		|| tracked::unfinished(db, ticket.id).await?.release_only)
 }
 
+/// Reopens a ticket on hold whose reason to wait is gone and wakes the agent,
+/// unless it's [`still_waiting`].
+pub(super) async fn end_hold(
+	db: &impl ConnectionTrait,
+	mut left: tracked::Reconciled,
+	actor: Option<i32>,
+	reason: &str
+) -> Result<tracked::Reconciled, DbErr> {
+	if left.ticket.status != SupportTicketStatus::OnHold
+		|| still_waiting(db, &left.ticket).await?
+	{
+		return Ok(left);
+	}
+	let mut active: support_tickets::ActiveModel = left.ticket.into();
+	active.status = Set(SupportTicketStatus::Open);
+	active.updated_at = Set(Utc::now().fixed_offset());
+	left.ticket = active.update(db).await?;
+	left.moved = true;
+	left.wake = (left.ticket.assignment == Some(SupportAssignment::Agent))
+		.then_some(tracked::WAKE_OPEN);
+	let mut data = json!({
+		"from": SupportTicketStatus::OnHold,
+		"to": SupportTicketStatus::Open,
+		"reason": reason,
+	});
+	if let Some(wake) = left.wake {
+		data["wake"] = wake.into();
+	}
+	events::write(db, left.ticket.id, actor, "status", data).await?;
+	Ok(left)
+}
+
 pub(super) async fn end_on_reply(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model

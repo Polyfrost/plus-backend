@@ -407,12 +407,16 @@ pub(super) async fn queued(
 async fn after_hold(
 	state: &ApiState,
 	before: &support_tickets::Model,
-	ticket: &support_tickets::Model
+	ticket: &support_tickets::Model,
+	attached: bool
 ) {
-	if before.status == ticket.status {
+	let moved = before.status != ticket.status;
+	if moved || attached {
+		state.support_runtime.staff_events().ticket_updated(ticket);
+	}
+	if !moved {
 		return;
 	}
-	state.support_runtime.staff_events().ticket_updated(ticket);
 	let user = match owner(&state.database, ticket).await {
 		Ok((_, user)) => user,
 		Err(error) => {
@@ -612,7 +616,7 @@ pub(super) async fn file(
 			Act::Now => (issue_sync::hold(&txn, ticket, None).await?, false)
 		};
 		txn.commit().await?;
-		after_hold(&state, &before, &ticket).await;
+		after_hold(&state, &before, &ticket, key.is_some()).await;
 		issue_sync::tracker_attach(&issue.repo, issue.number);
 		if reason == GITHUB_ERROR {
 			return Err(IssueError::GitHubUnavailable { issue_id: issue.id });
@@ -623,7 +627,7 @@ pub(super) async fn file(
 		));
 	}
 	txn.commit().await?;
-	after_hold(&state, &before, &ticket).await;
+	after_hold(&state, &before, &ticket, key.is_some()).await;
 
 	let filed = github
 		.create_issue(
@@ -687,7 +691,8 @@ pub(super) async fn file(
 			let issue = active.update(&txn).await?;
 			// Staff can unlink the ticket while GitHub is called.
 			let mut held = None;
-			if let Some(before) = tickets.into_iter().find(|linked| linked.id == ticket.id)
+			if let Some(before) =
+				tickets.into_iter().find(|linked| linked.id == ticket.id)
 			{
 				issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
 				let ticket = issue_sync::hold(&txn, before.clone(), None).await?;
@@ -695,7 +700,7 @@ pub(super) async fn file(
 			}
 			txn.commit().await?;
 			if let Some((before, ticket)) = &held {
-				after_hold(&state, before, ticket).await;
+				after_hold(&state, before, ticket, false).await;
 			}
 			Err(IssueError::GitHubUnavailable { issue_id: issue.id })
 		}
@@ -814,7 +819,7 @@ pub(super) async fn link(
 		if let Some(reported) = reported {
 			reported.announce(&state).await;
 		}
-		after_hold(&state, &before, &ticket).await;
+		after_hold(&state, &before, &ticket, key.is_some()).await;
 		issue_sync::fire_watches(&state, &fire).await;
 		let result = AgentIssueResult::of(&issue, false, drafted)
 			.with_workaround(&state.database)
@@ -844,10 +849,7 @@ pub(super) async fn link(
 		Some(reported) => reported.announce(&state).await,
 		None => count_comment::kick()
 	}
-	if before.status == ticket.status {
-		state.support_runtime.staff_events().ticket_updated(&ticket);
-	}
-	after_hold(&state, &before, &ticket).await;
+	after_hold(&state, &before, &ticket, true).await;
 	issue_sync::fire_watches(&state, &fire).await;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	let result = AgentIssueResult::of(&issue, true, drafted)

@@ -391,29 +391,8 @@ pub(in crate::api) async fn leave(
 		json!({ "action": DETACH, "incident_id": incident_id, "by": by })
 	)
 	.await?;
-	let mut left =
-		tracked::reconcile(db, ticket, actor, Some(tracked::WAKE_OPEN)).await?;
-	if left.ticket.status != SupportTicketStatus::OnHold
-		|| snooze::still_waiting(db, &left.ticket).await?
-	{
-		return Ok(left);
-	}
-	let mut active: support_tickets::ActiveModel = left.ticket.into();
-	active.status = Set(SupportTicketStatus::Open);
-	left.ticket = active.update(db).await?;
-	left.moved = true;
-	left.wake = (left.ticket.assignment == Some(SupportAssignment::Agent))
-		.then_some(tracked::WAKE_OPEN);
-	let mut data = json!({
-		"from": SupportTicketStatus::OnHold,
-		"to": SupportTicketStatus::Open,
-		"reason": "incident_detach",
-	});
-	if let Some(wake) = left.wake {
-		data["wake"] = wake.into();
-	}
-	events::write(db, left.ticket.id, actor, "status", data).await?;
-	Ok(left)
+	let left = tracked::reconcile(db, ticket, actor, Some(tracked::WAKE_OPEN)).await?;
+	Ok(snooze::end_hold(db, left, actor, "incident_detach").await?)
 }
 
 pub(in crate::api) fn touch_tracker(url: Option<&str>) {

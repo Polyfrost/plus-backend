@@ -258,11 +258,12 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 and the repo's own bug label (`bug` when it has none), and links the \
 			 ticket to the new `support_issues` row. Once filed, an unsolved ticket \
 			 without unfinished tracked issues resolves as `bug_filed` and the player \
-			 is told on Discord and in game. `repo` must be on `support.github_repos` \
-			 or be a support project's `github_repo`. `422 personal_data` names the \
-			 field to fix. `409 issue_filing` while another filing for the same ticket \
-			 is still running. `503 github_not_configured` while the GitHub app isn't \
-			 set up. When GitHub refuses or is down, the issue is saved as a draft \
+			 is told on Discord and in game. One that stays unsolved reopens when only \
+			 an earlier draft held it. `repo` must be on `support.github_repos` or be a \
+			 support project's `github_repo`. `422 personal_data` names the field to \
+			 fix. `409 issue_filing` while another filing for the same ticket is still \
+			 running. `503 github_not_configured` while the GitHub app isn't set up. \
+			 When GitHub refuses or is down, the issue is saved as a draft \
 			 (`draft_reason: github_error`), an open or pending ticket moves to \
 			 `on_hold`, and the route answers `502 github_unavailable` with the draft's \
 			 `issue_id`. When the issue is filed but the ticket can't be updated, the \
@@ -645,7 +646,7 @@ type Filed = (
 	Option<&'static str>
 );
 
-pub(super) async fn resolve_filed(
+pub(in crate::api::support) async fn resolve_filed(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	staff: Option<&SupportStaff>,
@@ -668,7 +669,10 @@ pub(super) async fn resolve_filed(
 			.await?
 		{
 			Ok(resolved) => resolved,
-			Err(kept) => return Ok((kept.ticket, Vec::new(), kept.wake))
+			Err(kept) => {
+				let kept = issue_sync::end_hold(db, kept, actor).await?;
+				return Ok((kept.ticket, Vec::new(), kept.wake));
+			}
 		};
 	let (in_game, on_discord, rating) = match staff {
 		Some(staff) =>
