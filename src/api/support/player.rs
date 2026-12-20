@@ -1738,7 +1738,12 @@ async fn mark_read(
 	}
 	messages::mark_read(&state.database, ticket.id, player.user.id, path.message_id)
 		.await?;
-	tickets::player_saw(&state.database, ticket.id, path.message_id).await?;
+	if realtime::latest_reply_id(&state.database, ticket.id)
+		.await?
+		.is_some_and(|reply_id| reply_id <= path.message_id)
+	{
+		tickets::start_pending_clock(&state.database, &ticket).await?;
+	}
 	announce_ticket(&state, &player.user, &ticket).await;
 	Ok(StatusCode::NO_CONTENT)
 }

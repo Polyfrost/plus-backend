@@ -4,29 +4,22 @@ use aide::transform::TransformOperation;
 use axum::{Json, extract::State};
 use chrono::{DateTime, FixedOffset, Utc};
 use entities::{
-	prelude::SupportMessages,
 	sea_orm_active_enums::{
 		SupportAssignment,
-		SupportAuthorKind,
 		SupportIssueState,
 		SupportResolution,
 		SupportTicketStatus
 	},
-	support_messages,
 	support_tickets
 };
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveEnum,
 	ActiveModelTrait,
-	ColumnTrait,
 	ConnectionTrait,
 	DbBackend,
 	DbErr,
-	EntityTrait,
 	FromQueryResult,
-	QueryFilter,
-	QueryOrder,
 	Set,
 	Statement,
 	TransactionTrait
@@ -48,7 +41,6 @@ use crate::{
 			},
 			events,
 			guardrails::{self, Problem},
-			messages,
 			redaction,
 			settings::SupportAgentSettings,
 			snooze::{self, SnoozeRelease},
@@ -57,8 +49,7 @@ use crate::{
 				detail_for,
 				has_filed_issue,
 				validate_resolution
-			},
-			tickets
+			}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -69,8 +60,6 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_PER_TICKET: usize = 20;
 const EVENT_KIND: &str = "tracked_issue";
 pub(in crate::api) const WAKE_OPEN: &str = "tracked_open";
-const WAIT_REASON: &str = "tracked_waiting";
-const WAIT_OVER: &str = "tracked_wait_over";
 const SELECT: &str =
 	"SELECT t.id, t.key, t.title, t.state, t.resolution::text AS resolution, \
 	 t.resolution_detail, t.issue_id, t.snooze_release, t.created_at, t.updated_at, \
@@ -102,26 +91,10 @@ const FINISH_ALL: &str = "UPDATE support_tracked_issues SET state = 'done', reso
                           = CAST($2 AS support_resolution), resolution_detail = $3, \
                           snooze_release = NULL, done_at = now(), updated_at = now() \
                           WHERE ticket_id = $1 AND state <> 'done' RETURNING key";
-const FINISH_WAITING_PLAYER: &str =
-	"UPDATE support_tracked_issues SET state = 'done', resolution = CAST($2 AS \
-	 support_resolution), resolution_detail = $3, done_at = now(), updated_at = now() \
-	 WHERE ticket_id = $1 AND state = 'waiting_player' RETURNING key";
-const REPLY_WAITING: &str =
-	"SELECT ticket_id AS id FROM support_messages WHERE ticket_id = $1 AND author_kind \
-	 = 'agent' AND deleted_at IS NULL AND (delivery = 'held' OR (draft_state = \
-	 'pending' AND delivery <> 'dropped')) LIMIT 1";
-// An agent ending a release wait reopens the ticket for its own turn, so that
-// one doesn't ask for a new reply.
-const OUTDATED: &str =
-	"SELECT m.ticket_id AS id FROM support_messages m WHERE m.id = $1 AND (EXISTS \
-	 (SELECT 1 FROM support_events e WHERE e.ticket_id = m.ticket_id AND e.created_at > \
-	 m.created_at AND (e.data->>'wake' IS NOT NULL OR (e.kind = 'status' AND \
-	 e.data->>'to' = 'open' AND e.data->>'reason' IS DISTINCT FROM \
-	 'tracked_wait_over'))) OR EXISTS (SELECT 1 FROM support_agent_turns a WHERE \
-	 a.ticket_id = m.ticket_id AND a.started_at > m.created_at))";
-const DRAFT_ISSUE: &str =
-	"SELECT l.ticket_id AS id FROM support_ticket_issues l JOIN support_issues i ON \
-	 i.id = l.issue_id WHERE l.ticket_id = $1 AND i.state = 'draft' LIMIT 1";
+const REPLY_WAITING: &str = "SELECT ticket_id AS id FROM support_messages WHERE \
+                             ticket_id = $1 AND author_kind = 'agent' AND deleted_at IS \
+                             NULL AND (delivery = 'held' OR (draft_state = 'pending' \
+                             AND delivery <> 'dropped')) LIMIT 1";
 const RELEASE_WAITS: &str =
 	"SELECT t.id, t.ticket_id, t.snooze_release FROM support_tracked_issues t JOIN \
 	 support_tickets k ON k.id = t.ticket_id WHERE t.state = 'waiting_release' AND \
@@ -291,16 +264,14 @@ pub(in crate::api) struct Open {
 	pub(in crate::api) open: Vec<String>,
 	pub(in crate::api) not_done: Vec<String>,
 	pub(in crate::api) release_wait: bool,
-	pub(in crate::api) release_only: bool,
-	pub(in crate::api) reply_waits: bool
+	pub(in crate::api) release_only: bool
 }
 
 impl Open {
-	/// The agent still owes the player work: an issue is `open`, every unfinished
-	/// one waits on a release, or an agent reply is still held or drafted. Such a
-	/// ticket never moves to `pending`.
+	/// An issue is `open` or every unfinished one waits on a release, so the
+	/// ticket isn't waiting on the player and can't go `pending`.
 	pub(in crate::api) fn owes_work(&self) -> bool {
-		!self.open.is_empty() || self.release_only || self.reply_waits
+		!self.open.is_empty() || self.release_only
 	}
 }
 
@@ -486,7 +457,6 @@ pub(in crate::api) async fn unfinished(
 			.collect(),
 		release_wait: found.iter().any(|row| row.release),
 		release_only: !found.is_empty() && found.iter().all(|row| row.release),
-		reply_waits: exists(db, REPLY_WAITING, ticket_id).await?,
 		not_done: found.into_iter().map(|row| row.key).collect()
 	})
 }
@@ -498,139 +468,27 @@ fn must_be_done(key: &str) -> SupportError {
 	)
 }
 
-/// Where an agent-owned ticket rests once no issue is `open`: `on_hold` when
-/// every unfinished issue waits on a release, `pending` when it waits on the
-/// player. A `pending` ticket goes `on_hold` at once; an `open` one moves only
-/// after the last public message came from our side, so a player reply is
-/// never skipped over. Before it goes `pending` that message must also be newer
-/// than the last reopen, wake and turn start, with no agent reply still held or
-/// drafted: the no-reply clocks would otherwise count from a reply that doesn't
-/// cover the new work.
-async fn rest_status(
-	db: &impl ConnectionTrait,
-	ticket: &support_tickets::Model,
-	left: &Open,
-	agent_owned: bool
-) -> Result<Option<SupportTicketStatus>, DbErr> {
-	if !agent_owned
-		|| (left.not_done.is_empty() && !has_issues(db, ticket.id).await?)
-	{
-		return Ok(None);
-	}
-	let to = if left.release_only {
-		SupportTicketStatus::OnHold
-	} else {
-		SupportTicketStatus::Pending
-	};
-	match ticket.status {
-		SupportTicketStatus::Pending if left.release_only => Ok(Some(to)),
-		SupportTicketStatus::Open
-			if ticket.info_gathering_since.is_none()
-				&& ticket.incident_id.is_none()
-				&& answered(db, ticket.id, !left.release_only).await? =>
-			Ok(Some(to)),
-		_ => Ok(None)
-	}
-}
-
-async fn exists(
-	db: &impl ConnectionTrait,
-	sql: &str,
-	id: impl Into<sea_orm::Value>
-) -> Result<bool, DbErr> {
-	Ok(IdRow::find_by_statement(Statement::from_sql_and_values(
-		DbBackend::Postgres,
-		sql,
-		[id.into()]
-	))
-	.one(db)
-	.await?
-	.is_some())
-}
-
-async fn has_issues(db: &impl ConnectionTrait, ticket_id: Uuid) -> Result<bool, DbErr> {
-	exists(
-		db,
-		"SELECT ticket_id AS id FROM support_tracked_issues WHERE ticket_id = $1 LIMIT 1",
-		ticket_id
-	)
-	.await
-}
-
-async fn answered(
-	db: &impl ConnectionTrait,
-	ticket_id: Uuid,
-	current: bool
-) -> Result<bool, DbErr> {
-	let last = SupportMessages::find()
-		.filter(support_messages::Column::TicketId.eq(ticket_id))
-		.filter(messages::player_visible())
-		.filter(support_messages::Column::DeletedAt.is_null())
-		.filter(support_messages::Column::AuthorKind.is_in([
-			SupportAuthorKind::Contact,
-			SupportAuthorKind::Agent,
-			SupportAuthorKind::Staff
-		]))
-		// A sent draft keeps its id, so only the time it went out orders it.
-		.order_by_desc(support_messages::Column::CreatedAt)
-		.order_by_desc(support_messages::Column::Id)
-		.one(db)
-		.await?;
-	let Some(last) =
-		last.filter(|message| message.author_kind != SupportAuthorKind::Contact)
-	else {
-		return Ok(false);
-	};
-	Ok(!current
-		|| !exists(db, REPLY_WAITING, ticket_id).await?
-			&& !exists(db, OUTDATED, last.id).await?)
-}
-
-async fn settle(
-	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model,
-	actor: Option<i32>,
-	to: SupportTicketStatus,
-	reason: &'static str
-) -> Result<support_tickets::Model, DbErr> {
-	let from = ticket.status;
-	let now = Utc::now().fixed_offset();
-	let pending_since = tickets::pending_clock(&ticket, to, now);
-	let mut active: support_tickets::ActiveModel = ticket.into();
-	active.status = Set(to);
-	active.pending_since = Set(pending_since);
-	active.reminded_at = Set(None);
-	active.greeting_hold_at = Set(None);
-	active.updated_at = Set(now);
-	let ticket = active.update(db).await?;
-	events::write(
-		db,
-		ticket.id,
-		actor,
-		"status",
-		json!({ "from": from, "to": to, "reason": reason })
-	)
-	.await?;
-	Ok(ticket)
-}
-
 #[derive(Debug)]
 pub(in crate::api) struct Reconciled {
 	pub(in crate::api) ticket: support_tickets::Model,
-	/// The ticket's status changed, so the player has to be told.
+	/// The ticket reopened, so the player has to be told.
 	pub(in crate::api) moved: bool,
 	pub(in crate::api) wake: Option<&'static str>
 }
 
 impl Reconciled {
-	pub(in crate::api) fn reopened(&self) -> bool {
-		self.moved && self.ticket.status == SupportTicketStatus::Open
+	pub(in crate::api) fn unchanged(ticket: support_tickets::Model) -> Self {
+		Self {
+			ticket,
+			moved: false,
+			wake: None
+		}
 	}
 }
 
-/// Brings the ticket's status in line with its tracked issues after one of them
-/// changed. Run it under the ticket lock before commit, then pass the result to
-/// `snooze::wake_after`.
+/// Reopens and wakes a ticket whose tracked issues need work, after one of them
+/// changed. Nothing here moves a ticket to `pending` or `on_hold`. Run it under
+/// the ticket lock before commit, then pass the result to `snooze::wake_after`.
 ///
 /// A resolved or closed ticket refuses unfinished issues, since resolving
 /// finishes them all. An `open` issue wakes an agent-owned ticket with `wake`
@@ -654,27 +512,28 @@ pub(in crate::api) async fn reconcile(
 	{
 		return Err(must_be_done(key));
 	}
-	let agent_owned = ticket.assignment == Some(SupportAssignment::Agent)
-		&& ticket.solve_check.is_none();
-	if left.open.is_empty() {
-		let rests = rest_status(db, &ticket, &left, agent_owned).await?;
-		let ticket = match rests {
-			Some(to) => settle(db, ticket, actor, to, WAIT_REASON).await?,
-			None => ticket
-		};
-		return Ok(Reconciled {
-			ticket,
-			moved: rests.is_some(),
-			wake: None
-		});
+	let checking = ticket.solve_check.is_some();
+	Ok(reopen(db, ticket, actor, &left.open, checking, wake).await?)
+}
+
+async fn reopen(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	actor: Option<i32>,
+	open: &[String],
+	checking: bool,
+	wake: Option<&'static str>
+) -> Result<Reconciled, DbErr> {
+	if open.is_empty() {
+		return Ok(Reconciled::unchanged(ticket));
 	}
 	let wake = wake.filter(|_| ticket.assignment == Some(SupportAssignment::Agent));
-	let reopen = match ticket.status {
+	let moved = match ticket.status {
 		SupportTicketStatus::OnHold => ticket.incident_id.is_none(),
-		SupportTicketStatus::Pending => ticket.solve_check.is_none(),
+		SupportTicketStatus::Pending => !checking,
 		_ => false
 	};
-	let ticket = if reopen {
+	let ticket = if moved {
 		let previous = ticket.status;
 		let snoozed = ticket.snoozed_until.is_some() || ticket.snooze_release.is_some();
 		let mut active: support_tickets::ActiveModel = ticket.into();
@@ -705,7 +564,7 @@ pub(in crate::api) async fn reconcile(
 				"from": previous,
 				"to": SupportTicketStatus::Open,
 				"reason": WAKE_OPEN,
-				"keys": left.open,
+				"keys": open,
 			})
 		)
 		.await?;
@@ -714,47 +573,19 @@ pub(in crate::api) async fn reconcile(
 		ticket
 	};
 	if let Some(wake) = wake {
-		woke(db, ticket.id, actor, &left.open, wake).await?;
+		events::write(
+			db,
+			ticket.id,
+			actor,
+			EVENT_KIND,
+			json!({ "action": "woke", "keys": open, "wake": wake })
+		)
+		.await?;
 	}
 	Ok(Reconciled {
 		ticket,
-		moved: reopen,
+		moved,
 		wake
-	})
-}
-
-/// [`reconcile`] after an edit. `before` is what was unfinished ahead of it. A
-/// ticket on hold reopens when its releases held it and no longer do, or when its
-/// last release wait ended, since nothing is left to wake it.
-async fn reconcile_edit(
-	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model,
-	before: &Open,
-	actor: Option<i32>,
-	wake: Option<&'static str>
-) -> SupportResult<Reconciled> {
-	let left = unfinished(db, ticket.id).await?;
-	let freed = before.release_wait
-		&& (before.release_only || !left.release_wait)
-		&& ticket.status == SupportTicketStatus::OnHold
-		&& ticket.incident_id.is_none()
-		&& left.open.is_empty()
-		&& !snooze::still_waiting(db, &ticket).await?
-		&& !exists(db, DRAFT_ISSUE, ticket.id).await?;
-	if !freed {
-		return reconcile(db, ticket, actor, wake).await;
-	}
-	let ticket =
-		settle(db, ticket, actor, SupportTicketStatus::Open, WAIT_OVER).await?;
-	let wake = wake.filter(|_| ticket.assignment == Some(SupportAssignment::Agent));
-	if let Some(wake) = wake {
-		woke(db, ticket.id, actor, &[], wake).await?;
-	}
-	let done = reconcile(db, ticket, actor, None).await?;
-	Ok(Reconciled {
-		moved: true,
-		wake,
-		..done
 	})
 }
 
@@ -773,21 +604,9 @@ pub(in crate::api) async fn finish_all(
 	actor: Option<i32>,
 	reason: &str
 ) -> Result<(), DbErr> {
-	finish(db, FINISH_ALL, ticket_id, resolution, detail, actor, reason).await
-}
-
-async fn finish(
-	db: &impl ConnectionTrait,
-	sql: &str,
-	ticket_id: Uuid,
-	resolution: SupportResolution,
-	detail: Option<String>,
-	actor: Option<i32>,
-	reason: &str
-) -> Result<(), DbErr> {
 	let keys: Vec<String> = KeyRow::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
-		sql,
+		FINISH_ALL,
 		[
 			ticket_id.into(),
 			resolution.to_value().into(),
@@ -845,127 +664,57 @@ pub(in crate::api) async fn attach(
 	reconcile(db, ticket, None, None).await
 }
 
-/// Keeps a ticket from resolving by itself while a tracked issue is still owed,
-/// and moves it to where it now rests. Gives the ticket back when nothing is.
+/// Keeps a ticket from resolving by itself while work is owed, and gives the
+/// ticket back when none is. Owed are the `open` and `waiting_release` issues,
+/// and an agent reply that hasn't gone out: the player can't have answered it,
+/// and the issues it covers can already be `done`. A `waiting_player` issue is
+/// owed too, unless the player's own `silence` is what resolves the ticket.
 ///
-/// `silence` is how the player's own issues end when the player went quiet: that
-/// settles every `waiting_player` issue, so only `open` and `waiting_release`
-/// ones are owed. With `None`, any unfinished issue is. An agent reply that
-/// hasn't gone out is owed too: silence means nothing before the player got it,
-/// and the issues it answers can already be `done`.
+/// The kept ticket reopens for an `open` issue unless it's snoozed, and stays
+/// as it is otherwise.
 pub(in crate::api::support) async fn keep_owed(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	actor: Option<i32>,
-	silence: Option<(SupportResolution, Option<String>)>,
-	reason: &str
+	silence: bool
 ) -> Result<Result<Reconciled, support_tickets::Model>, DbErr> {
-	let mut left = unfinished(db, ticket.id).await?;
-	let reply_waits = ticket.assignment == Some(SupportAssignment::Agent)
-		&& left.reply_waits;
-	let owed = if silence.is_some() {
+	let left = unfinished(db, ticket.id).await?;
+	let owed = if silence {
 		!left.open.is_empty() || left.release_wait
 	} else {
 		!left.not_done.is_empty()
 	};
+	let reply_waits = ticket.assignment == Some(SupportAssignment::Agent)
+		&& reply_waits(db, ticket.id).await?;
 	if !owed && !reply_waits {
 		return Ok(Err(ticket));
 	}
-	if let Some((resolution, detail)) = silence.filter(|_| !reply_waits) {
-		finish(
-			db,
-			FINISH_WAITING_PLAYER,
-			ticket.id,
-			resolution,
-			detail,
-			actor,
-			reason
-		)
-		.await?;
-		left = unfinished(db, ticket.id).await?;
+	if ticket.snoozed_until.is_some() || ticket.snooze_release.is_some() {
+		return Ok(Ok(Reconciled::unchanged(ticket)));
 	}
-	let snoozed = ticket.snoozed_until.is_some() || ticket.snooze_release.is_some();
-	let to = match ticket.status {
-		SupportTicketStatus::Open => SupportTicketStatus::Open,
-		_ if snoozed || ticket.incident_id.is_some() => SupportTicketStatus::OnHold,
-		_ if !left.open.is_empty() || left.not_done.is_empty() =>
-			SupportTicketStatus::Open,
-		_ if left.release_only => SupportTicketStatus::OnHold,
-		_ if reply_waits => SupportTicketStatus::Open,
-		_ => SupportTicketStatus::Pending
-	};
-	let wake = (!snoozed
-		&& !left.open.is_empty()
-		&& ticket.assignment == Some(SupportAssignment::Agent))
-	.then_some(WAKE_OPEN);
-	let moved = to != ticket.status;
-	let ticket = if moved {
-		let reason = if to == SupportTicketStatus::Open {
-			WAKE_OPEN
-		} else {
-			WAIT_REASON
-		};
-		settle(db, ticket, actor, to, reason).await?
-	} else {
-		ticket
-	};
-	if let Some(wake) = wake {
-		woke(db, ticket.id, actor, &left.open, wake).await?;
-	}
-	Ok(Ok(Reconciled {
-		ticket,
-		moved,
-		wake
-	}))
+	// A Solved check that ran out no longer holds the ticket.
+	let checking = !silence && ticket.solve_check.is_some();
+	reopen(db, ticket, actor, &left.open, checking, Some(WAKE_OPEN))
+		.await
+		.map(Ok)
 }
 
-async fn woke(
+pub(super) async fn reply_waits(
 	db: &impl ConnectionTrait,
-	ticket_id: Uuid,
-	actor: Option<i32>,
-	keys: &[String],
-	wake: &str
-) -> Result<(), DbErr> {
-	events::write(
-		db,
-		ticket_id,
-		actor,
-		EVENT_KIND,
-		json!({ "action": "woke", "keys": keys, "wake": wake })
-	)
-	.await?;
-	Ok(())
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	Ok(IdRow::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		REPLY_WAITING,
+		[ticket_id.into()]
+	))
+	.one(db)
+	.await?
+	.is_some())
 }
 
-/// [`reconcile`] for a turn that just ended. A ticket on hold stays there: its
-/// hold can be a draft issue, a staff snooze or an incident. One a person took
-/// over is left to them.
-pub(super) async fn after_turn(
-	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model
-) -> SupportResult<Option<Reconciled>> {
-	match ticket.status {
-		SupportTicketStatus::Open | SupportTicketStatus::Pending
-			if ticket.assignment == Some(SupportAssignment::Agent) =>
-			reconcile(db, ticket, None, None).await.map(Some),
-		_ => Ok(None)
-	}
-}
-
-/// [`after_turn`] for a held or drafted reply that just went out, since its turn
-/// can be over. Tells whether the ticket moved.
-pub(super) async fn after_delivery(
-	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model
-) -> SupportResult<(support_tickets::Model, bool)> {
-	Ok(match after_turn(db, ticket.clone()).await? {
-		Some(settled) => (settled.ticket, settled.moved),
-		None => (ticket, false)
-	})
-}
-
-/// Takes `issue_id` off the ticket's tracked issues when the two are unlinked. Run
-/// it under the ticket lock.
+/// Takes `issue_id` off the ticket's tracked issues when the two are unlinked.
+/// Run it under the ticket lock.
 pub(in crate::api) async fn clear_issue(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
@@ -1203,7 +952,7 @@ pub(in crate::api) struct Written {
 	pub(in crate::api) reconciled: Reconciled
 }
 
-/// Applies `changes` to the locked `ticket`, then reconciles its status.
+/// Applies `changes` to the locked `ticket`, then [`reconcile`]s it.
 pub(in crate::api) async fn write(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -1226,7 +975,6 @@ pub(in crate::api) async fn write(
 		.into_iter()
 		.map(|row| (row.key.clone(), row))
 		.collect();
-	let unfinished_before = unfinished(db, ticket_id).await?;
 	let added = keys
 		.iter()
 		.filter(|key| !existing.contains_key(*key))
@@ -1278,18 +1026,11 @@ pub(in crate::api) async fn write(
 	let wake = matches!(actor, Actor::Staff(_)).then_some(WAKE_OPEN);
 	Ok(Written {
 		tracked_issues: of_ticket(db, cipher, ticket_id).await?,
-		reconciled: reconcile_edit(
-			db,
-			ticket,
-			&unfinished_before,
-			actor.user(),
-			wake
-		)
-		.await?
+		reconciled: reconcile(db, ticket, actor.user(), wake).await?
 	})
 }
 
-/// Deletes `key` from the locked `ticket`, then reconciles its status.
+/// Deletes `key` from the locked `ticket`, then [`reconcile`]s it.
 pub(in crate::api) async fn remove(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
@@ -1297,7 +1038,6 @@ pub(in crate::api) async fn remove(
 	actor: i32
 ) -> SupportResult<Reconciled> {
 	let ticket_id = ticket.id;
-	let before = unfinished(db, ticket_id).await?;
 	let removed = db
 		.execute(Statement::from_sql_and_values(
 			DbBackend::Postgres,
@@ -1317,7 +1057,7 @@ pub(in crate::api) async fn remove(
 		Actor::Staff(actor).stamp(json!({ "action": "deleted", "key": key }))
 	)
 	.await?;
-	reconcile_edit(db, ticket, &before, Some(actor), Some(WAKE_OPEN)).await
+	reconcile(db, ticket, Some(actor), Some(WAKE_OPEN)).await
 }
 
 fn rank(state: TrackedState) -> u8 {
@@ -1508,17 +1248,18 @@ pub(super) fn upsert_doc(op: TransformOperation) -> TransformOperation {
 			 player the issue goes back to `open`, the ticket reopens from `on_hold` \
 			 and you're woken with `release`. `issue_ref` (`{repo, number}`) attaches a \
 			 GitHub issue already linked to the ticket (`422 not_linked`). A `key` with \
-			 personal data is refused. `title` and \
-			 `resolution_detail` are redacted, at most 200 characters each. The ticket \
-			 can't be resolved while any tracked issue isn't `done`, nor put `on_hold` \
-			 or `pending` while one is `open`, nor set `pending` while every unfinished \
-			 one is `waiting_release` (use `on_hold`). Your replies leave the ticket \
-			 `open` in those cases. Setting one `open` on a `pending` or `on_hold` \
-			 ticket reopens it, unless it's in an incident. When staff resolve or \
-			 close the ticket, or the player presses Solved, its unfinished issues become `done` with the ticket's \
-			 resolution. The no-reply clock finishes only the `waiting_player` ones \
-			 while another is `open` or `waiting_release`, and the ticket goes back to \
-			 `open` or `on_hold`. At most 20 per ticket (`422 too_many`). Same \
+			 personal data is refused. `title` and `resolution_detail` are redacted, at \
+			 most 200 characters each. The ticket can't be resolved while any tracked \
+			 issue isn't `done`, nor put `on_hold` or `pending` while one is `open`, \
+			 nor set `pending` while every unfinished one is `waiting_release` (use \
+			 `on_hold`). Your replies leave the ticket `open` in those cases. Tracked \
+			 issues never set the ticket `pending` or `on_hold`: once none is `open`, \
+			 do that with the ticket update. Setting one `open` on a `pending` or \
+			 `on_hold` ticket reopens it, unless it's in an incident. When staff \
+			 resolve or close the ticket, or the player presses Solved, its unfinished \
+			 issues become `done` with the ticket's resolution. Nothing automatic \
+			 resolves the ticket while one is `open` or `waiting_release` or your reply \
+			 is still held or drafted. At most 20 per ticket (`422 too_many`). Same \
 			 ownership rules as the ticket update: `409 gathering_only`, `409 \
 			 not_agent_owned`, `409 turn_stale`. On a resolved or closed ticket every \
 			 issue must stay `done` (`409 resolved`)."
@@ -1578,6 +1319,7 @@ mod tests {
 			SupportResolution,
 			SupportTicketStatus
 		},
+		support_messages,
 		support_tickets
 	};
 	use migrations::{Migrator, MigratorTrait};
@@ -1588,7 +1330,9 @@ mod tests {
 		DbBackend,
 		EntityTrait,
 		FromQueryResult,
-		Statement
+		QueryFilter,
+		Statement,
+		sea_query::Expr
 	};
 	use tokio::sync::OnceCell;
 	use uuid::Uuid;
@@ -1599,9 +1343,6 @@ mod tests {
 		TrackedFields,
 		TrackedState,
 		WAKE_OPEN,
-		after_delivery,
-		after_turn,
-		answered,
 		clean,
 		clean_key,
 		clear_issue,
@@ -1620,14 +1361,16 @@ mod tests {
 	use crate::{
 		api::support::{
 			SupportError,
+			agent::turns::back_to_pending,
 			incidents,
+			macros::{self, Changes},
 			messages::{self, NewMessage},
 			releases,
 			settings::SupportSettings,
 			snooze::{self, SnoozeRelease},
 			solve_check::{self, By, Choice},
-			staff::replies::{Reply, send_reply},
-			sweepers,
+			staff::replies::{Reply, deliver_held},
+			sweepers::RESOLVABLE_SQL,
 			tickets
 		},
 		utils::encryption::MessageCipher
@@ -1912,10 +1655,11 @@ mod tests {
 				.expect("test step"),
 			None
 		);
-		let (key, reached) = reopen_on_release(&db, *id, ticket_id, &release, Some(issue))
-			.await
-			.expect("test step")
-			.expect("test step");
+		let (key, reached) =
+			reopen_on_release(&db, *id, ticket_id, &release, Some(issue))
+				.await
+				.expect("test step")
+				.expect("test step");
 		assert_eq!(key, "crash");
 		assert_eq!(reached, release);
 		let ticket = SupportTickets::find_by_id(ticket_id)
@@ -2188,10 +1932,10 @@ mod tests {
 			&format!(
 				"UPDATE support_tickets SET assignment = 'claimed' WHERE id = \
 				 '{claimed}'; INSERT INTO support_tracked_issues (ticket_id, key, \
-				 state) VALUES ('{asked}', 'crash', 'waiting_player'); \
-				 INSERT INTO support_tracked_issues (ticket_id, key, state, \
-				 snooze_release) VALUES ('{mixed}', 'hud', 'waiting_release', '{}'), \
-				 ('{mixed}', 'crash', 'open', NULL)",
+				 state) VALUES ('{asked}', 'crash', 'waiting_player'); INSERT INTO \
+				 support_tracked_issues (ticket_id, key, state, snooze_release) VALUES \
+				 ('{mixed}', 'hud', 'waiting_release', '{}'), ('{mixed}', 'crash', \
+				 'open', NULL)",
 				release(project(&db).await).stored()
 			)
 		)
@@ -2265,8 +2009,7 @@ mod tests {
 		.await;
 		let refused = reconcile(&db, load(&db, ticket_id).await, None, None)
 			.await
-			.err()
-			.expect("test step");
+			.expect_err("test step");
 		assert_eq!(code(refused), "resolved");
 		run(
 			&db,
@@ -2467,7 +2210,7 @@ mod tests {
 		)
 		.await;
 		let done = put(held, TrackedState::Open).await;
-		assert!(done.reopened());
+		assert!(done.moved);
 		assert_eq!(done.wake, Some(WAKE_OPEN));
 		assert_eq!(status(&db, held).await, SupportTicketStatus::Open);
 		assert_eq!(load(&db, held).await.snoozed_until, None);
@@ -2476,13 +2219,13 @@ mod tests {
 
 		let waiting = ticket(&db, contact, None).await;
 		let done = put(waiting, TrackedState::WaitingPlayer).await;
-		assert!(!done.reopened());
+		assert!(!done.moved);
 		assert_eq!(done.wake, None);
 		assert_eq!(status(&db, waiting).await, SupportTicketStatus::OnHold);
 
 		let in_incident = ticket(&db, contact, Some(incident)).await;
 		let done = put(in_incident, TrackedState::Open).await;
-		assert!(!done.reopened());
+		assert!(!done.moved);
 		assert_eq!(done.wake, Some(WAKE_OPEN));
 		assert_eq!(status(&db, in_incident).await, SupportTicketStatus::OnHold);
 		let woke = tracked_events(&db, in_incident).await;
@@ -2497,7 +2240,7 @@ mod tests {
 		)
 		.await;
 		let done = put(pending, TrackedState::Open).await;
-		assert!(done.reopened());
+		assert!(done.moved);
 		assert_eq!(done.wake, Some(WAKE_OPEN));
 		assert_eq!(status(&db, pending).await, SupportTicketStatus::Open);
 		run(
@@ -2514,48 +2257,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_pending_ticket_waiting_only_on_releases_goes_on_hold() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let contact = contact(&db).await;
-		let release_only = ticket(&db, contact, None).await;
-		let mixed = ticket(&db, contact, None).await;
-		for id in [release_only, mixed] {
-			run(
-				&db,
-				&format!("UPDATE support_tickets SET status = 'pending' WHERE id = '{id}'")
-			)
-			.await;
-			run(
-				&db,
-				&format!(
-					"INSERT INTO support_tracked_issues (ticket_id, key, state, \
-					 snooze_release) VALUES ('{id}', 'hud', 'waiting_release', \
-					 '{{\"project_id\": \"{}\", \"version\": \"1.0.0\"}}')",
-					Uuid::nil()
-				)
-			)
-			.await;
-		}
-		run(
-			&db,
-			&format!(
-				"INSERT INTO support_tracked_issues (ticket_id, key, state) VALUES \
-				 ('{mixed}', 'crash', 'waiting_player')"
-			)
-		)
-		.await;
-		for id in [release_only, mixed] {
-			reconcile(&db, load(&db, id).await, None, None)
-				.await
-				.expect("test step");
-		}
-		assert_eq!(status(&db, release_only).await, SupportTicketStatus::OnHold);
-		assert_eq!(status(&db, mixed).await, SupportTicketStatus::Pending);
-	}
-
-	#[tokio::test]
 	async fn no_reply_keeps_a_ticket_that_still_owes_work() {
 		let Some(db) = scratch().await else {
 			return;
@@ -2563,11 +2264,11 @@ mod tests {
 		let contact = contact(&db).await;
 		let staff_id = staff(&db).await;
 		for (owner, state, rests) in [
-			(None, "waiting_release", SupportTicketStatus::OnHold),
+			(None, "waiting_release", SupportTicketStatus::Pending),
 			(
 				Some(staff_id),
 				"waiting_release",
-				SupportTicketStatus::OnHold
+				SupportTicketStatus::Pending
 			),
 			(Some(staff_id), "open", SupportTicketStatus::Open)
 		] {
@@ -2576,8 +2277,8 @@ mod tests {
 				run(
 					&db,
 					&format!(
-						"UPDATE support_tickets SET assignment = 'claimed', \
-						 assignee_id = {owner} WHERE id = '{id}'"
+						"UPDATE support_tickets SET assignment = 'claimed', assignee_id \
+						 = {owner} WHERE id = '{id}'"
 					)
 				)
 				.await;
@@ -2598,10 +2299,9 @@ mod tests {
 			.await;
 			no_reply(&db, id).await.expect_err("kept");
 			assert_eq!(status(&db, id).await, rests);
-			assert_eq!(
-				unfinished(&db, id).await.expect("test step").not_done,
-				["hud"]
-			);
+			assert_eq!(unfinished(&db, id).await.expect("test step").not_done, [
+				"hud", "crash"
+			]);
 		}
 		let waiting = ticket(&db, contact, None).await;
 		run(
@@ -2642,7 +2342,7 @@ mod tests {
 		let contact = contact(&db).await;
 		for (state, snooze, rests) in [
 			("open", "NULL", SupportTicketStatus::Open),
-			("waiting_player", "NULL", SupportTicketStatus::Pending),
+			("waiting_player", "NULL", SupportTicketStatus::OnHold),
 			(
 				"open",
 				"now() + interval '1 day'",
@@ -2724,7 +2424,7 @@ mod tests {
 		assert!(kept.lines.is_empty());
 		assert_eq!(kept.wake, Some(WAKE_OPEN));
 		assert_eq!(unfinished(&db, id).await.expect("test step").not_done, [
-			"crash"
+			"crash", "hud"
 		]);
 		let solved = solve(By::Player).await;
 		assert_eq!(solved.ticket.status, SupportTicketStatus::Resolved);
@@ -2738,237 +2438,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_turn_end_leaves_holds_alone() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let contact = contact(&db).await;
-		for (status, snooze, after) in [
-			("on_hold", "NULL", SupportTicketStatus::OnHold),
-			(
-				"on_hold",
-				"now() + interval '1 day'",
-				SupportTicketStatus::OnHold
-			),
-			("pending", "NULL", SupportTicketStatus::Open)
-		] {
-			let id = ticket(&db, contact, None).await;
-			run(
-				&db,
-				&format!(
-					"UPDATE support_tickets SET status = '{status}', snoozed_until = \
-					 {snooze} WHERE id = '{id}'; INSERT INTO support_tracked_issues \
-					 (ticket_id, key) VALUES ('{id}', 'crash')"
-				)
-			)
-			.await;
-			let before = load(&db, id).await;
-			after_turn(&db, before.clone()).await.expect("test step");
-			let now = load(&db, id).await;
-			assert_eq!(now.status, after);
-			assert_eq!(now.snoozed_until, before.snoozed_until);
-		}
-	}
-
-	#[tokio::test]
-	async fn an_open_ticket_rests_once_our_reply_is_last_and_no_issue_is_open() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let cipher = cipher();
-		let contact = contact(&db).await;
-		let answered = ticket(&db, contact, None).await;
-		let asking = ticket(&db, contact, None).await;
-		let all_done = ticket(&db, contact, None).await;
-		let system_last = ticket(&db, contact, None).await;
-		let checking = ticket(&db, contact, None).await;
-		run(
-			&db,
-			&format!(
-				"UPDATE support_tickets SET solve_check = '{{\"choice\":\"fixed\"}}' \
-				 WHERE id = '{checking}'"
-			)
-		)
-		.await;
-		for (id, author) in [
-			(answered, SupportAuthorKind::Agent),
-			(asking, SupportAuthorKind::Contact),
-			(all_done, SupportAuthorKind::Agent),
-			(system_last, SupportAuthorKind::Contact),
-			(checking, SupportAuthorKind::Agent)
-		] {
-			messages::insert(&db, &cipher, NewMessage {
-				ticket_id: id,
-				author_kind: Some(author),
-				content: "hi",
-				..Default::default()
-			})
-			.await
-			.expect("test step");
-			if id == system_last {
-				messages::insert(&db, &cipher, NewMessage {
-					ticket_id: id,
-					author_kind: Some(SupportAuthorKind::System),
-					content: "reopened",
-					..Default::default()
-				})
-				.await
-				.expect("test step");
-			}
-			run(
-				&db,
-				&format!("UPDATE support_tickets SET status = 'open' WHERE id = '{id}'")
-			)
-			.await;
-			run(
-				&db,
-				&format!(
-					"INSERT INTO support_tracked_issues (ticket_id, key, state) VALUES \
-					 ('{id}', 'crash', 'waiting_player')"
-				)
-			)
-			.await;
-			if id == all_done {
-				run(
-					&db,
-					&format!(
-						"UPDATE support_tracked_issues SET state = 'done', resolution = \
-						 'fixed', done_at = now() WHERE ticket_id = '{id}'"
-					)
-				)
-				.await;
-			}
-			reconcile(&db, load(&db, id).await, None, None)
-				.await
-				.expect("test step");
-		}
-		assert_eq!(status(&db, answered).await, SupportTicketStatus::Pending);
-		assert_eq!(status(&db, asking).await, SupportTicketStatus::Open);
-		assert_eq!(status(&db, all_done).await, SupportTicketStatus::Pending);
-		assert_eq!(status(&db, system_last).await, SupportTicketStatus::Open);
-		assert_eq!(status(&db, checking).await, SupportTicketStatus::Open);
-	}
-
-	#[tokio::test]
-	async fn ending_the_last_release_wait_takes_a_ticket_off_hold() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let cipher = cipher();
-		let contact = contact(&db).await;
-		let staff = staff(&db).await;
-		let wait = release(project(&db).await).stored();
-		let held = async |extra: &str| {
-			let id = ticket(&db, contact, None).await;
-			run(
-				&db,
-				&format!(
-					"INSERT INTO support_tracked_issues (ticket_id, key, state, \
-					 snooze_release) VALUES ('{id}', 'hud', 'waiting_release', \
-					 '{wait}'){}",
-					extra.replace("{id}", &id.to_string())
-				)
-			)
-			.await;
-			id
-		};
-		let delete = async |id: Uuid| {
-			remove(&db, load(&db, id).await, "hud", staff)
-				.await
-				.expect("test step")
-		};
-
-		let alone = held("").await;
-		let done = delete(alone).await;
-		assert_eq!(done.ticket.status, SupportTicketStatus::Open);
-		assert!(done.reopened());
-		assert_eq!(done.wake, Some(WAKE_OPEN));
-
-		let finished = held("").await;
-		let fixed = self::done(SupportResolution::Fixed);
-		let change = clean("hud", &fixed, None).expect("test step");
-		let done = write(
-			&db,
-			&cipher,
-			load(&db, finished).await,
-			vec![change],
-			Actor::Staff(staff)
-		)
-		.await
-		.expect("test step")
-		.reconciled;
-		assert_eq!(done.ticket.status, SupportTicketStatus::Open);
-		assert_eq!(done.wake, Some(WAKE_OPEN));
-
-		let asked = held(", ('{id}', 'crash', 'waiting_player', NULL)").await;
-		messages::insert(&db, &cipher, NewMessage {
-			ticket_id: asked,
-			author_kind: Some(SupportAuthorKind::Agent),
-			content: "hi",
-			..Default::default()
-		})
-		.await
-		.expect("test step");
-		assert!(
-			!snooze::still_waiting(&db, &load(&db, asked).await)
-				.await
-				.expect("test step")
-		);
-		let done = delete(asked).await;
-		assert_eq!(done.ticket.status, SupportTicketStatus::Open);
-		assert_eq!(done.wake, Some(WAKE_OPEN));
-
-		let more = held(&format!(
-			", ('{{id}}', 'crash', 'waiting_release', '{wait}')"
-		))
-		.await;
-		assert_eq!(delete(more).await.ticket.status, SupportTicketStatus::OnHold);
-
-		let titled = TrackedFields {
-			title: Some("HUD scale".to_owned()),
-			..TrackedFields::default()
-		};
-		let asks = fields(Some(TrackedState::WaitingPlayer));
-		let mixed = held(", ('{id}', 'crash', 'waiting_player', NULL)").await;
-		let only = held("").await;
-		for (id, fields, status) in [
-			(mixed, &titled, SupportTicketStatus::OnHold),
-			(only, &titled, SupportTicketStatus::OnHold),
-			(only, &asks, SupportTicketStatus::Open)
-		] {
-			let change = clean("hud", fields, None).expect("test step");
-			let done = write(
-				&db,
-				&cipher,
-				load(&db, id).await,
-				vec![change],
-				Actor::Staff(staff)
-			)
-			.await
-			.expect("test step")
-			.reconciled;
-			assert_eq!(done.ticket.status, status);
-		}
-
-		let drafted = held("").await;
-		let issue = Uuid::new_v4();
-		run(
-			&db,
-			&format!(
-				"INSERT INTO support_issues (id, repo, title, state) VALUES ('{issue}', \
-				 'test/{issue}', 'Crash', 'draft'); INSERT INTO support_ticket_issues \
-				 (ticket_id, issue_id) VALUES ('{drafted}', '{issue}')"
-			)
-		)
-		.await;
-		assert_eq!(
-			delete(drafted).await.ticket.status,
-			SupportTicketStatus::OnHold
-		);
-	}
-
-	#[tokio::test]
-	async fn a_claimed_pending_ticket_reopens_for_an_open_issue_but_not_at_turn_end() {
+	async fn a_claimed_pending_ticket_reopens_for_an_open_issue() {
 		let Some(db) = scratch().await else {
 			return;
 		};
@@ -2984,261 +2454,12 @@ mod tests {
 			)
 		)
 		.await;
-		let ended = after_turn(&db, load(&db, id).await)
-			.await
-			.expect("test step");
-		assert!(ended.is_none());
 		let done = reconcile(&db, load(&db, id).await, Some(staff), Some(WAKE_OPEN))
 			.await
 			.expect("test step");
-		assert!(done.reopened());
+		assert!(done.moved);
 		assert_eq!(done.wake, None);
 		assert_eq!(status(&db, id).await, SupportTicketStatus::Open);
-	}
-
-	#[tokio::test]
-	async fn the_no_reply_clock_starts_once_pending_and_our_last_reply_was_seen() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let cipher = cipher();
-		let contact = contact(&db).await;
-		for (seen, starts) in [
-			("NULL", false),
-			("now() - interval '2 hours'", false),
-			("now()", true)
-		] {
-			let id = ticket(&db, contact, None).await;
-			let [reply, older] = [1, 2].map(|hours| NewMessage {
-				ticket_id: id,
-				author_kind: Some(SupportAuthorKind::Agent),
-				content: "ok",
-				created_at: Some((Utc::now() - TimeDelta::hours(hours)).fixed_offset()),
-				..Default::default()
-			});
-			// A sent draft: the latest reply has the lower id.
-			let reply = messages::insert(&db, &cipher, reply).await.expect("test step");
-			let older = messages::insert(&db, &cipher, older).await.expect("test step");
-			run(
-				&db,
-				&format!(
-					"UPDATE support_tickets t SET status = 'open', last_reply_at = \
-					 m.created_at, player_seen_at = {seen} FROM support_messages m WHERE \
-					 t.id = '{id}' AND m.id = {}; \
-					 INSERT INTO support_tracked_issues (ticket_id, key, state) VALUES \
-					 ('{id}', 'crash', 'waiting_player')",
-					reply.id
-				)
-			)
-			.await;
-			let done = reconcile(&db, load(&db, id).await, None, None)
-				.await
-				.expect("test step");
-			assert!(done.moved);
-			assert_eq!(done.ticket.status, SupportTicketStatus::Pending);
-			assert_eq!(done.ticket.pending_since.is_some(), starts);
-			// The reply is an hour old, but the player's turn only starts now.
-			let since = sweepers::waiting_since(&db, id).await.expect("test step");
-			assert!(since > Utc::now() - TimeDelta::minutes(5));
-			tickets::player_saw(&db, id, older.id)
-				.await
-				.expect("test step");
-			assert_eq!(load(&db, id).await.pending_since.is_some(), starts);
-			tickets::player_saw(&db, id, reply.id)
-				.await
-				.expect("test step");
-			let ticket = load(&db, id).await;
-			assert!(ticket.pending_since.is_some());
-			assert!(ticket.player_seen_at >= ticket.last_reply_at);
-		}
-		let open = ticket(&db, contact, None).await;
-		run(
-			&db,
-			&format!("UPDATE support_tickets SET status = 'open' WHERE id = '{open}'")
-		)
-		.await;
-		let reply = messages::insert(&db, &cipher, NewMessage {
-			ticket_id: open,
-			author_kind: Some(SupportAuthorKind::Agent),
-			content: "ok",
-			..Default::default()
-		})
-		.await
-		.expect("test step");
-		tickets::player_saw(&db, open, reply.id)
-			.await
-			.expect("test step");
-		let open = load(&db, open).await;
-		assert!(open.player_seen_at.is_some());
-		assert_eq!(open.pending_since, None);
-	}
-
-	#[tokio::test]
-	async fn a_sent_draft_is_our_latest_reply() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let cipher = cipher();
-		let id = ticket(&db, contact(&db).await, None).await;
-		let mut sent = Vec::new();
-		for author in [SupportAuthorKind::Agent, SupportAuthorKind::Contact] {
-			let message = messages::insert(&db, &cipher, NewMessage {
-				ticket_id: id,
-				author_kind: Some(author),
-				content: "ok",
-				..Default::default()
-			})
-			.await
-			.expect("test step");
-			sent.push(message.id);
-		}
-		assert!(!answered(&db, id, true).await.expect("test step"));
-		run(
-			&db,
-			&format!(
-				"UPDATE support_messages SET draft_state = 'sent', created_at = now() + \
-				 interval '1 minute' WHERE id = {}",
-				sent[0]
-			)
-		)
-		.await;
-		assert!(answered(&db, id, true).await.expect("test step"));
-	}
-
-	#[tokio::test]
-	async fn an_old_reply_does_not_rest_a_ticket_after_a_wake_or_a_turn() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let cipher = cipher();
-		let contact = contact(&db).await;
-		let woken = "INSERT INTO support_events (ticket_id, kind, data) VALUES ('{id}', \
-		             'snooze', '{\"wake\":\"release\"}')";
-		let reopened = "INSERT INTO support_events (ticket_id, kind, data) VALUES \
-		                ('{id}', 'status', '{\"to\":\"open\"}')";
-		let in_turn = "INSERT INTO support_agent_turns (id, ticket_id, run_id) VALUES \
-		               (gen_random_uuid(), '{id}', gen_random_uuid())";
-		let after_turn = "INSERT INTO support_agent_turns (id, ticket_id, run_id, \
-		                  started_at, ended_at) VALUES (gen_random_uuid(), '{id}', \
-		                  gen_random_uuid(), now() - interval '1 minute', now())";
-		for (since, state, rests) in [
-			(woken, "done", SupportTicketStatus::Open),
-			(reopened, "done", SupportTicketStatus::Open),
-			(in_turn, "waiting_player", SupportTicketStatus::Open),
-			(after_turn, "waiting_player", SupportTicketStatus::Open),
-			(woken, "waiting_release", SupportTicketStatus::OnHold)
-		] {
-			let id = ticket(&db, contact, None).await;
-			let reply = async || {
-				messages::insert(&db, &cipher, NewMessage {
-					ticket_id: id,
-					author_kind: Some(SupportAuthorKind::Agent),
-					content: "hi",
-					..Default::default()
-				})
-				.await
-				.expect("test step")
-			};
-			let old = reply().await;
-			let release = match state {
-				"waiting_release" => format!("'{}'", release(Uuid::nil()).stored()),
-				_ => "NULL".to_owned()
-			};
-			let done = match state {
-				"done" => "'answered', now()",
-				_ => "NULL, NULL"
-			};
-			run(
-				&db,
-				&format!(
-					"UPDATE support_tickets SET status = 'open' WHERE id = '{id}'; \
-					 UPDATE support_messages SET created_at = now() - interval '20 \
-					 days' WHERE id = {}; INSERT INTO support_tracked_issues \
-					 (ticket_id, key, state, snooze_release, resolution, done_at) \
-					 VALUES ('{id}', 'crash', '{state}', {release}, {done}); {}",
-					old.id,
-					since.replace("{id}", &id.to_string())
-				)
-			)
-			.await;
-			let settled = async || {
-				reconcile(&db, load(&db, id).await, None, None)
-					.await
-					.expect("test step")
-					.ticket
-					.status
-			};
-			assert_eq!(settled().await, rests);
-			if rests == SupportTicketStatus::Open {
-				reply().await;
-				assert_eq!(settled().await, SupportTicketStatus::Pending);
-			}
-		}
-	}
-
-	#[tokio::test]
-	async fn a_ticket_rests_only_once_the_waiting_reply_goes_out() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let cipher = cipher();
-		let contact = contact(&db).await;
-		for (state, before, after) in [
-			(
-				"'waiting_player', NULL".to_owned(),
-				SupportTicketStatus::Open,
-				SupportTicketStatus::Pending
-			),
-			(
-				format!("'waiting_release', '{}'", release(Uuid::nil()).stored()),
-				SupportTicketStatus::OnHold,
-				SupportTicketStatus::OnHold
-			)
-		] {
-			let id = ticket(&db, contact, None).await;
-			let mut sent = Vec::new();
-			for _ in 0..2 {
-				let message = messages::insert(&db, &cipher, NewMessage {
-					ticket_id: id,
-					author_kind: Some(SupportAuthorKind::Agent),
-					content: "hi",
-					..Default::default()
-				})
-				.await
-				.expect("test step");
-				sent.push(message.id);
-			}
-			run(
-				&db,
-				&format!(
-					"UPDATE support_tickets SET status = 'open' WHERE id = '{id}'; \
-					 UPDATE support_messages SET internal = true, draft_state = \
-					 'pending' WHERE id = {}; INSERT INTO support_tracked_issues \
-					 (ticket_id, key, state, snooze_release) VALUES ('{id}', 'crash', \
-					 {state})",
-					sent[1]
-				)
-			)
-			.await;
-			after_turn(&db, load(&db, id).await)
-				.await
-				.expect("test step");
-			assert_eq!(status(&db, id).await, before);
-			run(
-				&db,
-				&format!(
-					"UPDATE support_messages SET internal = false, draft_state = 'sent', \
-					 created_at = now() WHERE id = {}",
-					sent[1]
-				)
-			)
-			.await;
-			let (ticket, moved) = after_delivery(&db, load(&db, id).await)
-				.await
-				.expect("test step");
-			assert_eq!(ticket.status, after);
-			assert_eq!(moved, before != after);
-		}
 	}
 
 	#[tokio::test]
@@ -3288,142 +2509,282 @@ mod tests {
 		);
 	}
 
-	#[tokio::test]
-	async fn nothing_resolves_by_itself_while_the_agents_reply_waits() {
-		let Some(db) = scratch().await else {
-			return;
+	async fn track(db: &DatabaseConnection, id: Uuid, key: &str, state: &str) {
+		let release = match state {
+			"waiting_release" => format!("'{}'", release(Uuid::nil()).stored()),
+			_ => "NULL".to_owned()
 		};
-		let cipher = cipher();
-		let contact = contact(&db).await;
-		let held = "delivery = 'held'";
-		let draft = "internal = true, draft_state = 'pending'";
-		for (waiting, tracked) in [(held, true), (draft, true), (held, false)] {
-			let id = ticket(&db, contact, None).await;
-			let reply = messages::insert(&db, &cipher, NewMessage {
-				ticket_id: id,
-				author_kind: Some(SupportAuthorKind::Agent),
-				content: "Here is the fix",
-				..Default::default()
-			})
-			.await
-			.expect("test step");
-			run(
-				&db,
-				&format!(
-					"UPDATE support_messages SET {waiting} WHERE id = {}; INSERT INTO \
-					 support_tracked_issues (ticket_id, key, state, resolution, \
-					 done_at) VALUES ('{id}', 'crash', 'done', 'answered', now())",
-					reply.id
-				)
+		run(
+			db,
+			&format!(
+				"INSERT INTO support_tracked_issues (ticket_id, key, state, \
+				 snooze_release) VALUES ('{id}', '{key}', '{state}', {release})"
 			)
-			.await;
-			if !tracked {
-				run(
-					&db,
-					&format!(
-						"DELETE FROM support_tracked_issues WHERE ticket_id = '{id}'"
-					)
-				)
-				.await;
-			}
-			let filed = async || {
-				tickets::auto_resolve(
-					&db,
-					load(&db, id).await,
-					SupportResolution::BugFiled,
-					None,
-					None,
-					"issue_filed",
-					false
-				)
-				.await
-				.expect("test step")
-			};
-			let kept = filed().await.expect_err("kept");
-			assert_eq!(kept.ticket.status, SupportTicketStatus::Open);
-			run(
-				&db,
-				&format!(
-					"UPDATE support_tickets SET status = 'pending' WHERE id = '{id}'; \
-					 UPDATE support_tracked_issues SET state = 'waiting_player', \
-					 resolution = NULL, done_at = NULL WHERE ticket_id = '{id}'"
-				)
+		)
+		.await;
+	}
+
+	async fn agent_message(
+		db: &DatabaseConnection,
+		id: Uuid,
+		set: &str
+	) -> support_messages::Model {
+		let message = messages::insert(db, &cipher(), NewMessage {
+			ticket_id: id,
+			author_kind: Some(SupportAuthorKind::Agent),
+			content: "Here is the fix",
+			..Default::default()
+		})
+		.await
+		.expect("test step");
+		run(
+			db,
+			&format!(
+				"UPDATE support_messages SET {set} WHERE id = {}",
+				message.id
 			)
-			.await;
-			let kept = no_reply(&db, id).await.expect_err("kept");
-			assert_eq!(kept.ticket.status, SupportTicketStatus::Open);
-			assert_eq!(
-				unfinished(&db, id)
-					.await
-					.expect("test step")
-					.not_done
-					.len(),
-				usize::from(tracked)
-			);
-			run(
-				&db,
-				&format!(
-					"UPDATE support_tracked_issues SET state = 'done', resolution = \
-					 'answered', done_at = now() WHERE ticket_id = '{id}'; UPDATE \
-					 support_messages SET delivery = 'sent', internal = false, \
-					 draft_state = 'sent' WHERE id = {}",
-					reply.id
-				)
-			)
-			.await;
-			filed().await.expect("resolved");
-		}
+		)
+		.await;
+		message
 	}
 
 	#[tokio::test]
-	async fn a_helper_reply_leaves_a_ticket_open_while_the_agents_reply_waits() {
+	async fn only_an_open_issue_moves_a_ticket() {
 		let Some(db) = scratch().await else {
 			return;
 		};
 		let cipher = cipher();
 		let contact = contact(&db).await;
 		let staff = staff(&db).await;
-		for (waiting, after) in [
-			("delivery = 'held'", SupportTicketStatus::Open),
-			(
-				"internal = true, draft_state = 'pending'",
-				SupportTicketStatus::Open
-			),
-			("delivery = 'dropped'", SupportTicketStatus::Pending)
-		] {
+		let waits = TrackedFields {
+			snooze_release: Some(release(project(&db).await)),
+			..fields(None)
+		};
+		let asks = fields(Some(TrackedState::WaitingPlayer));
+		let fixed = done(SupportResolution::Fixed);
+		for status in ["open", "pending", "on_hold"] {
 			let id = ticket(&db, contact, None).await;
-			let reply = messages::insert(&db, &cipher, NewMessage {
-				ticket_id: id,
-				author_kind: Some(SupportAuthorKind::Agent),
-				content: "Here is the fix",
-				..Default::default()
-			})
-			.await
-			.expect("test step");
+			agent_message(&db, id, "delivery = 'sent'").await;
 			run(
 				&db,
 				&format!(
-					"UPDATE support_tickets SET status = 'open' WHERE id = '{id}'; \
-					 UPDATE support_messages SET {waiting} WHERE id = {}",
-					reply.id
+					"UPDATE support_tickets SET status = '{status}', last_reply_at = \
+					 now() WHERE id = '{id}'"
 				)
 			)
 			.await;
-			let sent = send_reply(&db, &cipher, load(&db, id).await, Reply {
-				author_kind: SupportAuthorKind::Staff,
-				author_user_id: Some(staff),
-				card: None,
-				content: "Hi",
-				macro_id: None,
-				article_id: None,
-				agent_run_id: None,
-				keep_status: false,
-				offers_fix: false,
-				files_ask: None
-			})
+			let before = load(&db, id).await;
+			for actor in [Actor::Agent(Uuid::new_v4()), Actor::Staff(staff)] {
+				for change in [&waits, &asks, &fixed, &waits] {
+					let change = clean("hud", change, None).expect("test step");
+					let written =
+						write(&db, &cipher, load(&db, id).await, vec![change], actor)
+							.await
+							.expect("test step");
+					assert!(!written.reconciled.moved);
+					assert_eq!(written.reconciled.wake, None);
+				}
+			}
+			let removed = remove(&db, load(&db, id).await, "hud", staff)
+				.await
+				.expect("test step");
+			assert!(!removed.moved);
+			assert_eq!(load(&db, id).await, before);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_reply_or_ack_turn_leaves_a_ticket_that_owes_work_open() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let contact = contact(&db).await;
+		for (state, after) in [
+			("open", SupportTicketStatus::Open),
+			("waiting_release", SupportTicketStatus::Open),
+			("waiting_player", SupportTicketStatus::Pending)
+		] {
+			let replied = ticket(&db, contact, None).await;
+			let acked = ticket(&db, contact, None).await;
+			for id in [replied, acked] {
+				track(&db, id, "hud", state).await;
+			}
+			run(
+				&db,
+				&format!(
+					"UPDATE support_tickets SET status = 'open' WHERE id IN \
+					 ('{replied}', '{acked}'); INSERT INTO support_events (ticket_id, \
+					 kind, data) VALUES ('{acked}', 'status', '{{\"from\": \"pending\", \
+					 \"to\": \"open\", \"reason\": \"contact_reply\"}}')"
+				)
+			)
+			.await;
+			let draft = agent_message(&db, replied, "draft_state = 'sent'").await;
+			let sent =
+				deliver_held(&db, &cipher(), load(&db, replied).await, draft, Reply {
+					author_kind: SupportAuthorKind::Agent,
+					author_user_id: None,
+					card: None,
+					content: "Here is the fix",
+					macro_id: None,
+					article_id: None,
+					agent_run_id: None,
+					keep_status: false,
+					offers_fix: false,
+					files_ask: None
+				})
+				.await
+				.expect("test step");
+			assert_eq!(sent.ticket.status, after);
+			assert_eq!(sent.ticket.pending_since, None);
+			back_to_pending(
+				&db,
+				load(&db, acked).await,
+				(Utc::now() + TimeDelta::minutes(1)).fixed_offset()
+			)
 			.await
 			.expect("test step");
-			assert_eq!(sent.ticket.status, after);
+			assert_eq!(status(&db, acked).await, after);
+		}
+	}
+
+	#[tokio::test]
+	async fn nothing_automatic_resolves_a_ticket_that_owes_work() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let settings = SupportSettings::default();
+		let contact_id = contact(&db).await;
+		let contact = SupportContacts::find_by_id(contact_id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let incident_id = incident(&db).await;
+		let incident = SupportIncidents::find_by_id(incident_id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let resolves = Changes {
+			resolution: Some(SupportResolution::Answered),
+			status: Some(SupportTicketStatus::Resolved),
+			..Changes::default()
+		};
+		for owed in ["open", "waiting_release", "held", "draft", "none"] {
+			for path in ["no_reply", "silence", "taken_over", "rule", "fix"] {
+				let joined = (path == "fix").then_some(incident_id);
+				let id = ticket(&db, contact_id, joined).await;
+				match owed {
+					"held" => {
+						agent_message(&db, id, "delivery = 'held'").await;
+					}
+					"draft" => {
+						agent_message(
+							&db,
+							id,
+							"internal = true, draft_state = 'pending'"
+						)
+						.await;
+					}
+					"none" => {}
+					state => track(&db, id, "crash", state).await
+				}
+				if path != "fix" {
+					run(
+						&db,
+						&format!(
+							"UPDATE support_tickets SET status = 'pending' WHERE id = \
+							 '{id}'"
+						)
+					)
+					.await;
+				}
+				let before = load(&db, id).await;
+				let check = async |by: By| {
+					solve_check::resolve_with(
+						&db,
+						&cipher,
+						&contact,
+						before.clone(),
+						None,
+						Choice::Fixed,
+						by,
+						"solve_check"
+					)
+					.await
+					.expect("test step");
+				};
+				match path {
+					"no_reply" => {
+						let _ = no_reply(&db, id).await;
+					}
+					"silence" => check(By::Silence).await,
+					"taken_over" => check(By::TakenOver).await,
+					"rule" => {
+						macros::apply(
+							&db,
+							&cipher,
+							&contact,
+							before.clone(),
+							&resolves,
+							None,
+							"rule"
+						)
+						.await
+						.expect("test step");
+					}
+					_ => {
+						releases::fix_ticket(
+							&db,
+							&cipher,
+							&settings,
+							&incident,
+							None,
+							before.clone()
+						)
+						.await
+						.expect("test step");
+					}
+				}
+				let rests = match (owed, path) {
+					("none", _) => SupportTicketStatus::Resolved,
+					("open", _) => SupportTicketStatus::Open,
+					("waiting_release", "fix") => SupportTicketStatus::OnHold,
+					(_, "fix") => SupportTicketStatus::Open,
+					_ => SupportTicketStatus::Pending
+				};
+				assert_eq!(status(&db, id).await, rests, "{owed} {path}");
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn the_no_reply_sweep_skips_tickets_it_could_only_leave_alone() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let contact = contact(&db).await;
+		for (states, held, due) in [
+			(&["waiting_player"][..], false, true),
+			(&["waiting_player", "waiting_release"], false, false),
+			(&["waiting_player"], true, false),
+			(&["open", "waiting_release"], true, true)
+		] {
+			let id = ticket(&db, contact, None).await;
+			for (n, state) in states.iter().enumerate() {
+				track(&db, id, &format!("k{n}"), state).await;
+			}
+			if held {
+				agent_message(&db, id, "delivery = 'held'").await;
+			}
+			let found = SupportTickets::find_by_id(id)
+				.filter(Expr::cust(RESOLVABLE_SQL))
+				.one(&db)
+				.await
+				.expect("test step");
+			assert_eq!(found.is_some(), due, "{states:?} {held}");
 		}
 	}
 
@@ -3443,77 +2804,15 @@ mod tests {
 		)
 		.await;
 		let picked = Some((SupportResolution::Fixed, None));
-		let (closed, _) =
-			tickets::close(&db, load(&db, id).await, picked, None, "staff")
-				.await
-				.expect("test step");
+		let (closed, _) = tickets::close(&db, load(&db, id).await, picked, None, "staff")
+			.await
+			.expect("test step");
 		assert_eq!(closed.status, SupportTicketStatus::Closed);
 		assert_eq!(closed.resolution, Some(SupportResolution::Fixed));
 		assert!(closed.resolved_at.is_some());
 		let listed = of_ticket(&db, &cipher, id).await.expect("test step");
 		assert_eq!(listed[0].state, TrackedState::Done);
 		assert_eq!(listed[0].resolution, Some(SupportResolution::Fixed));
-	}
-
-	#[tokio::test]
-	async fn only_the_reply_the_ticket_waits_on_counts_as_taken_by_discord() {
-		let Some(db) = scratch().await else {
-			return;
-		};
-		let cipher = cipher();
-		let contact = contact(&db).await;
-		for (status, error, wrote, seen) in [
-			("failed", "cannot_dm", false, false),
-			("failed", "cannot_dm", true, true),
-			("failed", "resent", false, false),
-			("sent", "", false, false)
-		] {
-			let id = ticket(&db, contact, None).await;
-			let mut sent = Vec::new();
-			for (author, minutes) in [
-				(SupportAuthorKind::Agent, 3),
-				(SupportAuthorKind::Contact, if wrote { 2 } else { 4 }),
-				(SupportAuthorKind::Auto, 1)
-			] {
-				let at = Utc::now() - TimeDelta::minutes(minutes);
-				let message = messages::insert(&db, &cipher, NewMessage {
-					ticket_id: id,
-					author_kind: Some(author),
-					content: "hi",
-					created_at: Some(at.fixed_offset()),
-					..Default::default()
-				})
-				.await
-				.expect("test step");
-				sent.push(message.id);
-			}
-			let [reply, _, notice] = sent[..] else {
-				panic!("three messages");
-			};
-			run(
-				&db,
-				&format!(
-					"UPDATE support_tickets SET last_reply_at = (SELECT created_at FROM \
-					 support_messages WHERE id = {reply}) WHERE id = '{id}'; INSERT \
-					 INTO support_deliveries (id, discord_user_id, kind, payload, \
-					 message_id, ticket_id, status, last_error) VALUES \
-					 (gen_random_uuid(), 'x', 'deliver', '{{}}', {reply}, '{id}', \
-					 '{status}', NULLIF('{error}', '')), (gen_random_uuid(), 'x', \
-					 'deliver', '{{}}', {notice}, '{id}', 'sent', NULL)"
-				)
-			)
-			.await;
-			let taken = async |message: i64| {
-				tickets::discord_took(&db, id, message)
-					.await
-					.expect("test step");
-				load(&db, id).await.player_seen_at.is_some()
-			};
-			assert_eq!(taken(notice).await, seen);
-			if !wrote {
-				assert_eq!(taken(reply).await, error != "cannot_dm");
-			}
-		}
 	}
 
 	#[tokio::test]

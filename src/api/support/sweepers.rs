@@ -5,6 +5,7 @@ use entities::{
 	github_webhook_deliveries,
 	prelude::*,
 	sea_orm_active_enums::{
+		SupportAuthorKind,
 		SupportChoiceOutcome,
 		SupportDeliveryStatus,
 		SupportResolution,
@@ -40,7 +41,7 @@ use sea_orm::{
 	Set,
 	Statement,
 	TransactionTrait,
-	sea_query::{Expr, LockBehavior, LockType, SelectStatement, SimpleExpr}
+	sea_query::{Expr, LockBehavior, LockType, SelectStatement}
 };
 use serde_json::json;
 use tokio::time::MissedTickBehavior;
@@ -100,17 +101,26 @@ const PENDING_PURGES_SQL: &str =
 const DAY_SECS: u64 = 24 * 60 * 60;
 const POINTER_REPLY_DAYS: u32 = 14;
 
-/// When the player's turn to answer began: our last reply, the move to `pending`
-/// or the moment they saw the reply, whichever is latest.
-const WAITING_SINCE_SQL: &str = concat!(
-	"GREATEST(support_tickets.pending_since, (SELECT max(e.created_at) ",
-	"FROM support_events e WHERE e.ticket_id = support_tickets.id ",
-	"AND e.kind = 'status' AND e.data->>'to' = 'pending'), ",
+const REPLY_AT_SQL: &str = concat!(
 	"COALESCE(support_tickets.last_reply_at, (SELECT max(m.created_at) ",
 	"FROM support_messages m WHERE m.ticket_id = support_tickets.id ",
 	"AND m.author_kind IN ('staff', 'agent') AND NOT m.internal ",
 	"AND m.delivery = 'sent' AND (m.draft_state IS NULL OR m.draft_state = 'sent')), ",
-	"support_tickets.updated_at))"
+	"support_tickets.updated_at) <= $1"
+);
+/// Leaves out tickets that can't resolve and wouldn't reopen either, so they
+/// don't fill every batch: a release wait or an unsent agent reply keeps them,
+/// and no issue is `open`.
+pub(super) const RESOLVABLE_SQL: &str = concat!(
+	"(EXISTS (SELECT 1 FROM support_tracked_issues i ",
+	"WHERE i.ticket_id = support_tickets.id AND i.state = 'open') ",
+	"OR NOT (EXISTS (SELECT 1 FROM support_tracked_issues i ",
+	"WHERE i.ticket_id = support_tickets.id AND i.state = 'waiting_release') ",
+	"OR (support_tickets.assignment = 'agent' AND EXISTS (SELECT 1 ",
+	"FROM support_messages m WHERE m.ticket_id = support_tickets.id ",
+	"AND m.author_kind = 'agent' AND m.deleted_at IS NULL ",
+	"AND (m.delivery = 'held' OR (m.draft_state = 'pending' ",
+	"AND m.delivery <> 'dropped'))))))"
 );
 const ASKED_SQL: &str = "support_tickets.solve_check->>'asked_at' IS NOT NULL";
 const UNASKED_SQL: &str = concat!(
@@ -209,13 +219,13 @@ fn pending_step(
 	clocks: &SupportClockSettings,
 	pending_since: Option<DateTime<Utc>>,
 	reminded: bool,
-	waiting_since: DateTime<Utc>
+	replied_at: DateTime<Utc>
 ) -> Option<PendingStep> {
 	let passed = |since: DateTime<Utc>, secs: u64| since <= before(now, secs);
 	match pending_since {
 		Some(since) if passed(since, clocks.pending_resolve_secs) =>
 			Some(PendingStep::NoReply),
-		_ if passed(waiting_since, clocks.pending_hard_limit_secs) =>
+		_ if passed(replied_at, clocks.pending_hard_limit_secs) =>
 			Some(PendingStep::HardLimit),
 		Some(since) if !reminded && passed(since, clocks.pending_reminder_secs) =>
 			Some(PendingStep::Remind),
@@ -407,6 +417,7 @@ fn greeting_held(cutoff: DateTime<FixedOffset>) -> Condition {
 		.add(support_tickets::Column::Status.eq(SupportTicketStatus::Pending))
 		.add(support_tickets::Column::SolveCheck.is_null())
 		.add(support_tickets::Column::GreetingHoldAt.lte(cutoff))
+		.add(Expr::cust(RESOLVABLE_SQL))
 }
 
 async fn sweep_greetings(state: &ApiState) -> SupportResult<bool> {
@@ -474,6 +485,9 @@ async fn sweep_reply_clocks(state: &ApiState) -> SupportResult<bool> {
 
 async fn reply_clock_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	let db = &state.database;
+	let Some(ticket) = tickets::by_id(db, id).await? else {
+		return Ok(false);
+	};
 	let Some(reply_id) = realtime::latest_reply_id(db, id).await? else {
 		return Ok(false);
 	};
@@ -483,7 +497,7 @@ async fn reply_clock_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		.await?
 		> 0;
 	if !on_discord {
-		tickets::player_saw(db, id, reply_id).await?;
+		tickets::start_pending_clock(db, &ticket).await?;
 	}
 	Ok(false)
 }
@@ -499,10 +513,21 @@ async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
 	let settings = state.settings.get();
 	let clocks = &settings.support.clocks;
 	let now = Utc::now();
-	let due = Condition::any()
+	let resolve = Condition::any()
 		.add(
 			support_tickets::Column::PendingSince
 				.lte(before(now, clocks.pending_resolve_secs).fixed_offset())
+		)
+		.add(Expr::cust_with_values(REPLY_AT_SQL, [before(
+			now,
+			clocks.pending_hard_limit_secs
+		)
+		.fixed_offset()]));
+	let due = Condition::any()
+		.add(
+			Condition::all()
+				.add(resolve)
+				.add(Expr::cust(RESOLVABLE_SQL))
 		)
 		.add(
 			Condition::all()
@@ -511,11 +536,7 @@ async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
 					support_tickets::Column::PendingSince
 						.lte(before(now, clocks.pending_reminder_secs).fixed_offset())
 				)
-		)
-		.add(waiting_since_before(before(
-			now,
-			clocks.pending_hard_limit_secs
-		)));
+		);
 	let ids = ticket_ids(
 		&state.database,
 		waiting_on_contact().add(due),
@@ -525,24 +546,26 @@ async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
 	Ok(each_ticket(ids, "pending clocks", |id| pending_one(state, id)).await)
 }
 
-fn waiting_since_before(at: DateTime<Utc>) -> SimpleExpr {
-	Expr::cust_with_values(format!("{WAITING_SINCE_SQL} <= $1"), [at.fixed_offset()])
-}
-
-pub(super) async fn waiting_since(
+async fn replied_at(
 	db: &impl ConnectionTrait,
-	ticket_id: Uuid
+	ticket: &support_tickets::Model
 ) -> Result<DateTime<Utc>, DbErr> {
-	db.query_one(Statement::from_sql_and_values(
-		DbBackend::Postgres,
-		format!(
-			"SELECT {WAITING_SINCE_SQL} AS since FROM support_tickets WHERE id = $1"
-		),
-		[ticket_id.into()]
-	))
-	.await?
-	.ok_or_else(|| DbErr::RecordNotFound("support ticket".to_owned()))?
-	.try_get("", "since")
+	if let Some(at) = ticket.last_reply_at {
+		return Ok(at.with_timezone(&Utc));
+	}
+	let latest = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(
+			support_messages::Column::AuthorKind
+				.is_in([SupportAuthorKind::Staff, SupportAuthorKind::Agent])
+		)
+		.filter(messages::player_visible())
+		.order_by_desc(support_messages::Column::CreatedAt)
+		.one(db)
+		.await?;
+	Ok(latest
+		.map_or(ticket.updated_at, |message| message.created_at)
+		.with_timezone(&Utc))
 }
 
 async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
@@ -553,13 +576,13 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		return Ok(false);
 	};
 	let now = Utc::now();
-	let waiting_since = waiting_since(&txn, ticket.id).await?;
+	let replied = replied_at(&txn, &ticket).await?;
 	let Some(step) = pending_step(
 		now,
 		&settings.support.clocks,
 		ticket.pending_since.map(|at| at.with_timezone(&Utc)),
 		ticket.reminded_at.is_some(),
-		waiting_since
+		replied
 	) else {
 		return Ok(false);
 	};
@@ -651,7 +674,7 @@ fn solve_step(
 	clocks: &SupportClockSettings,
 	check: &Check,
 	pending_since: Option<DateTime<Utc>>,
-	waiting_since: DateTime<Utc>,
+	replied_at: DateTime<Utc>,
 	watchdog: Option<DateTime<Utc>>
 ) -> Option<SolveStep> {
 	let Some(asked_at) = check.asked_at else {
@@ -662,11 +685,11 @@ fn solve_step(
 		};
 	};
 	let passed = |since: DateTime<Utc>, secs: u64| since <= before(now, secs);
-	let waiting_since = waiting_since.max(asked_at.with_timezone(&Utc));
+	let replied_at = replied_at.max(asked_at.with_timezone(&Utc));
 	match pending_since {
 		Some(since) if passed(since, clocks.pending_resolve_secs) =>
 			Some(SolveStep::Timeout),
-		_ if passed(waiting_since, clocks.pending_hard_limit_secs) =>
+		_ if passed(replied_at, clocks.pending_hard_limit_secs) =>
 			Some(SolveStep::HardLimit),
 		_ => None
 	}
@@ -704,10 +727,11 @@ async fn sweep_solve_checks(state: &ApiState) -> SupportResult<bool> {
 		.add(
 			Condition::all()
 				.add(asked)
-				.add(waiting_since_before(before(
+				.add(Expr::cust_with_values(REPLY_AT_SQL, [before(
 					now,
 					clocks.pending_hard_limit_secs
-				)))
+				)
+				.fixed_offset()]))
 		);
 	if let Some(cutoff) = watchdog_cutoff(now, &settings.support_agent) {
 		due = due.add(Expr::cust_with_values(UNASKED_SQL, [cutoff.fixed_offset()]));
@@ -732,13 +756,13 @@ async fn solve_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		return Ok(false);
 	};
 	let now = Utc::now();
-	let waiting_since = waiting_since(&txn, ticket.id).await?;
+	let replied = replied_at(&txn, &ticket).await?;
 	let Some(step) = solve_step(
 		now,
 		&settings.support.clocks,
 		&check,
 		ticket.pending_since.map(|at| at.with_timezone(&Utc)),
-		waiting_since,
+		replied,
 		watchdog_cutoff(now, &settings.support_agent)
 	) else {
 		return Ok(false);
@@ -887,7 +911,8 @@ async fn close_one(
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
 	};
-	let (closed, orphans) = tickets::close(&txn, ticket, None, None, "auto_close").await?;
+	let (closed, orphans) =
+		tickets::close(&txn, ticket, None, None, "auto_close").await?;
 	let line = messages::system_line(&txn, cipher, closed.id, copy::CLOSED_LINE).await?;
 	let enqueued = !orphans.is_empty();
 	let context = Context {

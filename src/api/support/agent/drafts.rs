@@ -60,7 +60,6 @@ use crate::{
 					open_approvals
 				},
 				requests,
-				tracked,
 				triage::{Triage, triage},
 				turns::{data_loss_after_delivery, live, lock_ticket},
 				update
@@ -74,7 +73,6 @@ use crate::{
 			player::{announce_messages, announce_ticket},
 			requests as ticket_requests,
 			settings::AgentMode,
-			snooze,
 			staff::{
 				access::{ManageGate, StaffGate},
 				replies::{Reply, SentReply, after_reply, deliver_held}
@@ -240,7 +238,6 @@ pub(super) struct Delivered {
 	escalations: Vec<Escalated>,
 	handed: Option<Outcome>,
 	moved: bool,
-	rested: bool,
 	actions: usize
 }
 
@@ -381,7 +378,6 @@ pub(super) async fn deliver(
 	}
 	let moved =
 		ticket.category != category_before || ticket.project_ids != projects_before;
-	let (ticket, rested) = tracked::after_delivery(db, ticket).await?;
 	Ok(Delivered {
 		sent,
 		ticket,
@@ -393,7 +389,6 @@ pub(super) async fn deliver(
 		escalations,
 		handed,
 		moved,
-		rested,
 		actions: actions.len()
 	})
 }
@@ -420,7 +415,6 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 		escalations,
 		handed,
 		moved,
-		rested,
 		..
 	} = delivered;
 	ticket_requests::announce_in_game(state, &ticket, &requested).await;
@@ -444,7 +438,6 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 	if let Some(outcome) = &handed {
 		handoff::after(state, outcome).await;
 	}
-	snooze::wake_after(state, &ticket, None, rested).await;
 	if moved {
 		fanout::release_if_off(state, ticket.id).await;
 	}

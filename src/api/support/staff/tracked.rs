@@ -42,9 +42,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 closing a ticket marks its unfinished issues `done` with the ticket's \
 			 resolution (`wont_fix` when it has none). An `open` issue wakes the agent \
 			 with `tracked_open`, and reopens a `pending` or `on_hold` ticket (an \
-			 `on_hold` one unless it's in an incident). Ending the release wait a \
-			 ticket was on hold for reopens it too. Answers the ticket's full \
-			 list. Requires `MANAGE_SUPPORT`."
+			 `on_hold` one unless it's in an incident). Any other change leaves the \
+			 ticket's status alone, also when it ends the release wait the ticket was \
+			 on hold for. Answers the ticket's full list. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -86,9 +86,9 @@ pub(super) fn delete_doc(op: TransformOperation) -> TransformOperation {
 	op.id("deleteSupportTrackedIssue")
 		.summary("Delete one tracked issue")
 		.description(
-			"`404` when the ticket has no such key. A ticket that was on hold only for \
-			 this issue's release reopens, and the agent wakes with `tracked_open`. \
-			 Requires `MANAGE_SUPPORT`."
+			"`404` when the ticket has no such key. The ticket's status doesn't change, \
+			 also when it was on hold only for this issue's release. Requires \
+			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }

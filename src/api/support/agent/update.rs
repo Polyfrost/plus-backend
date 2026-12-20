@@ -175,22 +175,25 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"`priority` can only be raised. `status` is `pending`, `on_hold` or \
 			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, every \
-			 unfinished tracked issue waiting on a release, or puts back a ticket the Solved check took \
-			 off hold. With tracked issues (`support_agent_issues`), `resolved` needs \
-			 every one `done` and `on_hold` needs none `open` (`422 issues_open` names \
-			 them). `resolved` needs a `resolution`: `fixed`, `answered`, `user_error`, \
-			 `third_party_mod` (with `resolution_detail`), `player_setup`, \
-			 `self_resolved`, `bug_filed` (with a filed linked issue), and \
-			 `not_support`, `unsupported` or `wont_fix` only after a reply that used a \
-			 macro setting them (or `wont_fix` when a linked issue closed as not \
-			 planned). A ticket tagged `workaround` resolves only as `bug_filed` (`422 \
-			 workaround`). `self_resolved` needs a player message this turn covers \
-			 (`422 not_confirmed`). `agent_notes` is at most 40 lines. While gathering \
-			 info only `agent_notes` is allowed (`409 gathering_only`). On a ticket a \
-			 person owns, a Solved check may only resolve it or put it back on hold, \
-			 with `agent_notes` (`409 not_agent_owned` otherwise). In shadow and draft \
-			 modes the other fields wait with the turn's draft, and `409 reply_first` \
-			 until the turn has one. An update that gives an uncategorised ticket its \
+			 unfinished tracked issue waiting on a release, or puts back a ticket the \
+			 Solved check took off hold. With tracked issues (`support_agent_issues`), \
+			 `resolved` needs every one `done`, and `on_hold` and `pending` need none \
+			 `open` (`422 issues_open` names them). `pending` is also refused while \
+			 every unfinished one waits on a release (`422 issues_waiting_release`: use \
+			 `on_hold`). Tracked issues never set either one themselves. `resolved` \
+			 needs a `resolution`: `fixed`, `answered`, `user_error`, `third_party_mod` \
+			 (with `resolution_detail`), `player_setup`, `self_resolved`, `bug_filed` \
+			 (with a filed linked issue), and `not_support`, `unsupported` or \
+			 `wont_fix` only after a reply that used a macro setting them (or \
+			 `wont_fix` when a linked issue closed as not planned). A ticket tagged \
+			 `workaround` resolves only as `bug_filed` (`422 workaround`). \
+			 `self_resolved` needs a player message this turn covers (`422 \
+			 not_confirmed`). `agent_notes` is at most 40 lines. While gathering info \
+			 only `agent_notes` is allowed (`409 gathering_only`). On a ticket a person \
+			 owns, a Solved check may only resolve it or put it back on hold, with \
+			 `agent_notes` (`409 not_agent_owned` otherwise). In shadow and draft modes \
+			 the other fields wait with the turn's draft, and `409 reply_first` until \
+			 the turn has one. An update that gives an uncategorised ticket its \
 			 category doesn't wait, unless it also changes the status or a snooze. In \
 			 `send` mode, when the turn's reply is held for link approval, the other \
 			 fields wait with it and apply once it goes out (`waiting: link_approval`); \
@@ -417,8 +420,8 @@ fn tracked_gate(
 				"issues_open",
 				format!(
 					"Tracked issues are still open: {}. An open issue keeps the ticket \
-					 open: answer it, or set it waiting_player or waiting_release, before \
-					 setting the ticket pending",
+					 open: answer it, or set it waiting_player or waiting_release, \
+					 before setting the ticket pending",
 					tracked.open.join(", ")
 				)
 			));
@@ -564,12 +567,10 @@ async fn move_status(
 	if from == to {
 		return Ok(ticket);
 	}
-	let now = Utc::now().fixed_offset();
-	let pending_since = tickets::pending_clock(&ticket, to, now);
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	active.status = Set(to);
-	active.updated_at = Set(now);
-	active.pending_since = Set(pending_since);
+	active.updated_at = Set(Utc::now().fixed_offset());
+	active.pending_since = Set(None);
 	active.reminded_at = Set(None);
 	active.greeting_hold_at = Set(None);
 	let moved = active.update(db).await?;
@@ -1128,8 +1129,7 @@ mod tests {
 				.map(|key| (*key).to_owned())
 				.collect(),
 			release_wait: !waiting.is_empty(),
-			release_only: open.is_empty() && !waiting.is_empty(),
-			reply_waits: false
+			release_only: open.is_empty() && !waiting.is_empty()
 		}
 	}
 
@@ -1278,8 +1278,8 @@ mod tests {
 		db.execute_unprepared(&format!(
 			"INSERT INTO support_macros (id, name, body, actions) VALUES ('{found}', \
 			 '{found}', 'b', '{{\"resolution\":\"answered\"}}'); UPDATE \
-			 support_messages SET macro_id = '{found}', delivery = 'sent', draft_state = \
-			 'sent', created_at = now() + interval '1 minute' WHERE id = {}",
+			 support_messages SET macro_id = '{found}', delivery = 'sent', draft_state \
+			 = 'sent', created_at = now() + interval '1 minute' WHERE id = {}",
 			reply.id
 		))
 		.await
@@ -1422,5 +1422,57 @@ mod tests {
 		let applied = resolve(bug_filed).await.expect("test step");
 		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
 		assert_eq!(applied.ticket.resolution, Some(bug_filed));
+	}
+
+	#[tokio::test]
+	async fn pending_waits_for_the_checklist_and_on_hold_takes_release_waits() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let cipher = cipher();
+		let release = "'waiting_release', '{\"project_id\": \
+		               \"00000000-0000-0000-0000-000000000000\", \"version\": \"1\"}'";
+		let asks = "'waiting_player', NULL";
+		let pending = SupportTicketStatus::Pending;
+		let on_hold = SupportTicketStatus::OnHold;
+		for (issues, to, refused) in [
+			(&["'open', NULL", asks][..], pending, Some("issues_open")),
+			(&["'open', NULL"], on_hold, Some("issues_open")),
+			(&[release], pending, Some("issues_waiting_release")),
+			(&[release], on_hold, None),
+			(&[release, asks], pending, None),
+			(&[asks], pending, None),
+			(&[asks], on_hold, Some("invalid"))
+		] {
+			let mut ticket = new_ticket(&db, AGENT).await;
+			db.execute_unprepared(&format!(
+				"UPDATE support_tickets SET status = 'open' WHERE id = '{}'",
+				ticket.id
+			))
+			.await
+			.expect("test step");
+			ticket.status = SupportTicketStatus::Open;
+			for (n, issue) in issues.iter().enumerate() {
+				db.execute_unprepared(&format!(
+					"INSERT INTO support_tracked_issues (ticket_id, key, state, \
+					 snooze_release) VALUES ('{}', 'k{n}', {issue})",
+					ticket.id
+				))
+				.await
+				.expect("test step");
+			}
+			let fields = Fields {
+				status: Some(to),
+				..Fields::default()
+			};
+			let applied = apply(&db, &cipher, &settings, ticket, fields, None).await;
+			match refused {
+				Some(expected) => {
+					assert_eq!(code(applied.err().expect("refused")), expected);
+				}
+				None => assert_eq!(applied.expect("test step").ticket.status, to)
+			}
+		}
 	}
 }

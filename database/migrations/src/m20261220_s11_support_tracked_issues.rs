@@ -25,21 +25,10 @@ const UP: &[&str] = &[
 		CHECK (resolution_detail IS NULL OR state = 'done')
 	)",
 	"CREATE INDEX support_tracked_issues_release ON support_tracked_issues \
-	 ((snooze_release->>'project_id')) WHERE snooze_release IS NOT NULL",
-	"ALTER TABLE support_tickets ADD COLUMN player_seen_at timestamptz",
-	// Whether the player saw our last reply is decided by comparing its send time
-	// with `last_reply_at`, so the two have to be equal.
-	"UPDATE support_tickets t SET last_reply_at = m.sent_at FROM (SELECT ticket_id, \
-	 max(created_at) AS sent_at FROM support_messages WHERE author_kind IN ('staff', \
-	 'agent') AND NOT internal AND deleted_at IS NULL AND delivery = 'sent' GROUP BY \
-	 ticket_id) m WHERE m.ticket_id = t.id AND t.last_reply_at > m.sent_at AND t.status \
-	 NOT IN ('resolved', 'closed')"
+	 ((snooze_release->>'project_id')) WHERE snooze_release IS NOT NULL"
 ];
 
-const DOWN: &[&str] = &[
-	"ALTER TABLE support_tickets DROP COLUMN IF EXISTS player_seen_at",
-	"DROP TABLE IF EXISTS support_tracked_issues"
-];
+const DOWN: &[&str] = &["DROP TABLE IF EXISTS support_tracked_issues"];
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {

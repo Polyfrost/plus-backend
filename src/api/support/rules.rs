@@ -1126,12 +1126,7 @@ async fn act(
 		{
 			if realtime::client_connected(state, user.minecraft_uuid).await
 				&& let Err(error) =
-					tickets::player_saw(
-						&state.database,
-						applied.ticket.id,
-						sent.message.id
-					)
-					.await
+					tickets::start_pending_clock(&state.database, &applied.ticket).await
 			{
 				tracing::warn!(error = %error, "couldn't start a support reply clock");
 			}

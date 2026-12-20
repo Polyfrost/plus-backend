@@ -164,7 +164,7 @@ pub(super) async fn end_tracked(
 	let note = messages::insert(db, cipher, NewMessage {
 		ticket_id: done.ticket.id,
 		author_kind: Some(SupportAuthorKind::System),
-		content: &copy::tracked_release_reached(key, version, done.reopened()),
+		content: &copy::tracked_release_reached(key, version, done.moved),
 		internal: true,
 		to_agent: true,
 		..Default::default()
@@ -229,8 +229,8 @@ pub(super) async fn after_end(state: &ApiState, ended: &Ended) {
 }
 
 /// Wakes the agent with `wake` and, when the ticket's status moved, shows the
-/// player. Every move or wake decided for a snooze or a tracked issue goes through
-/// here after commit.
+/// player. Every reopen or wake decided for a snooze or a tracked issue goes
+/// through here after commit.
 pub(in crate::api) async fn wake_after(
 	state: &ApiState,
 	ticket: &support_tickets::Model,

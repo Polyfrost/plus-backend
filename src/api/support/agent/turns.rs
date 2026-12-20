@@ -84,7 +84,6 @@ use crate::{
 			requests as ticket_requests,
 			screening::{self, SCREENED},
 			settings::SupportAgentSettings,
-			snooze,
 			solve_check::{self, By, Choice, Solved},
 			tickets
 		},
@@ -494,7 +493,9 @@ async fn over_caps(
 			.await?
 			.map_or(given, |reopened| reopened.max(given));
 		let paused = paused_ownership(db, ticket.id, since).await?;
-		if now.fixed_offset() - since - paused > TimeDelta::days(i64::from(caps.ownership_days)) {
+		if now.fixed_offset() - since - paused
+			> TimeDelta::days(i64::from(caps.ownership_days))
+		{
 			return Ok(Some("cap"));
 		}
 	}
@@ -698,7 +699,7 @@ async fn data_loss_answered(
 	Ok(data_loss_state(db, ticket_id).await? == Some(true))
 }
 
-async fn back_to_pending(
+pub(super) async fn back_to_pending(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	started_at: DateTime<FixedOffset>
@@ -1332,12 +1333,6 @@ pub(super) async fn end(
 		} else {
 			None
 		};
-		let settled = if handed.is_none() {
-			let ticket = lock_ticket(&txn, path.id).await?;
-			tracked::after_turn(&txn, ticket).await?
-		} else {
-			None
-		};
 		txn.commit().await?;
 		if let Some(ticket) = ended {
 			state.support_runtime.staff_events().ticket_updated(&ticket);
@@ -1353,11 +1348,6 @@ pub(super) async fn end(
 			{
 				announce_ticket(&state, &user, ticket).await;
 			}
-		}
-		// The last change in the transaction, so clients end on its state.
-		if let Some(settled) = &settled {
-			state.support_runtime.staff_events().ticket_updated(&settled.ticket);
-			snooze::wake_after(&state, &settled.ticket, None, settled.moved).await;
 		}
 	}
 	if failed {

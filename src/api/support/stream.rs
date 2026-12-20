@@ -22,8 +22,10 @@ use entities::{
 	sea_orm_active_enums::{
 		SupportAttachmentKind,
 		SupportAttachmentStorage,
+		SupportAuthorKind,
 		SupportDeliveryKind,
-		SupportDeliveryStatus
+		SupportDeliveryStatus,
+		SupportTicketStatus
 	},
 	support_attachments,
 	support_deliveries,
@@ -40,6 +42,7 @@ use sea_orm::{
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
+	QueryOrder,
 	QuerySelect,
 	Set,
 	Statement,
@@ -74,8 +77,7 @@ use crate::{
 			panel,
 			rules,
 			staff::replies::MESSAGE_DELETED,
-			switcher,
-			tickets
+			switcher
 		}
 	},
 	utils::encryption::MessageCipher
@@ -795,7 +797,43 @@ async fn sent(
 				}
 			}
 			if let (Some(ticket_id), Some(message_id)) = (ticket_id, message_id) {
-				tickets::discord_took(&txn, ticket_id, message_id).await?;
+				let pieces_left = SupportDeliveries::find()
+					.filter(support_deliveries::Column::MessageId.eq(message_id))
+					.filter(
+						support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver)
+					)
+					.filter(
+						support_deliveries::Column::Status
+							.eq(SupportDeliveryStatus::Pending)
+					)
+					.count(&txn)
+					.await?;
+				let latest_reply = SupportMessages::find()
+					.filter(support_messages::Column::TicketId.eq(ticket_id))
+					.filter(support_messages::Column::Internal.eq(false))
+					.filter(support_messages::Column::DeletedAt.is_null())
+					.filter(support_messages::Column::AuthorKind.is_in([
+						SupportAuthorKind::Staff,
+						SupportAuthorKind::Agent,
+						SupportAuthorKind::Auto
+					]))
+					.order_by_desc(support_messages::Column::Id)
+					.one(&txn)
+					.await?;
+				if pieces_left == 0
+					&& latest_reply.is_some_and(|reply| reply.id == message_id)
+				{
+					SupportTickets::update_many()
+						.col_expr(support_tickets::Column::PendingSince, Expr::value(now))
+						.filter(support_tickets::Column::Id.eq(ticket_id))
+						.filter(
+							support_tickets::Column::Status
+								.eq(SupportTicketStatus::Pending)
+						)
+						.filter(support_tickets::Column::PendingSince.is_null())
+						.exec(&txn)
+						.await?;
+				}
 			}
 		}
 		SupportDeliveryKind::Refresh => {

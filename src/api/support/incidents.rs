@@ -372,11 +372,7 @@ pub(in crate::api) async fn leave(
 	by: &str
 ) -> SupportResult<tracked::Reconciled> {
 	let Some(incident_id) = ticket.incident_id else {
-		return Ok(tracked::Reconciled {
-			ticket,
-			moved: false,
-			wake: None
-		});
+		return Ok(tracked::Reconciled::unchanged(ticket));
 	};
 	let now = Utc::now().fixed_offset();
 	let unowned = ticket.assignment.is_none();
@@ -449,10 +445,9 @@ pub(in crate::api) async fn after_join(state: &ApiState, joined: &Joined) {
 		runtime.stream().wake();
 	}
 	runtime.staff_events().ticket_updated(&joined.ticket);
-	runtime.staff_events().messages(
-		&joined.ticket,
-		joined.released.iter().chain(&joined.message)
-	);
+	runtime
+		.staff_events()
+		.messages(&joined.ticket, joined.released.iter().chain(&joined.message));
 	rules::spawn_for_rows(state, joined.ticket.id, &joined.released);
 	runtime
 		.agent_events()
