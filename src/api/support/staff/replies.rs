@@ -51,7 +51,6 @@ use crate::{
 			copy,
 			deliveries,
 			discord::{self, Say},
-			encrypted::open_delivery_components,
 			escalation,
 			events,
 			held,
@@ -242,15 +241,12 @@ async fn deliver_reply(
 	};
 	let card = Card {
 		lines: agent,
+		files_ask: reply.files_ask.clone(),
 		..card
 	};
 	let discord_delivery = match discord::route(db, &ticket, &contact).await? {
 		Some(route) => {
 			let text = if disclose { reply.content } else { content.as_str() };
-			let text = match &reply.files_ask {
-				Some(ask) => format!("{}\n\n{ask}", text.trim_end()),
-				None => text.to_owned()
-			};
 			let components = solved_buttons(&ticket, &message);
 			let solved = components.as_array().is_some_and(|rows| !rows.is_empty());
 			let mut extra = json!({});
@@ -260,7 +256,7 @@ async fn deliver_reply(
 				components,
 				card,
 				extra,
-				..Say::text(Some(ticket.id), &text)
+				..Say::text(Some(ticket.id), text)
 			})
 			.await?;
 			if solved {
@@ -637,7 +633,11 @@ pub(super) fn edit_doc(op: TransformOperation) -> TransformOperation {
 			"Your own replies and notes can be edited at any time; others' need \
 			 `ADMINISTRATOR`. The edit is pushed to Discord and in game; if Discord \
 			 can't be updated, the ticket gets a `discord_update_failed` event. A reply \
-			 still waiting to go out on Discord goes out with the new text."
+			 still waiting to go out on Discord goes out with the new text. `409 \
+			 partly_sent` while only some of a reply's Discord messages have arrived, \
+			 or when it was sent again after that: wait for the rest, or delete it. \
+			 `422 too_long` when the new text doesn't fit the Discord messages the \
+			 reply has."
 		)
 		.tag("support")
 }
@@ -691,26 +691,15 @@ fn may_change(
 	}
 }
 
-fn live_components(payload: &Value) -> Value {
-	if payload.get(discord::SOLVED_BUTTONS) == Some(&json!(false)) {
+fn live_components(delivery: &support_deliveries::Model) -> Value {
+	if delivery.payload.get(discord::SOLVED_BUTTONS) == Some(&json!(false)) {
 		return json!([]);
 	}
-	payload
+	delivery
+		.payload
 		.get("components")
 		.cloned()
 		.unwrap_or_else(|| json!([]))
-}
-
-fn solved_components(row: &support_deliveries::Model) -> Option<Value> {
-	(row.payload.get(discord::SOLVED_BUTTONS) == Some(&json!(true)))
-		.then(|| live_components(&row.payload))
-}
-
-fn place_solved_buttons(payload: &mut Value, buttons: Option<&Value>, last: bool) {
-	if let Some(buttons) = buttons {
-		payload["components"] = if last { buttons.clone() } else { json!([]) };
-		payload[discord::SOLVED_BUTTONS] = json!(last);
-	}
 }
 
 fn discord_text(
@@ -762,21 +751,15 @@ async fn drop_delivery(
 		SupportDeliveries::delete_by_id(row.id).exec(db).await?;
 		return Ok(());
 	}
+	let mut payload = row.payload.clone();
+	payload[discord::RESEND] = json!(false);
 	let mut active: support_deliveries::ActiveModel = row.into();
+	active.payload = Set(payload);
 	active.status = Set(SupportDeliveryStatus::Failed);
 	active.last_error = Set(Some(MESSAGE_DELETED.to_owned()));
 	active.acked_at = Set(Some(Utc::now().fixed_offset()));
 	active.update(db).await?;
 	Ok(())
-}
-
-/// Which pieces go when a message needs fewer of them. Files and most buttons
-/// can't move to another piece, so the ones without any go first.
-fn spare_pieces(bare: &[bool], spare: usize) -> Vec<usize> {
-	let mut order: Vec<usize> = (0..bare.len()).collect();
-	order.sort_by_key(|&index| !bare[index]);
-	order.truncate(spare);
-	order
 }
 
 async fn push_discord_change(
@@ -790,7 +773,7 @@ async fn push_discord_change(
 	if message.internal {
 		return Ok(());
 	}
-	let rows = SupportDeliveries::find()
+	let mut rows = SupportDeliveries::find()
 		.filter(support_deliveries::Column::MessageId.eq(message.id))
 		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
 		.filter(
@@ -818,41 +801,53 @@ async fn push_discord_change(
 	let Some(last) = rows.last() else {
 		return Ok(());
 	};
+	let mut card = Card::from_value(last.payload.get(CARD));
+	// After a resend the same piece can be there twice, around newer messages.
+	let whole = rows.iter().enumerate().all(|(index, row)| {
+		row.status == last.status
+			&& Card::from_value(row.payload.get(CARD)).part == index
+	});
+	if !whole {
+		return Err(SupportError::conflict(
+			"partly_sent",
+			"This reply only partly reached the player, or was sent again. If it's \
+			 still going out, try again in a few seconds. Otherwise delete it and send \
+			 a new one"
+		));
+	}
 	let text = discord_text(cipher, last, before, after)?;
 	let sealed = cipher.encrypt(&text);
-	let card = Card::from_value(last.payload.get(CARD));
-	let discord_user_id = last.discord_user_id.clone();
-	let parts = if card.plain { card.parts(&text) } else { 1 };
-	let (missed, live): (Vec<_>, Vec<_>) = rows
-		.into_iter()
-		.partition(|row| row.status == SupportDeliveryStatus::Failed);
-	let mut buttons = live.iter().find_map(solved_components);
-	for row in missed {
-		// The pieces that are left show the whole edited text between them.
-		if !live.is_empty() && Card::from_value(row.payload.get(CARD)).files.is_empty() {
-			buttons = buttons.or_else(|| solved_components(&row));
-			drop_delivery(db, message, row).await?;
-			continue;
+	let shown = rows.len();
+	let mut parts = if card.plain { card.parts(&text) } else { 1 };
+	if parts > shown {
+		card.lines = false;
+		parts = card.parts(&text);
+		// A new message would land below whatever was said since.
+		if parts > 1 {
+			return Err(SupportError::unprocessable(
+				"too_long",
+				"This text is too long for the Discord messages it's shown in. Shorten \
+				 it, or delete the reply and send a new one"
+			));
 		}
-		let mut payload = row.payload.clone();
-		payload["content"] = json!(sealed);
-		let mut active: support_deliveries::ActiveModel = row.into();
-		active.payload = Set(payload);
-		active.update(db).await?;
 	}
-	let shown = live.len();
-	let bare = live
-		.iter()
-		.map(|row| {
-			let rows =
-				open_delivery_components(cipher, Some(&live_components(&row.payload)))?;
-			Ok(rows.as_array().is_none_or(Vec::is_empty)
-				&& Card::from_value(row.payload.get(CARD)).files.is_empty())
-		})
-		.collect::<SupportResult<Vec<bool>>>()?;
-	let spare = spare_pieces(&bare, shown.saturating_sub(parts));
+	// The player may have answered an early piece, so those keep their place.
+	// Files can't move to another message, so the piece that has them stays too.
+	let spare = if card.files.is_empty() {
+		parts..shown
+	} else {
+		parts.max(2).min(shown) - 1..shown - 1
+	};
+	if parts < shown && card.files.is_empty() {
+		let last = rows[shown - 1].payload.clone();
+		for key in ["components", discord::SOLVED_BUTTONS, discord::RESEND] {
+			if let Some(value) = last.get(key) {
+				rows[parts - 1].payload[key] = value.clone();
+			}
+		}
+	}
 	let mut kept = 0..;
-	for (index, row) in live.into_iter().enumerate() {
+	for (index, row) in rows.into_iter().enumerate() {
 		if spare.contains(&index) {
 			drop_delivery(db, message, row).await?;
 			continue;
@@ -865,7 +860,6 @@ async fn push_discord_change(
 		let mut payload = row.payload.clone();
 		payload["content"] = json!(sealed);
 		payload[CARD] = piece.to_value();
-		place_solved_buttons(&mut payload, buttons.as_ref(), piece.part + 1 == parts);
 		if row.status == SupportDeliveryStatus::Sent
 			&& let Some(discord_message_id) = discord::sent_as(&row, message)
 		{
@@ -876,7 +870,7 @@ async fn push_discord_change(
 				json!({
 					"discord_message_id": discord_message_id,
 					"content": sealed,
-					"components": live_components(&payload),
+					"components": live_components(&row),
 					"card": payload[CARD],
 				}),
 				Some(message.ticket_id),
@@ -887,28 +881,6 @@ async fn push_discord_change(
 		let mut active: support_deliveries::ActiveModel = row.into();
 		active.payload = Set(payload);
 		active.update(db).await?;
-	}
-	if shown == 0 {
-		return Ok(());
-	}
-	for part in shown..parts {
-		let piece = Card {
-			part,
-			files: Vec::new(),
-			..card.clone()
-		};
-		let mut payload =
-			json!({ "content": sealed, "components": [], "card": piece.to_value() });
-		place_solved_buttons(&mut payload, buttons.as_ref(), part + 1 == parts);
-		deliveries::enqueue(
-			db,
-			discord_user_id.as_deref(),
-			SupportDeliveryKind::Deliver,
-			payload,
-			Some(message.ticket_id),
-			Some(message.id)
-		)
-		.await?;
 	}
 	Ok(())
 }
@@ -1055,6 +1027,7 @@ pub(super) async fn delete_message(
 
 #[cfg(test)]
 mod tests {
+	use chrono::{TimeDelta, Utc};
 	use entities::{
 		prelude::*,
 		sea_orm_active_enums::{
@@ -1078,6 +1051,7 @@ mod tests {
 		Set
 	};
 	use serde_json::json;
+	use tokio::sync::OnceCell;
 	use uuid::Uuid;
 
 	use super::{
@@ -1087,19 +1061,21 @@ mod tests {
 		edited_text,
 		next_status,
 		push_discord_change,
-		send_reply,
-		spare_pieces
+		send_reply
 	};
 	use crate::{
 		api::support::{
-			cards::{self, CARD, Card},
+			SupportError,
+			SupportResult,
+			cards::{self, CARD, Card, CardFile},
 			discord,
 			encrypted::open_delivery_components,
-			stream::fail_pending_pieces,
-			switcher
+			stream::{FORBIDDEN, fail_pending_pieces}
 		},
 		utils::encryption::MessageCipher
 	};
+
+	static MIGRATED: OnceCell<()> = OnceCell::const_new();
 
 	struct Setup {
 		db: DatabaseConnection,
@@ -1108,11 +1084,30 @@ mod tests {
 		ticket: Uuid
 	}
 
+	fn agent_reply(content: &str) -> Reply<'_> {
+		Reply {
+			author_kind: SupportAuthorKind::Agent,
+			author_user_id: None,
+			card: None,
+			content,
+			macro_id: None,
+			article_id: None,
+			agent_run_id: None,
+			keep_status: false,
+			offers_fix: true,
+			files_ask: None
+		}
+	}
+
 	impl Setup {
 		async fn new() -> Option<Self> {
 			let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
 			let db = Database::connect(url).await.expect("test step");
-			Migrator::up(&db, None).await.expect("test step");
+			MIGRATED
+				.get_or_init(async || {
+					Migrator::up(&db, None).await.expect("test step");
+				})
+				.await;
 			let cipher = MessageCipher::from_config(
 				"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
 				"a"
@@ -1139,28 +1134,38 @@ mod tests {
 		}
 
 		async fn offer(&self, content: &str) -> SentReply {
+			self.offer_asking(content, None).await
+		}
+
+		async fn offer_asking(&self, content: &str, ask: Option<&str>) -> SentReply {
+			self.send(Reply {
+				files_ask: ask.map(str::to_owned),
+				..agent_reply(content)
+			})
+			.await
+		}
+
+		async fn send(&self, reply: Reply<'_>) -> SentReply {
 			let ticket = SupportTickets::find_by_id(self.ticket)
 				.one(&self.db)
 				.await
 				.expect("test step")
 				.expect("test step");
-			send_reply(&self.db, &self.cipher, ticket, Reply {
-				author_kind: SupportAuthorKind::Agent,
-				author_user_id: None,
-				card: None,
-				content,
-				macro_id: None,
-				article_id: None,
-				agent_run_id: None,
-				keep_status: false,
-				offers_fix: true,
-				files_ask: None
-			})
-			.await
-			.expect("test step")
+			send_reply(&self.db, &self.cipher, ticket, reply)
+				.await
+				.expect("test step")
 		}
 
 		async fn edit(&self, sent: &SentReply, before: &str, after: &str) {
+			self.try_edit(sent, before, after).await.expect("test step");
+		}
+
+		async fn try_edit(
+			&self,
+			sent: &SentReply,
+			before: &str,
+			after: &str
+		) -> SupportResult<()> {
 			push_discord_change(
 				&self.db,
 				&self.cipher,
@@ -1170,7 +1175,6 @@ mod tests {
 				after
 			)
 			.await
-			.expect("test step");
 		}
 
 		async fn resend(&self) {
@@ -1231,7 +1235,6 @@ mod tests {
 		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
 		let shown: Vec<String> = rows.iter().map(|row| setup.shown(row)).collect();
 		assert_eq!(shown, ["try this", "then restart", "then tell me"]);
-		assert!(rows.is_sorted_by(|a, b| a.next_attempt_at < b.next_attempt_at));
 		assert!(!setup.has_buttons(&rows[0]));
 		assert!(setup.has_buttons(&rows[2]));
 		for (index, row) in rows.into_iter().enumerate() {
@@ -1249,154 +1252,356 @@ mod tests {
 			.collect();
 		let id = |index: usize| format!("{}-{index}", setup.contact);
 		assert_eq!(edited, [
-			("try that".to_owned(), id(1).as_str()),
-			("then tell me".to_owned(), id(2).as_str())
+			("try that".to_owned(), id(0).as_str()),
+			("then tell me".to_owned(), id(1).as_str())
 		]);
 		assert!(setup.has_buttons(&edits[1]));
 		let deleted = setup.rows(SupportDeliveryKind::Delete).await;
 		assert_eq!(deleted.len(), 1);
-		assert_eq!(deleted[0].payload["discord_message_id"], json!(id(0)));
+		assert_eq!(deleted[0].payload["discord_message_id"], json!(id(2)));
 
 		setup.offer("or this").await;
 		let edits = setup.rows(SupportDeliveryKind::Edit).await;
 		assert_eq!(edits.len(), 3);
-		assert_eq!(edits[2].payload["discord_message_id"], json!(id(2)));
+		assert_eq!(edits[2].payload["discord_message_id"], json!(id(1)));
 		assert_eq!(setup.shown(&edits[2]), "then tell me");
 		assert!(!setup.has_buttons(&edits[2]));
 	}
 
 	#[tokio::test]
-	async fn buttons_move_to_the_last_message_when_an_edit_adds_lines() {
-		let Some(setup) = Setup::new().await else {
-			return;
-		};
-		let sent = setup.offer("try this").await;
-		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
-		assert!(setup.has_buttons(&rows[0]));
-		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
-		setup
-			.edit(&sent, "try this", "try that\nthen restart")
-			.await;
-
-		let edits = setup.rows(SupportDeliveryKind::Edit).await;
-		assert_eq!(setup.shown(&edits[0]), "try that");
-		assert!(!setup.has_buttons(&edits[0]));
-		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
-		assert_eq!(rows.len(), 2);
-		assert!(!setup.has_buttons(&rows[0]));
-		assert_eq!(setup.shown(&rows[1]), "then restart");
-		assert!(setup.has_buttons(&rows[1]));
-		assert_eq!(rows[1].payload["solved_buttons"], json!(true));
-	}
-
-	#[tokio::test]
-	async fn closed_dms_fail_every_waiting_piece_and_only_those_are_resent() {
-		let Some(setup) = Setup::new().await else {
-			return;
-		};
-		let sent = setup.offer("one\ntwo\nthree").await;
-		let other = setup.offer("later").await;
-		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
-		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
-		fail_pending_pieces(&setup.db, sent.message.id)
-			.await
-			.expect("test step");
-		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
-		let statuses: Vec<_> = rows.iter().map(|row| row.status).collect();
-		assert_eq!(statuses, [
-			SupportDeliveryStatus::Sent,
-			SupportDeliveryStatus::Failed,
-			SupportDeliveryStatus::Failed,
-			SupportDeliveryStatus::Pending
-		]);
-		assert_eq!(rows[3].message_id, Some(other.message.id));
-
-		setup.resend().await;
-		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
-		let resent: Vec<String> = rows[4..].iter().map(|row| setup.shown(row)).collect();
-		assert_eq!(resent, ["two", "three"]);
-		setup.resend().await;
-		assert_eq!(setup.rows(SupportDeliveryKind::Deliver).await.len(), 6);
-	}
-
-	#[tokio::test]
-	async fn a_reply_that_never_arrived_is_resent_whole() {
+	async fn an_edit_that_adds_lines_stays_in_the_first_message() {
 		let Some(setup) = Setup::new().await else {
 			return;
 		};
 		let sent = setup.offer("one\ntwo").await;
-		fail_pending_pieces(&setup.db, sent.message.id)
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		for (index, row) in rows.into_iter().enumerate() {
+			setup.ack(row, &format!("{}-{index}", setup.contact)).await;
+		}
+		setup.edit(&sent, "one\ntwo", "one\ntwo\nthree").await;
+
+		let edits = setup.rows(SupportDeliveryKind::Edit).await;
+		assert_eq!(edits.len(), 1);
+		assert_eq!(setup.shown(&edits[0]), "one\ntwo\nthree");
+		assert_eq!(
+			edits[0].payload["discord_message_id"],
+			json!(format!("{}-0", setup.contact))
+		);
+		assert!(setup.has_buttons(&edits[0]));
+		assert_eq!(setup.rows(SupportDeliveryKind::Delete).await.len(), 1);
+		assert_eq!(setup.rows(SupportDeliveryKind::Deliver).await.len(), 1);
+	}
+
+	#[tokio::test]
+	async fn file_instructions_stay_under_the_last_line() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let ask = "Send your log:\na\nb\nc\nd\ne";
+		let before = "one\ntwo\nthree";
+		let sent = setup.offer_asking(before, Some(ask)).await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		let shown: Vec<String> = rows.iter().map(|row| setup.shown(row)).collect();
+		assert_eq!(shown, ["one", "two", &format!("three\n\n{ask}")]);
+
+		setup.edit(&sent, before, "uno\ndos").await;
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
 			.await
 			.expect("test step");
 		setup.resend().await;
 		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
-		assert_eq!(rows.len(), 4);
-		assert!(setup.shown(&rows[2]).ends_with("one"));
-		assert_eq!(setup.shown(&rows[3]), "two");
-		assert!(setup.has_buttons(&rows[3]));
+		assert_eq!(rows.len(), 5);
+		assert!(setup.shown(&rows[3]).ends_with("\nuno"));
+		assert_eq!(setup.shown(&rows[4]), format!("dos\n\n{ask}"));
 	}
 
 	#[tokio::test]
-	async fn an_edit_replaces_the_lines_that_never_arrived() {
+	async fn an_edit_of_a_partly_sent_staff_reply_is_refused() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let long = "x ".repeat(1500);
+		let sent = setup
+			.send(Reply {
+				author_kind: SupportAuthorKind::Staff,
+				card: Some(Card::staff("Sam")),
+				offers_fix: false,
+				..agent_reply(&long)
+			})
+			.await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows.len(), 2);
+		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
+			.await
+			.expect("test step");
+		let refused = setup.try_edit(&sent, &long, "short").await;
+		assert!(matches!(refused, Err(SupportError::Conflict { .. })));
+		assert!(setup.rows(SupportDeliveryKind::Delete).await.is_empty());
+	}
+
+	#[tokio::test]
+	async fn an_edit_of_a_reply_that_was_sent_again_is_refused() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		setup
+			.ack(rows[0].clone(), &format!("{}-0", setup.contact))
+			.await;
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
+			.await
+			.expect("test step");
+		setup.resend().await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		for (index, row) in rows.into_iter().enumerate().skip(2) {
+			setup.ack(row, &format!("{}-{index}", setup.contact)).await;
+		}
+		let refused = setup.try_edit(&sent, "one\ntwo", "uno\ndos").await;
+		assert!(matches!(refused, Err(SupportError::Conflict { .. })));
+	}
+
+	#[tokio::test]
+	async fn a_shortened_resend_does_not_block_later_resends() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo").await;
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
+			.await
+			.expect("test step");
+		setup.resend().await;
+		setup.edit(&sent, "one\ntwo", "only this").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows[2].payload[discord::RESEND], json!(true));
+		setup.ack(rows[2].clone(), &setup.contact.to_string()).await;
+
+		let later = setup.offer("later").await;
+		fail_pending_pieces(&setup.db, later.message.id, FORBIDDEN)
+			.await
+			.expect("test step");
+		setup.resend().await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows.len(), 6);
+		assert!(setup.shown(&rows[5]).ends_with("later"));
+	}
+
+	#[tokio::test]
+	async fn a_shortened_staff_reply_keeps_its_first_message_and_its_files() {
+		for files in [0, 1] {
+			let Some(setup) = Setup::new().await else {
+				return;
+			};
+			let long = "x ".repeat(2500);
+			let file = CardFile {
+				id: Uuid::new_v4(),
+				name: "a.png".to_owned()
+			};
+			let sent = setup
+				.send(Reply {
+					author_kind: SupportAuthorKind::Staff,
+					card: Some(Card {
+						files: vec![file; files],
+						..Card::staff("Sam")
+					}),
+					offers_fix: false,
+					..agent_reply(&long)
+				})
+				.await;
+			let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+			assert_eq!(rows.len(), 3);
+			for (index, row) in rows.into_iter().enumerate() {
+				setup.ack(row, &format!("{}-{index}", setup.contact)).await;
+			}
+			let longer = "x ".repeat(3500);
+			let refused = setup.try_edit(&sent, &long, &longer).await;
+			assert!(matches!(refused, Err(SupportError::Unprocessable { .. })));
+
+			setup.edit(&sent, &long, &"y ".repeat(1500)).await;
+			let edits = setup.rows(SupportDeliveryKind::Edit).await;
+			let kept: Vec<_> = edits
+				.iter()
+				.map(|row| row.payload["discord_message_id"].clone())
+				.collect();
+			let id = |index: usize| json!(format!("{}-{index}", setup.contact));
+			assert_eq!(kept, [id(0), id(1 + files)]);
+
+			setup.edit(&sent, &"y ".repeat(1500), "short").await;
+			let edits = setup.rows(SupportDeliveryKind::Edit).await;
+			assert_eq!(edits.len(), 3 + files);
+			assert_eq!(edits[2].payload["discord_message_id"], id(0));
+			assert!(setup.shown(&edits[2]).ends_with("\nshort"));
+			if files > 0 {
+				assert_eq!(edits[3].payload["discord_message_id"], id(2));
+				assert_eq!(setup.shown(&edits[3]), "\u{200b}");
+			}
+			let deleted = setup.rows(SupportDeliveryKind::Delete).await;
+			assert_eq!(deleted.len(), 2 - files);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_staff_or_automatic_reply_cannot_grow_past_its_message() {
+		for (author_kind, card) in [
+			(SupportAuthorKind::Staff, Some(Card::staff("Sam"))),
+			(SupportAuthorKind::Auto, Some(Card::auto()))
+		] {
+			let Some(setup) = Setup::new().await else {
+				return;
+			};
+			let sent = setup
+				.send(Reply {
+					author_kind,
+					card,
+					offers_fix: false,
+					..agent_reply("hi")
+				})
+				.await;
+			let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+			setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
+			let refused = setup.try_edit(&sent, "hi", &"x".repeat(2001)).await;
+			assert!(matches!(refused, Err(SupportError::Unprocessable { .. })));
+			assert_eq!(setup.rows(SupportDeliveryKind::Deliver).await.len(), 1);
+		}
+	}
+
+	#[tokio::test]
+	async fn an_edit_that_needs_a_new_message_is_refused() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		for (index, row) in rows.into_iter().enumerate() {
+			setup.ack(row, &format!("{}-{index}", setup.contact)).await;
+		}
+		let long = vec!["x".repeat(700); 3].join("\n");
+		let refused = setup.try_edit(&sent, "one\ntwo", &long).await;
+		assert!(matches!(refused, Err(SupportError::Unprocessable { .. })));
+	}
+
+	#[tokio::test]
+	async fn an_edit_is_refused_only_while_some_lines_are_missing() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let before = "one\ntwo";
+		let sent = setup.offer(before).await;
+		setup.edit(&sent, before, "uno\ntwo").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(setup.shown(&rows[0]), "uno");
+		setup
+			.ack(rows[0].clone(), &format!("{}-0", setup.contact))
+			.await;
+
+		let refused = setup.try_edit(&sent, "uno\ntwo", "uno\ndos").await;
+		assert!(matches!(refused, Err(SupportError::Conflict { .. })));
+		assert!(setup.rows(SupportDeliveryKind::Edit).await.is_empty());
+
+		setup
+			.ack(rows[1].clone(), &format!("{}-1", setup.contact))
+			.await;
+		setup.edit(&sent, "uno\ntwo", "uno\ndos").await;
+		assert_eq!(setup.rows(SupportDeliveryKind::Edit).await.len(), 2);
+	}
+
+	#[tokio::test]
+	async fn the_next_line_waits_for_a_typing_gap_after_the_last_one() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		setup.offer("one\ntwo").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		let before = Utc::now();
+		discord::pace_line(&setup.db, &setup.cipher, rows[1].clone())
+			.await
+			.expect("test step");
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert!(rows[1].next_attempt_at > before + TimeDelta::milliseconds(800));
+	}
+
+	#[tokio::test]
+	async fn a_partly_sent_reply_is_resent_whole_with_live_buttons() {
 		let Some(setup) = Setup::new().await else {
 			return;
 		};
 		let sent = setup.offer("one\ntwo\nthree").await;
 		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
 		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
-		fail_pending_pieces(&setup.db, sent.message.id)
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
 			.await
 			.expect("test step");
-		setup.edit(&sent, "one\ntwo\nthree", "only this").await;
-		let edits = setup.rows(SupportDeliveryKind::Edit).await;
-		assert_eq!(edits.len(), 1);
-		assert_eq!(setup.shown(&edits[0]), "only this");
-		assert!(setup.has_buttons(&edits[0]));
 		setup.resend().await;
-		assert_eq!(setup.rows(SupportDeliveryKind::Deliver).await.len(), 3);
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows.len(), 6);
+		assert!(setup.shown(&rows[3]).ends_with("\none"));
+		assert_eq!(setup.shown(&rows[4]), "two");
+		assert_eq!(setup.shown(&rows[5]), "three");
+		assert!(setup.has_buttons(&rows[5]));
+		setup.resend().await;
+		assert_eq!(setup.rows(SupportDeliveryKind::Deliver).await.len(), 6);
+
+		setup.offer("later").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert!(!setup.has_buttons(&rows[5]));
+		assert!(setup.has_buttons(&rows[6]));
 	}
 
 	#[tokio::test]
-	async fn the_switcher_is_queued_even_if_a_later_line_fails() {
+	async fn a_missed_reply_loses_its_buttons_to_a_newer_one() {
 		let Some(setup) = Setup::new().await else {
 			return;
 		};
-		let other = Uuid::new_v4();
+		let sent = setup.offer("one").await;
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
+			.await
+			.expect("test step");
+		setup.offer("later").await;
+		setup.resend().await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows.len(), 3);
+		assert!(setup.has_buttons(&rows[1]));
+		assert!(!setup.has_buttons(&rows[2]));
+	}
+
+	#[tokio::test]
+	async fn an_edit_of_a_missed_reply_is_resent_with_the_new_text() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo").await;
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
+			.await
+			.expect("test step");
+		let after = "one\ntwo\nthree";
+		setup.edit(&sent, "one\ntwo", after).await;
+		setup.resend().await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows.len(), 3);
+		assert!(setup.shown(&rows[2]).ends_with(after));
+		assert!(setup.has_buttons(&rows[2]));
+	}
+
+	#[tokio::test]
+	async fn a_player_with_two_open_tickets_gets_one_message() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
 		setup
 			.db
 			.execute_unprepared(&format!(
 				"INSERT INTO support_tickets (id, contact_id, source, status) VALUES \
-				 ('{other}', '{0}', 'discord', 'open'); UPDATE support_contacts SET \
-				 active_ticket_id = '{other}' WHERE id = '{0}'",
+				 ('{}', '{}', 'discord', 'open')",
+				Uuid::new_v4(),
 				setup.contact
 			))
 			.await
 			.expect("test step");
 		setup.offer("one\ntwo").await;
 		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
-		setup.ack(rows[0].clone(), &setup.contact.to_string()).await;
-		let queued =
-			switcher::after_delivery(&setup.db, &setup.cipher, setup.ticket, false)
-				.await
-				.expect("test step");
-		assert!(queued);
-		let switcher = SupportDeliveries::find()
-			.filter(
-				support_deliveries::Column::DiscordUserId.eq(setup.contact.to_string())
-			)
-			.filter(support_deliveries::Column::TicketId.is_null())
-			.one(&setup.db)
-			.await
-			.expect("test step")
-			.expect("test step");
-		assert!(switcher.created_at > rows[1].created_at);
-	}
-
-	#[test]
-	fn pieces_with_buttons_or_files_go_last() {
-		assert_eq!(spare_pieces(&[false, true], 1), [1]);
-		assert_eq!(spare_pieces(&[true, true, false], 2), [0, 1]);
-		assert!(spare_pieces(&[true, false], 0).is_empty());
+		assert_eq!(rows.len(), 1);
+		assert!(setup.shown(&rows[0]).starts_with("one\ntwo\n-# Ticket #"));
 	}
 
 	#[test]

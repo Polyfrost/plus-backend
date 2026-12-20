@@ -76,7 +76,10 @@ pub(super) struct Card {
 	/// Which piece of the text a plain message shows. Text over Discord's limit
 	/// or sent by line goes out as several messages, each stored with the whole
 	/// text.
-	pub(super) part: usize
+	pub(super) part: usize,
+	/// How to send the files the message asks for, under its text. It's fixed
+	/// copy with nothing private in it, so it isn't sealed.
+	pub(super) files_ask: Option<String>
 }
 
 impl Card {
@@ -128,7 +131,6 @@ impl Card {
 		} else {
 			vec![body.to_owned()]
 		};
-		let last = lines.len() - 1;
 		let mut split = Vec::new();
 		for (index, line) in lines.iter().enumerate() {
 			let mut around = self.clone();
@@ -137,10 +139,12 @@ impl Card {
 				around.name = None;
 				around.label = None;
 			}
-			if index < last {
-				around.number = None;
+			if index + 1 < lines.len() {
+				around.files_ask = None;
 			}
-			split.extend(pieces(&around.compose(line)).into_iter().map(str::to_owned));
+			let text = around.compose(line);
+			let ask = around.files_ask.map_or(0, |ask| ask.chars().count() + 2);
+			split.extend(pieces(&text, ask).into_iter().map(str::to_owned));
 		}
 		split
 	}
@@ -153,17 +157,26 @@ impl Card {
 				Some(format!("**{}** · {label}", escape_name(name))),
 			_ => self.header()
 		};
-		[
-			self.note.clone(),
-			header,
-			Some(body.trim_end().to_owned()),
-			self.footer()
-		]
-		.into_iter()
-		.flatten()
-		.filter(|part| !part.is_empty())
-		.collect::<Vec<_>>()
-		.join("\n")
+		let body = match &self.files_ask {
+			Some(ask) => format!("{}\n\n{ask}", body.trim_end()),
+			None => body.trim_end().to_owned()
+		};
+		let join = |parts: [Option<&str>; 4]| {
+			parts
+				.into_iter()
+				.flatten()
+				.filter(|part| !part.is_empty())
+				.collect::<Vec<_>>()
+				.join("\n")
+		};
+		let (note, header) = (self.note.as_deref(), header.as_deref());
+		let footer = self.footer();
+		let text = join([note, header, Some(&body), footer.as_deref()]);
+		if text.chars().count() <= PLAIN_LIMIT {
+			return text;
+		}
+		// Text in several messages names its ticket in the first one.
+		join([note, header, footer.as_deref(), Some(&body)])
 	}
 
 	pub(super) fn to_value(&self) -> Value {
@@ -175,7 +188,8 @@ impl Card {
 			("label", self.label.as_ref()),
 			("avatar", self.avatar.as_ref()),
 			("note", self.note.as_ref()),
-			("category", self.category.as_ref())
+			("category", self.category.as_ref()),
+			("files_ask", self.files_ask.as_ref())
 		];
 		for (key, value) in fields {
 			if let Some(value) = value {
@@ -230,6 +244,7 @@ impl Card {
 				.and_then(Value::as_u64)
 				.and_then(|part| usize::try_from(part).ok())
 				.unwrap_or(0),
+			files_ask: text("files_ask"),
 			files: value
 				.get("files")
 				.and_then(Value::as_array)
@@ -354,10 +369,25 @@ fn fence(line: &str) -> (usize, &str) {
 
 // shortcut: a code block or a link that crosses the limit breaks in two, keep
 // them whole if staff paste long ones.
-fn pieces(text: &str) -> Vec<&str> {
+/// The last `ask` characters are the file instructions. They stay in one piece
+/// with the end of the text.
+fn pieces(text: &str, ask: usize) -> Vec<&str> {
 	let mut pieces = Vec::new();
 	let mut rest = text;
-	while let Some((end, _)) = rest.char_indices().nth(PLAIN_LIMIT) {
+	loop {
+		let left = rest.chars().count();
+		if left <= PLAIN_LIMIT {
+			break;
+		}
+		let room = if ask < PLAIN_LIMIT && left - ask <= PLAIN_LIMIT {
+			PLAIN_LIMIT - ask
+		} else {
+			PLAIN_LIMIT
+		};
+		let end = rest
+			.char_indices()
+			.nth(room)
+			.map_or(rest.len(), |(end, _)| end);
 		let head = &rest[..end];
 		let at = ['\n', ' ']
 			.into_iter()
@@ -369,11 +399,12 @@ fn pieces(text: &str) -> Vec<&str> {
 	pieces
 }
 
+/// A message kept only for its files can be past the end of the text.
 pub(super) fn plain(card: &Card, body: &str) -> String {
 	card.split(body)
 		.into_iter()
 		.nth(card.part)
-		.unwrap_or_default()
+		.unwrap_or_else(|| "\u{200b}".to_owned())
 }
 
 pub(super) fn render(card: &Card, body: &str, rows: &Value) -> Value {
@@ -484,18 +515,55 @@ mod tests {
 	}
 
 	#[test]
-	fn the_first_line_says_who_wrote_it_and_the_last_names_the_ticket() {
+	fn only_the_first_line_says_who_wrote_it() {
 		let card = Card {
 			lines: true,
-			number: Some(7),
 			..Card::staff("Sam")
 		};
 		let split = card.split("one\ntwo\nthree");
-		assert_eq!(split[0], "**Sam** · Polyfrost team\none");
-		assert_eq!(split[1], "two");
-		assert!(split[2].starts_with("three\n-# "));
+		assert_eq!(split, ["**Sam** · Polyfrost team\none", "two", "three"]);
 		let long = format!("one\n{}", "a".repeat(PLAIN_LIMIT + 1));
 		assert_eq!(card.parts(&long), 3);
+	}
+
+	#[test]
+	fn file_instructions_share_a_message_with_the_end_of_the_text() {
+		let ask = format!("Send your log:\n{}", "step\n".repeat(60).trim_end());
+		for (lines, body) in [
+			(true, format!("one\n{}", "word ".repeat(390))),
+			(true, format!("one\n{}", "é".repeat(1950))),
+			(false, "word ".repeat(790)),
+			(false, "é".repeat(1999))
+		] {
+			let card = Card {
+				lines,
+				files_ask: Some(ask.clone()),
+				..Card::system()
+			};
+			let split = card.split(&body);
+			assert!(
+				split
+					.iter()
+					.all(|piece| piece.chars().count() <= PLAIN_LIMIT)
+			);
+			let text = split
+				.last()
+				.and_then(|last| last.strip_suffix(&format!("\n\n{ask}")));
+			assert!(text.is_some_and(|text| !text.is_empty()));
+		}
+	}
+
+	#[test]
+	fn long_text_names_its_ticket_in_the_first_message() {
+		let card = Card {
+			number: Some(7),
+			..Card::staff("Sam")
+		};
+		assert!(card.split("hi")[0].ends_with("hi\n-# Ticket #7"));
+		let split = card.split(&"x ".repeat(1500));
+		assert_eq!(split.len(), 2);
+		assert!(split[0].starts_with("**Sam** · Polyfrost team\n-# Ticket #7\nx"));
+		assert!(!split[1].contains("Ticket"));
 	}
 
 	#[test]

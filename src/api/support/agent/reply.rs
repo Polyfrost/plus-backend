@@ -132,8 +132,8 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 passes the same checks as `updateSupportAgentTicket`, and the reply fails \
 			 with it. On Discord a reply of two to six lines goes out as one message \
 			 per line, spaced like typing: blank lines are dropped, a code block stays \
-			 whole and the buttons go on the last. It's still one reply, and one \
-			 message in game."
+			 whole and the buttons go on the last. A player with several open tickets \
+			 gets one message. It's still one reply, and one message in game."
 		)
 		.tag("support-agent")
 }
