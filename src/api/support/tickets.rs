@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
@@ -54,6 +54,16 @@ use crate::{
 	},
 	utils::encryption::MessageCipher
 };
+
+const PLAYER_SAW: &str =
+	"UPDATE support_tickets t SET player_seen_at = GREATEST(t.player_seen_at, \
+	 m.created_at), pending_since = CASE WHEN t.status = 'pending' AND (t.solve_check \
+	 IS NULL OR t.solve_check->>'asked_at' IS NOT NULL) THEN COALESCE(t.pending_since, \
+	 $3) ELSE t.pending_since END FROM support_messages m WHERE t.id = $1 AND m.id = $2 \
+	 AND m.ticket_id = t.id AND NOT m.internal AND m.delivery = 'sent' AND (t.last_reply_at <= m.created_at OR \
+	 (t.last_reply_at IS NULL AND EXISTS (SELECT 1 FROM support_messages r WHERE \
+	 r.ticket_id = t.id AND r.author_kind IN ('staff', 'agent', 'auto') AND NOT \
+	 r.internal AND r.deleted_at IS NULL AND r.created_at <= m.created_at)))";
 
 pub(super) const UNSOLVED: [SupportTicketStatus; 3] = [
 	SupportTicketStatus::Open,
@@ -239,9 +249,9 @@ pub(super) async fn close(
 }
 
 /// Resolves for anything but a person choosing to resolve this ticket: a clock,
-/// the player's answer, a rule, a filed issue or a sent fix. While a tracked
+/// a rule, a filed issue or a sent fix. While a tracked
 /// issue is owed it answers `Err` with the kept ticket. See
-/// [`tracked::keep_owed`] for what `by_player` changes.
+/// [`tracked::keep_owed`] for what `silence` changes.
 pub(super) async fn auto_resolve(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
@@ -249,9 +259,9 @@ pub(super) async fn auto_resolve(
 	detail: Option<String>,
 	actor: Option<i32>,
 	reason: &str,
-	by_player: bool
+	silence: bool
 ) -> Result<Result<support_tickets::Model, tracked::Reconciled>, DbErr> {
-	let player = by_player.then(|| (resolution, detail.clone()));
+	let player = silence.then(|| (resolution, detail.clone()));
 	match tracked::keep_owed(db, ticket, actor, player, reason).await? {
 		Ok(kept) => Ok(Err(kept)),
 		Err(ticket) => resolve(db, ticket, resolution, detail, actor, reason)
@@ -668,26 +678,41 @@ pub(super) async fn release_idempotency_key(
 	Ok(())
 }
 
-pub(super) async fn start_pending_clock(
+/// Records that everything we sent up to `message_id` reached the player: they
+/// read it, Discord took it or their game is connected. Does nothing when a later
+/// reply went out. Starts the no-reply clock of a ticket that is already `pending`;
+/// [`pending_clock`] uses the record for one that gets there later.
+pub(super) async fn player_saw(
 	db: &impl ConnectionTrait,
-	ticket: &support_tickets::Model
+	ticket_id: Uuid,
+	message_id: i64
 ) -> Result<(), DbErr> {
-	if ticket.status != SupportTicketStatus::Pending
-		|| ticket.pending_since.is_some()
-		|| solve_check::unasked(ticket)
-	{
-		return Ok(());
-	}
-	SupportTickets::update_many()
-		.col_expr(
-			support_tickets::Column::PendingSince,
-			Expr::value(Utc::now().fixed_offset())
-		)
-		.filter(support_tickets::Column::Id.eq(ticket.id))
-		.filter(support_tickets::Column::PendingSince.is_null())
-		.exec(db)
-		.await?;
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		PLAYER_SAW,
+		[
+			ticket_id.into(),
+			message_id.into(),
+			Utc::now().fixed_offset().into()
+		]
+	))
+	.await?;
 	Ok(())
+}
+
+/// Where the no-reply clock of a ticket moving to `to` starts: now when the player
+/// already has our last reply, and at [`player_saw`] otherwise.
+pub(super) fn pending_clock(
+	ticket: &support_tickets::Model,
+	to: SupportTicketStatus,
+	now: DateTime<FixedOffset>
+) -> Option<DateTime<FixedOffset>> {
+	let seen = ticket
+		.player_seen_at
+		.zip(ticket.last_reply_at)
+		.is_some_and(|(seen, replied)| seen >= replied);
+	(to == SupportTicketStatus::Pending && seen && !solve_check::unasked(ticket))
+		.then_some(now)
 }
 
 pub(super) async fn released_messages(

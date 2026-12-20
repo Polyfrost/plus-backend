@@ -70,7 +70,8 @@ pub struct Model {
 	pub updated_at: DateTimeWithTimeZone,
 	pub first_response_at: Option<DateTimeWithTimeZone>,
 	pub resolved_at: Option<DateTimeWithTimeZone>,
-	pub closed_at: Option<DateTimeWithTimeZone>
+	pub closed_at: Option<DateTimeWithTimeZone>,
+	pub player_seen_at: Option<DateTimeWithTimeZone>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

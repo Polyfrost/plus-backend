@@ -880,6 +880,7 @@ async fn detach_in_txn(
 			.exec(db)
 			.await?;
 		outcomes::move_tickets(db, &ids, orphan_id).await?;
+		findings::move_tickets(db, &ids, orphan_id).await?;
 		SupportRegressionCases::update_many()
 			.col_expr(
 				support_regression_cases::Column::ContactId,

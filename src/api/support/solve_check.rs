@@ -143,8 +143,11 @@ pub(super) struct Solved {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum By {
+	/// The player pressed Solved. That ends every tracked issue.
 	Player,
-	Check
+	/// The player pressed Solved, a person took over and the player went quiet.
+	TakenOver,
+	Silence
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,14 +163,16 @@ pub(super) async fn resolve_with(
 ) -> Result<Solved, DbErr> {
 	let checked = ticket.solve_check.is_some();
 	let (resolution, detail) = tickets::player_choice(&ticket, choice.self_resolved());
-	let resolved =
+	let resolved = if by == By::Player {
+		tickets::resolve(db, ticket, resolution, detail, actor, reason).await?
+	} else {
 		match tickets::auto_resolve(db, ticket, resolution, detail, actor, reason, true)
 			.await?
 		{
 			Ok(resolved) => resolved,
-			Err(kept) =>
-				return still_owed(db, cipher, contact, kept, actor, choice, by).await,
-		};
+			Err(kept) => return still_owed(db, kept, actor).await
+		}
+	};
 	if checked {
 		events::write(
 			db,
@@ -179,8 +184,8 @@ pub(super) async fn resolve_with(
 		.await?;
 	}
 	let text = match by {
-		By::Player => copy::YOU_SOLVED.to_owned(),
-		By::Check => copy::persona_solved(persona::name(&resolved))
+		By::Player | By::TakenOver => copy::YOU_SOLVED.to_owned(),
+		By::Silence => copy::persona_solved(persona::name(&resolved))
 	};
 	let line = messages::system_line(db, cipher, resolved.id, &text).await?;
 	let queued =
@@ -197,12 +202,8 @@ pub(super) async fn resolve_with(
 
 async fn still_owed(
 	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
-	contact: &support_contacts::Model,
 	kept: tracked::Reconciled,
-	actor: Option<i32>,
-	choice: Choice,
-	by: By
+	actor: Option<i32>
 ) -> Result<Solved, DbErr> {
 	let mut ticket = kept.ticket;
 	if ticket.solve_check.is_some() {
@@ -211,20 +212,10 @@ async fn still_owed(
 		ticket = active.update(db).await?;
 		write_ended(db, ticket.id, actor, "tracked_issues").await?;
 	}
-	let mut lines = Vec::new();
-	let mut queued = false;
-	if by == By::Player {
-		lines.push(messages::system_note(db, cipher, ticket.id, choice.note()).await?);
-		let text = copy::SOLVED_STILL_OWED;
-		lines.push(messages::system_line(db, cipher, ticket.id, text).await?);
-		queued = discord::line(db, cipher, contact, &ticket, text, json!([]))
-			.await?
-			.is_some();
-	}
 	Ok(Solved {
 		ticket,
-		lines,
-		queued,
+		lines: Vec::new(),
+		queued: false,
 		started: false,
 		wake: kept.wake
 	})

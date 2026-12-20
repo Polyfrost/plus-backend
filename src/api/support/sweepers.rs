@@ -5,7 +5,6 @@ use entities::{
 	github_webhook_deliveries,
 	prelude::*,
 	sea_orm_active_enums::{
-		SupportAuthorKind,
 		SupportChoiceOutcome,
 		SupportDeliveryStatus,
 		SupportResolution,
@@ -38,7 +37,7 @@ use sea_orm::{
 	Set,
 	Statement,
 	TransactionTrait,
-	sea_query::{Expr, LockBehavior, LockType, SelectStatement}
+	sea_query::{Expr, LockBehavior, LockType, SelectStatement, SimpleExpr}
 };
 use serde_json::json;
 use tokio::time::MissedTickBehavior;
@@ -97,12 +96,17 @@ const PENDING_PURGES_SQL: &str =
 const DAY_SECS: u64 = 24 * 60 * 60;
 const POINTER_REPLY_DAYS: u32 = 14;
 
-const REPLY_AT_SQL: &str = concat!(
+/// When the player's turn to answer began: our last reply, the move to `pending`
+/// or the moment they saw the reply, whichever is latest.
+const WAITING_SINCE_SQL: &str = concat!(
+	"GREATEST(support_tickets.pending_since, (SELECT max(e.created_at) ",
+	"FROM support_events e WHERE e.ticket_id = support_tickets.id ",
+	"AND e.kind = 'status' AND e.data->>'to' = 'pending'), ",
 	"COALESCE(support_tickets.last_reply_at, (SELECT max(m.created_at) ",
 	"FROM support_messages m WHERE m.ticket_id = support_tickets.id ",
 	"AND m.author_kind IN ('staff', 'agent') AND NOT m.internal ",
 	"AND m.delivery = 'sent' AND (m.draft_state IS NULL OR m.draft_state = 'sent')), ",
-	"support_tickets.updated_at) <= $1"
+	"support_tickets.updated_at))"
 );
 const ASKED_SQL: &str = "support_tickets.solve_check->>'asked_at' IS NOT NULL";
 const UNASKED_SQL: &str = concat!(
@@ -200,13 +204,13 @@ fn pending_step(
 	clocks: &SupportClockSettings,
 	pending_since: Option<DateTime<Utc>>,
 	reminded: bool,
-	replied_at: DateTime<Utc>
+	waiting_since: DateTime<Utc>
 ) -> Option<PendingStep> {
 	let passed = |since: DateTime<Utc>, secs: u64| since <= before(now, secs);
 	match pending_since {
 		Some(since) if passed(since, clocks.pending_resolve_secs) =>
 			Some(PendingStep::NoReply),
-		_ if passed(replied_at, clocks.pending_hard_limit_secs) =>
+		_ if passed(waiting_since, clocks.pending_hard_limit_secs) =>
 			Some(PendingStep::HardLimit),
 		Some(since) if !reminded && passed(since, clocks.pending_reminder_secs) =>
 			Some(PendingStep::Remind),
@@ -466,11 +470,10 @@ async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
 						.lte(before(now, clocks.pending_reminder_secs).fixed_offset())
 				)
 		)
-		.add(Expr::cust_with_values(REPLY_AT_SQL, [before(
+		.add(waiting_since_before(before(
 			now,
 			clocks.pending_hard_limit_secs
-		)
-		.fixed_offset()]));
+		)));
 	let ids = ticket_ids(
 		&state.database,
 		waiting_on_contact().add(due),
@@ -480,26 +483,24 @@ async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
 	Ok(each_ticket(ids, "pending clocks", |id| pending_one(state, id)).await)
 }
 
-async fn replied_at(
+fn waiting_since_before(at: DateTime<Utc>) -> SimpleExpr {
+	Expr::cust_with_values(format!("{WAITING_SINCE_SQL} <= $1"), [at.fixed_offset()])
+}
+
+pub(super) async fn waiting_since(
 	db: &impl ConnectionTrait,
-	ticket: &support_tickets::Model
+	ticket_id: Uuid
 ) -> Result<DateTime<Utc>, DbErr> {
-	if let Some(at) = ticket.last_reply_at {
-		return Ok(at.with_timezone(&Utc));
-	}
-	let latest = SupportMessages::find()
-		.filter(support_messages::Column::TicketId.eq(ticket.id))
-		.filter(
-			support_messages::Column::AuthorKind
-				.is_in([SupportAuthorKind::Staff, SupportAuthorKind::Agent])
-		)
-		.filter(messages::player_visible())
-		.order_by_desc(support_messages::Column::CreatedAt)
-		.one(db)
-		.await?;
-	Ok(latest
-		.map_or(ticket.updated_at, |message| message.created_at)
-		.with_timezone(&Utc))
+	db.query_one(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		format!(
+			"SELECT {WAITING_SINCE_SQL} AS since FROM support_tickets WHERE id = $1"
+		),
+		[ticket_id.into()]
+	))
+	.await?
+	.ok_or_else(|| DbErr::RecordNotFound("support ticket".to_owned()))?
+	.try_get("", "since")
 }
 
 async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
@@ -510,13 +511,13 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		return Ok(false);
 	};
 	let now = Utc::now();
-	let replied = replied_at(&txn, &ticket).await?;
+	let waiting_since = waiting_since(&txn, ticket.id).await?;
 	let Some(step) = pending_step(
 		now,
 		&settings.support.clocks,
 		ticket.pending_since.map(|at| at.with_timezone(&Utc)),
 		ticket.reminded_at.is_some(),
-		replied
+		waiting_since
 	) else {
 		return Ok(false);
 	};
@@ -536,7 +537,7 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 			ticket,
 			None,
 			choice,
-			By::Player,
+			By::TakenOver,
 			"solve_check_takeover"
 		)
 		.await?;
@@ -608,7 +609,7 @@ fn solve_step(
 	clocks: &SupportClockSettings,
 	check: &Check,
 	pending_since: Option<DateTime<Utc>>,
-	replied_at: DateTime<Utc>,
+	waiting_since: DateTime<Utc>,
 	watchdog: Option<DateTime<Utc>>
 ) -> Option<SolveStep> {
 	let Some(asked_at) = check.asked_at else {
@@ -619,11 +620,11 @@ fn solve_step(
 		};
 	};
 	let passed = |since: DateTime<Utc>, secs: u64| since <= before(now, secs);
-	let replied_at = replied_at.max(asked_at.with_timezone(&Utc));
+	let waiting_since = waiting_since.max(asked_at.with_timezone(&Utc));
 	match pending_since {
 		Some(since) if passed(since, clocks.pending_resolve_secs) =>
 			Some(SolveStep::Timeout),
-		_ if passed(replied_at, clocks.pending_hard_limit_secs) =>
+		_ if passed(waiting_since, clocks.pending_hard_limit_secs) =>
 			Some(SolveStep::HardLimit),
 		_ => None
 	}
@@ -661,11 +662,10 @@ async fn sweep_solve_checks(state: &ApiState) -> SupportResult<bool> {
 		.add(
 			Condition::all()
 				.add(asked)
-				.add(Expr::cust_with_values(REPLY_AT_SQL, [before(
+				.add(waiting_since_before(before(
 					now,
 					clocks.pending_hard_limit_secs
-				)
-				.fixed_offset()]))
+				)))
 		);
 	if let Some(cutoff) = watchdog_cutoff(now, &settings.support_agent) {
 		due = due.add(Expr::cust_with_values(UNASKED_SQL, [cutoff.fixed_offset()]));
@@ -690,13 +690,13 @@ async fn solve_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		return Ok(false);
 	};
 	let now = Utc::now();
-	let replied = replied_at(&txn, &ticket).await?;
+	let waiting_since = waiting_since(&txn, ticket.id).await?;
 	let Some(step) = solve_step(
 		now,
 		&settings.support.clocks,
 		&check,
 		ticket.pending_since.map(|at| at.with_timezone(&Utc)),
-		replied,
+		waiting_since,
 		watchdog_cutoff(now, &settings.support_agent)
 	) else {
 		return Ok(false);
@@ -706,9 +706,9 @@ async fn solve_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	};
 	let (choice, by, reason) = match step {
 		SolveStep::NoTurn => (check.choice, By::Player, "solve_check_no_turn"),
-		SolveStep::Timeout => (Choice::SelfResolved, By::Check, "solve_check_timeout"),
+		SolveStep::Timeout => (Choice::SelfResolved, By::Silence, "solve_check_timeout"),
 		SolveStep::HardLimit =>
-			(Choice::SelfResolved, By::Check, "solve_check_hard_limit"),
+			(Choice::SelfResolved, By::Silence, "solve_check_hard_limit"),
 	};
 	let solved = solve_check::resolve_with(
 		&txn,

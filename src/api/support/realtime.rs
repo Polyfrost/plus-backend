@@ -335,8 +335,8 @@ pub(in crate::api) async fn on_connection_opened(
 	}
 	let state = state.clone();
 	tokio::spawn(async move {
-		if let Err(error) = start_pending_clocks(&state, owner).await {
-			tracing::warn!(error = %error, "couldn't start support reply clocks");
+		if let Err(error) = replies_seen(&state, owner).await {
+			tracing::warn!(error = %error, "couldn't record seen support replies");
 		}
 	});
 }
@@ -373,26 +373,28 @@ pub(super) async fn latest_reply_id(
 			SupportAuthorKind::Agent,
 			SupportAuthorKind::Auto
 		]))
+		// A sent draft keeps its id, so only the time it went out orders it.
+		.order_by_desc(support_messages::Column::CreatedAt)
 		.order_by_desc(support_messages::Column::Id)
 		.into_tuple::<i64>()
 		.one(db)
 		.await
 }
 
-async fn start_pending_clocks(state: &ApiState, owner: Uuid) -> Result<(), DbErr> {
+async fn replies_seen(state: &ApiState, owner: Uuid) -> Result<(), DbErr> {
 	let contacts = SupportContacts::find()
 		.select_only()
 		.column(support_contacts::Column::Id)
 		.inner_join(User)
 		.filter(user::Column::MinecraftUuid.eq(owner))
 		.into_query();
-	let pending = SupportTickets::find()
+	let unsolved = SupportTickets::find()
 		.filter(support_tickets::Column::ContactId.in_subquery(contacts))
-		.filter(support_tickets::Column::Status.eq(SupportTicketStatus::Pending))
+		.filter(support_tickets::Column::Status.is_in(tickets::UNSOLVED))
 		.filter(support_tickets::Column::PendingSince.is_null())
 		.all(&state.database)
 		.await?;
-	for ticket in pending {
+	for ticket in unsolved {
 		let Some(reply_id) = latest_reply_id(&state.database, ticket.id).await? else {
 			continue;
 		};
@@ -401,7 +403,7 @@ async fn start_pending_clocks(state: &ApiState, owner: Uuid) -> Result<(), DbErr
 			.count(&state.database)
 			.await? > 0;
 		if !on_discord {
-			tickets::start_pending_clock(&state.database, &ticket).await?;
+			tickets::player_saw(&state.database, ticket.id, reply_id).await?;
 		}
 	}
 	Ok(())

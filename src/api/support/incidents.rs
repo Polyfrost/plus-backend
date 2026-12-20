@@ -373,7 +373,7 @@ pub(in crate::api) async fn leave(
 	let Some(incident_id) = ticket.incident_id else {
 		return Ok(tracked::Reconciled {
 			ticket,
-			reopened: false,
+			moved: false,
 			wake: None
 		});
 	};
@@ -404,7 +404,7 @@ pub(in crate::api) async fn leave(
 	let mut active: support_tickets::ActiveModel = left.ticket.into();
 	active.status = Set(SupportTicketStatus::Open);
 	left.ticket = active.update(db).await?;
-	left.reopened = true;
+	left.moved = true;
 	events::write(
 		db,
 		left.ticket.id,
@@ -417,7 +417,6 @@ pub(in crate::api) async fn leave(
 		})
 	)
 	.await?;
-	left.ticket = tracked::reconcile(db, left.ticket, actor, None).await?.ticket;
 	Ok(left)
 }
 

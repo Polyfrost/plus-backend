@@ -189,6 +189,21 @@ pub(in crate::api) async fn move_contact(
 	Ok(())
 }
 
+/// Findings follow their tickets to the contact an unlink moves them to.
+pub(in crate::api) async fn move_tickets(
+	db: &impl ConnectionTrait,
+	ticket_ids: &[Uuid],
+	to: Uuid
+) -> Result<(), DbErr> {
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		"UPDATE support_findings SET contact_id = $1 WHERE ticket_id = ANY($2)",
+		[to.into(), ticket_ids.to_vec().into()]
+	))
+	.await?;
+	Ok(())
+}
+
 pub(in crate::api) async fn of_contact(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -395,5 +410,45 @@ mod tests {
 	fn previews_are_the_first_line() {
 		assert_eq!(preview("\n  crash in mixin  \nmore"), "crash in mixin");
 		assert_eq!(preview(&"y".repeat(500)).len(), 160);
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn findings_follow_only_the_moved_tickets() {
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{ConnectionTrait, Database};
+		use uuid::Uuid;
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let [from, to, moved, stays] = [(); 4].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{from}', \
+			 '{from}'), ('{to}', '{to}'); INSERT INTO support_tickets (id, contact_id, \
+			 source, status) VALUES ('{moved}', '{from}', 'discord', 'open'), \
+			 ('{stays}', '{from}', 'discord', 'open'); INSERT INTO support_findings \
+			 (key, ticket_id, contact_id, content) VALUES ('a', '{moved}', '{from}', \
+			 'x'), ('b', '{stays}', '{from}', 'x')"
+		))
+		.await
+		.expect("test step");
+		super::move_tickets(&db, &[moved], to)
+			.await
+			.expect("test step");
+		for (contact, key) in [(to, "a"), (from, "b")] {
+			let rows = super::rows(
+				&db,
+				"SELECT key, ticket_id, content, created_at FROM support_findings WHERE \
+				 contact_id = $1",
+				vec![contact.into()]
+			)
+			.await
+			.expect("test step");
+			assert_eq!(rows.len(), 1);
+			assert_eq!(rows[0].key, key);
+		}
 	}
 }

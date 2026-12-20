@@ -42,7 +42,8 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 closing a ticket marks its unfinished issues `done` with the ticket's \
 			 resolution (`wont_fix` when it has none). An `open` issue wakes the agent \
 			 with `tracked_open`, and reopens a `pending` or `on_hold` ticket (an \
-			 `on_hold` one unless it's in an incident). Answers the ticket's full \
+			 `on_hold` one unless it's in an incident). Ending the release wait a \
+			 ticket was on hold for reopens it too. Answers the ticket's full \
 			 list. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
@@ -75,7 +76,7 @@ pub(super) async fn put(
 		.support_runtime
 		.staff_events()
 		.ticket_updated(&done.ticket);
-	snooze::wake_after(&state, &done.ticket, done.wake, done.reopened).await;
+	snooze::wake_after(&state, &done.ticket, done.wake, done.moved).await;
 	Ok(Json(TrackedList {
 		tracked_issues: written.tracked_issues
 	}))
@@ -84,7 +85,11 @@ pub(super) async fn put(
 pub(super) fn delete_doc(op: TransformOperation) -> TransformOperation {
 	op.id("deleteSupportTrackedIssue")
 		.summary("Delete one tracked issue")
-		.description("`404` when the ticket has no such key. Requires `MANAGE_SUPPORT`.")
+		.description(
+			"`404` when the ticket has no such key. A ticket that was on hold only for \
+			 this issue's release reopens, and the agent wakes with `tracked_open`. \
+			 Requires `MANAGE_SUPPORT`."
+		)
 		.tag("support")
 }
 
@@ -99,8 +104,12 @@ pub(super) async fn delete(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	staff.require(&txn, &ticket, Need::Manage).await?;
-	tracked::remove(&txn, ticket.id, &key, Actor::Staff(staff.user.id)).await?;
+	let done = tracked::remove(&txn, ticket, &key, staff.user.id).await?;
 	txn.commit().await?;
-	state.support_runtime.staff_events().ticket_updated(&ticket);
+	state
+		.support_runtime
+		.staff_events()
+		.ticket_updated(&done.ticket);
+	snooze::wake_after(&state, &done.ticket, done.wake, done.moved).await;
 	Ok(StatusCode::NO_CONTENT)
 }

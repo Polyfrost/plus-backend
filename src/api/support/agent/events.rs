@@ -228,7 +228,8 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `test_build_outcome` or `tracked_open`) when the agent gets a ticket, a \
 			 snooze or staff pause ends, staff discard the agent's draft or held reply, \
 			 a test build result reopens the ticket, a tracked issue turns `open` on a \
-			 ticket on hold (`tracked_open`: a staff edit, a merge, or anything \
+			 ticket on hold or staff end the release wait that held it \
+			 (`tracked_open`: a staff edit, a merge, or anything \
 			 automatic that would have resolved a ticket with tracked issues \
 			 unfinished), and `incident_updated` with `incident_id` and `action` \
 			 (`join`, `detach`, `fixed`, `fix_sent`, `update`) for agent-owned tickets \

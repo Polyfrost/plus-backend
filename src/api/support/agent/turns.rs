@@ -878,7 +878,6 @@ pub(super) async fn apply_stop(
 	contact: &support_contacts::Model,
 	stop: Stop
 ) -> SupportResult<Stopped> {
-	let mut ticket = ticket;
 	if matches!(stop, Stop::Paused | Stop::Screened)
 		&& let Some(check) = solve_check::read(&ticket)
 	{
@@ -894,14 +893,11 @@ pub(super) async fn apply_stop(
 			"solve_check_no_turn"
 		)
 		.await?;
-		if solved.ticket.status != SupportTicketStatus::Open {
-			let user = match contact.user_id {
-				Some(id) => User::find_by_id(id).one(db).await?,
-				None => None
-			};
-			return Ok(Stopped::Solved(Box::new((solved, user))));
-		}
-		ticket = solved.ticket;
+		let user = match contact.user_id {
+			Some(id) => User::find_by_id(id).one(db).await?,
+			None => None
+		};
+		return Ok(Stopped::Solved(Box::new((solved, user))));
 	}
 	let ticket = if stop == Stop::HandOff(SELF_HARM) {
 		raise_priority(db, ticket, SELF_HARM).await?
@@ -1343,10 +1339,6 @@ pub(super) async fn end(
 			None
 		};
 		txn.commit().await?;
-		if let Some(settled) = &settled {
-			snooze::wake_after(&state, &settled.ticket, None, settled.reopened).await;
-			state.support_runtime.staff_events().ticket_updated(&settled.ticket);
-		}
 		if let Some(ticket) = ended {
 			state.support_runtime.staff_events().ticket_updated(&ticket);
 		}
@@ -1361,6 +1353,11 @@ pub(super) async fn end(
 			{
 				announce_ticket(&state, &user, ticket).await;
 			}
+		}
+		// The last change in the transaction, so clients end on its state.
+		if let Some(settled) = &settled {
+			state.support_runtime.staff_events().ticket_updated(&settled.ticket);
+			snooze::wake_after(&state, &settled.ticket, None, settled.moved).await;
 		}
 	}
 	if failed {

@@ -636,9 +636,12 @@ pub(super) async fn file(
 	match filed {
 		Ok(created) => {
 			issue_sync::github_worked(&state).await;
-			let recorded: Result<support_issues::Model, DbErr> = async {
+			let recorded: SupportResult<support_issues::Model> = async {
 				let txn = state.database.begin().await?;
-				let issue = mark_filed(&txn, issue.clone(), &created).await?;
+				let (locked, _) = issue_sync::lock_issue(&txn, issue.id)
+					.await?
+					.ok_or(SupportError::NotFound)?;
+				let issue = mark_filed(&txn, locked, &created).await?;
 				issue_event(&txn, ticket.id, "filed", &issue, caller.run_id).await?;
 				txn.commit().await?;
 				Ok(issue)
@@ -674,21 +677,26 @@ pub(super) async fn file(
 			tracing::warn!(%error, repo, "the agent's GitHub filing failed");
 			issue_sync::github_failed(&state).await;
 			let txn = state.database.begin().await?;
-			let retry_at = issue_sync::retry_after(&error, &issue);
-			let mut active: support_issues::ActiveModel = issue.into();
+			let (locked, tickets) = issue_sync::lock_issue(&txn, issue.id)
+				.await?
+				.ok_or(SupportError::NotFound)?;
+			let retry_at = issue_sync::retry_after(&error, &locked);
+			let mut active: support_issues::ActiveModel = locked.into();
 			active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
 			active.retry_at = Set(retry_at);
 			let issue = active.update(&txn).await?;
-			issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
-			let locked = SupportTickets::find_by_id(ticket.id)
-				.lock_exclusive()
-				.one(&txn)
-				.await?
-				.ok_or(SupportError::NotFound)?;
-			let before = locked.clone();
-			let held = issue_sync::hold(&txn, locked, None).await?;
+			// Staff can unlink the ticket while GitHub is called.
+			let mut held = None;
+			if let Some(before) = tickets.into_iter().find(|linked| linked.id == ticket.id)
+			{
+				issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
+				let ticket = issue_sync::hold(&txn, before.clone(), None).await?;
+				held = Some((before, ticket));
+			}
 			txn.commit().await?;
-			after_hold(&state, &before, &held).await;
+			if let Some((before, ticket)) = &held {
+				after_hold(&state, before, ticket).await;
+			}
 			Err(IssueError::GitHubUnavailable { issue_id: issue.id })
 		}
 	}

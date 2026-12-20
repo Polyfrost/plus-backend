@@ -295,7 +295,7 @@ async fn deliver_reply(
 	active.status = Set(status);
 	active.updated_at = Set(now);
 	if !automatic {
-		active.last_reply_at = Set(Some(now));
+		active.last_reply_at = Set(Some(message.created_at));
 		active.pending_since = Set(None);
 		active.reminded_at = Set(None);
 		active.greeting_hold_at = Set(None);
@@ -348,9 +348,9 @@ pub(in crate::api) async fn after_reply(state: &ApiState, sent: &SentReply) {
 		&& sent.message.author_kind != SupportAuthorKind::Auto
 		&& realtime::client_connected(state, user.minecraft_uuid).await
 		&& let Err(error) =
-			tickets::start_pending_clock(&state.database, &sent.ticket).await
+			tickets::player_saw(&state.database, sent.ticket.id, sent.message.id).await
 	{
-		tracing::warn!(error = %error, "couldn't start a support reply clock");
+		tracing::warn!(error = %error, "couldn't record that a player got a reply");
 	}
 }
 

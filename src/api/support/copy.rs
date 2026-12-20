@@ -85,9 +85,6 @@ pub(crate) const OPEN_LINK: &str = "Open link";
 pub(crate) const NOT_ME: &str = "Not me";
 pub(crate) const YOU_REOPENED: &str = "You reopened this ticket";
 pub(crate) const YOU_SOLVED: &str = "You marked this as solved";
-pub(crate) const SOLVED_STILL_OWED: &str = "Thanks! We still owe you something else in \
-                                            this ticket, so it stays open until that's \
-                                            done.";
 pub(crate) const CLOSED_LINE: &str = "Closed";
 pub(crate) const REMOVED_BY_TEAM: &str = "Removed by the Polyfrost team";
 pub(crate) const SAME_PROBLEM: &str = "Same problem";

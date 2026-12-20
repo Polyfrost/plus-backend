@@ -177,10 +177,11 @@ pub(super) fn work_doc(op: TransformOperation) -> TransformOperation {
 			 covered, tickets with `solve_check` or `info_gathering_since` set and an \
 			 unanswered contact message, tickets whose Solved check hasn't asked its \
 			 question yet, agent-owned tickets with a `wake` no finished turn has \
-			 covered (`reason: wake`, with the latest wake's reason in `wake`, the same \
-			 values as the event stream's `wake` event) and agent-owned tickets with an \
-			 audit finding no finished turn has covered (`reason: audit`), oldest \
-			 first. Plain acknowledgements don't count as waiting, except during a \
+			 covered (`reason: wake`) and agent-owned tickets with an audit finding no \
+			 finished turn has covered (`reason: audit`), oldest first. `wake` is the \
+			 latest such wake's reason, with the same values as the event stream's \
+			 `wake` event. It comes with any `reason`, since a message can wait at the \
+			 same time. Plain acknowledgements don't count as waiting, except during a \
 			 Solved check. `ready_at` is when the quiet window after the player's last \
 			 message ends, or when that message was sent if it already looks complete; \
 			 a turn started before it answers `429 quiet_window`. Read it after a \
@@ -240,14 +241,11 @@ pub(super) async fn work(
 				(None, false, None, Some(_)) => WorkReason::Audit,
 				(None, false, None, None) => continue
 			};
-			let wake = matches!(reason, WorkReason::Wake)
-				.then_some(row.wake)
-				.flatten();
 			items.push(WorkItem {
 				ticket_id: row.id,
 				number: row.number,
 				reason,
-				wake,
+				wake: row.wake,
 				waiting_since: waiting_since.or(row.woke_at).or(row.audit_at),
 				ready_at
 			});

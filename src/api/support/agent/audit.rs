@@ -40,6 +40,7 @@ use crate::{
 			SupportResult,
 			agent::{
 				pacing::{self, Pick},
+				tracked,
 				triage::covered_since,
 				turns::lock_ticket
 			},
@@ -79,9 +80,11 @@ const EMPTY: &str = "empty";
 
 const PROMPT: &str =
 	"You audit support tickets that Polyfrost's AI support agent owns while they wait \
-	 on the player, sit on hold or stay open with unfinished issues. You get the agent's working notes and the recent \
-	 conversation, oldest first, with timestamps and the current time.\n\nThe notes \
-	 list each issue with a key, a class, whose turn it is (us or player) and any open \
+	 on the player, sit on hold or stay open with unfinished issues. You get its tracked issues, the agent's \
+	 working notes and the recent conversation, oldest first, with timestamps and the \
+	 current time.\n\nEach tracked issue has a key and a state: open (our turn), \
+	 waiting_player, waiting_release or done. Trust that state over the notes. The \
+	 notes list each issue with a key, a class, whose turn it is (us or player) and any open \
 	 promise, such as a release to announce or a file to check.\n\nReport a problem \
 	 only when one of these is true:\n- dropped_reply: an issue whose turn is us has no \
 	 reply, or a player message was never answered.\n- broken_promise: the agent \
@@ -104,10 +107,11 @@ const CANDIDATES_SQL: &str =
 	 CROSS JOIN LATERAL unnest(r.ticket_ids) AS u(id) WHERE r.status = 'ended' AND \
 	 r.created_at > now() - interval '60 days' GROUP BY u.id) SELECT t.id, t.category, \
 	 t.project_ids FROM support_tickets t LEFT JOIN audited d ON d.id = t.id WHERE \
-	 t.assignment = 'agent' AND t.agent_notes IS NOT NULL AND \
+	 t.assignment = 'agent' AND (t.agent_notes IS NOT NULL OR EXISTS (SELECT 1 FROM \
+	 support_tracked_issues i WHERE i.ticket_id = t.id AND i.state <> 'done')) AND \
 	 (t.agent_paused_until IS NULL OR t.agent_paused_until <= now()) AND \
 	 (t.status IN ('pending', 'on_hold') OR (t.status = 'open' AND EXISTS (SELECT 1 FROM \
-	 support_tracked_issues i WHERE i.ticket_id = t.id AND i.state = 'open') AND NOT \
+	 support_tracked_issues i WHERE i.ticket_id = t.id AND i.state <> 'done') AND NOT \
 	 EXISTS (SELECT 1 FROM support_agent_turns q WHERE q.ticket_id = t.id AND \
 	 q.started_at > now() - interval '2 hours') AND NOT EXISTS (SELECT 1 FROM \
 	 support_messages q WHERE q.ticket_id = t.id AND q.created_at > now() - interval \
@@ -307,15 +311,17 @@ async fn transcript(
 	cipher: &MessageCipher,
 	ticket: &support_tickets::Model,
 	now: DateTime<Utc>
-) -> SupportResult<Option<String>> {
-	let Some(notes) = ticket.agent_notes.as_deref() else {
-		return Ok(None);
+) -> SupportResult<String> {
+	let notes = match ticket.agent_notes.as_deref() {
+		Some(notes) if MessageCipher::key_id_of(notes).is_some() =>
+			cipher.decrypt(notes)?,
+		Some(notes) => notes.to_owned(),
+		None => "none".to_owned()
 	};
-	let notes = if MessageCipher::key_id_of(notes).is_some() {
-		cipher.decrypt(notes)?
-	} else {
-		notes.to_owned()
-	};
+	let mut tracked = tracked::summary(db, cipher, ticket.id).await?;
+	if tracked.is_empty() {
+		"none".clone_into(&mut tracked);
+	}
 	let mut rows: Vec<support_messages::Model> = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket.id))
 		.filter(support_messages::Column::DeletedAt.is_null())
@@ -334,7 +340,8 @@ async fn transcript(
 		.collect();
 	let known = Known::load(db, &items.iter().collect::<Vec<_>>()).await?;
 	let mut text = format!(
-		"Ticket #{} is {}. Now: {}.\n\nAgent notes:\n{}\n\nConversation:\n",
+		"Ticket #{} is {}. Now: {}.\n\nTracked issues:\n{}\n\nAgent notes:\n{}\n\n\
+		 Conversation:\n",
 		ticket.number,
 		match ticket.status {
 			SupportTicketStatus::OnHold => "on hold",
@@ -342,6 +349,7 @@ async fn transcript(
 			_ => "waiting on the player"
 		},
 		now.to_rfc3339(),
+		wrap(Source::Ai, &tracked),
 		wrap(Source::Ai, &notes)
 	);
 	for row in rows {
@@ -362,7 +370,7 @@ async fn transcript(
 			line
 		));
 	}
-	Ok(Some(text))
+	Ok(text)
 }
 
 async fn last_runs(
@@ -527,10 +535,9 @@ async fn start_run(state: &ApiState) -> SupportResult<()> {
 		else {
 			continue;
 		};
-		if let Some(content) = transcript(&state.database, cipher, &ticket, now).await? {
-			requests.push(request(model, id, content));
-			included.push(id);
-		}
+		let content = transcript(&state.database, cipher, &ticket, now).await?;
+		requests.push(request(model, id, content));
+		included.push(id);
 	}
 	let pick = Some((organization, key_ref));
 	if requests.is_empty() {
@@ -938,10 +945,19 @@ mod tests {
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]
 	async fn candidates_include_open_tracked_and_held_tickets() {
+		use chrono::Utc;
+		use entities::prelude::SupportTickets;
 		use migrations::{Migrator, MigratorTrait};
-		use sea_orm::{ConnectionTrait, Database, DbBackend, FromQueryResult, Statement};
+		use sea_orm::{
+			ConnectionTrait,
+			Database,
+			DbBackend,
+			EntityTrait,
+			FromQueryResult,
+			Statement
+		};
 
-		use super::{CANDIDATES_SQL, Candidate};
+		use super::{CANDIDATES_SQL, Candidate, MessageCipher, transcript};
 
 		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
 			return;
@@ -981,6 +997,7 @@ mod tests {
 			id
 		};
 		let open_tracked = make("open", "", &["open"]).await;
+		let open_waiting_player = make("open", "", &["waiting_player"]).await;
 		let open_plain = make("open", "", &[]).await;
 		let on_hold_waiting_player = make("on_hold", "", &["waiting_player"]).await;
 		let pending_plain = make("pending", "", &[]).await;
@@ -988,6 +1005,13 @@ mod tests {
 		let release_only = make("on_hold", "", &["waiting_release"]).await;
 		let release_and_player =
 			make("pending", "", &["waiting_release", "waiting_player"]).await;
+
+		let no_notes = make("pending", "", &["waiting_player"]).await;
+		db.execute_unprepared(&format!(
+			"UPDATE support_tickets SET agent_notes = NULL WHERE id = '{no_notes}'"
+		))
+		.await
+		.expect("test step");
 
 		let found: Vec<Uuid> = Candidate::find_by_statement(Statement::from_sql_and_values(
 			DbBackend::Postgres,
@@ -1001,7 +1025,9 @@ mod tests {
 		.map(|row| row.id)
 		.collect();
 		for id in [
+			no_notes,
 			open_tracked,
+			open_waiting_player,
 			on_hold_waiting_player,
 			pending_plain,
 			release_and_player,
@@ -1011,5 +1037,21 @@ mod tests {
 			assert!(found.contains(&id));
 		}
 		assert!(!found.contains(&open_plain));
+
+		let cipher = MessageCipher::from_config(
+			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"a"
+		)
+		.expect("test step")
+		.expect("test step");
+		let ticket = SupportTickets::find_by_id(no_notes)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let text = transcript(&db, &cipher, &ticket, Utc::now())
+			.await
+			.expect("test step");
+		assert!(text.contains("- k0: waiting_player"), "{text}");
 	}
 }

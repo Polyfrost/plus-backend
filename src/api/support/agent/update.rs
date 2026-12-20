@@ -174,8 +174,8 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Change the ticket's fields as the agent")
 		.description(
 			"`priority` can only be raised. `status` is `pending`, `on_hold` or \
-			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, a tracked \
-			 issue waiting on a release, or puts back a ticket the Solved check took \
+			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, every \
+			 unfinished tracked issue waiting on a release, or puts back a ticket the Solved check took \
 			 off hold. With tracked issues (`support_agent_issues`), `resolved` needs \
 			 every one `done` and `on_hold` needs none `open` (`422 issues_open` names \
 			 them). `resolved` needs a `resolution`: `fixed`, `answered`, `user_error`, \
@@ -338,6 +338,8 @@ async fn macro_allows(
 				.eq(false)
 				.or(support_messages::Column::DraftState.is_not_null())
 		)
+		// A sent draft keeps its id, so only the time it went out orders it.
+		.order_by_desc(support_messages::Column::CreatedAt)
 		.order_by_desc(support_messages::Column::Id)
 		.one(db)
 		.await?;
@@ -481,11 +483,12 @@ async fn check_against(
 	)?;
 	if moving == Some(SupportTicketStatus::OnHold)
 		&& !fields.snoozing()
-		&& !tracked.release_wait
+		&& !tracked.release_only
 		&& !solve_check_took_off_hold(db, ticket).await?
 	{
 		return Err(SupportError::invalid(
-			"on_hold needs a snooze, or a ticket the Solved check took off hold"
+			"on_hold needs a snooze, unfinished tracked issues that all wait on a \
+			 release, or a ticket the Solved check took off hold"
 		));
 	}
 	let workaround = fields
@@ -561,10 +564,12 @@ async fn move_status(
 	if from == to {
 		return Ok(ticket);
 	}
+	let now = Utc::now().fixed_offset();
+	let pending_since = tickets::pending_clock(&ticket, to, now);
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	active.status = Set(to);
-	active.updated_at = Set(Utc::now().fixed_offset());
-	active.pending_since = Set(None);
+	active.updated_at = Set(now);
+	active.pending_since = Set(pending_since);
 	active.reminded_at = Set(None);
 	active.greeting_hold_at = Set(None);
 	let moved = active.update(db).await?;
@@ -1096,6 +1101,7 @@ mod tests {
 		WORKAROUND,
 		apply,
 		apply_queued,
+		macro_allows,
 		macro_resolve,
 		tracked_gate,
 		wait_with
@@ -1249,6 +1255,39 @@ mod tests {
 		let mut active: support_messages::ActiveModel = message.into();
 		active.delivery = Set(SupportMessageDelivery::Held);
 		active.update(db).await.expect("test step")
+	}
+
+	#[tokio::test]
+	async fn a_sent_macro_reply_counts_after_an_automatic_message() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let cipher = cipher();
+		let ticket = new_ticket(&db, AGENT).await;
+		let reply = held_reply(&db, &cipher, &ticket).await;
+		messages::insert(&db, &cipher, NewMessage {
+			ticket_id: ticket.id,
+			author_kind: Some(SupportAuthorKind::Auto),
+			content: "1.2.0 is out",
+			..Default::default()
+		})
+		.await
+		.expect("test step");
+		let found = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_macros (id, name, body, actions) VALUES ('{found}', \
+			 '{found}', 'b', '{{\"resolution\":\"answered\"}}'); UPDATE \
+			 support_messages SET macro_id = '{found}', delivery = 'sent', draft_state = \
+			 'sent', created_at = now() + interval '1 minute' WHERE id = {}",
+			reply.id
+		))
+		.await
+		.expect("test step");
+		assert!(
+			macro_allows(&db, ticket.id, SupportResolution::Answered)
+				.await
+				.expect("test step")
+		);
 	}
 
 	#[tokio::test]

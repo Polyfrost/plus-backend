@@ -50,6 +50,7 @@ use crate::{
 				drafts::{self, Delivered, newer_input},
 				fanout,
 				handoff::{self, Outcome},
+				tracked,
 				turns::{data_loss_after_delivery, lock_ticket, turn_at},
 				update
 			},
@@ -59,6 +60,7 @@ use crate::{
 			history::{self, ReasonQuery},
 			player::{announce_messages, announce_ticket},
 			read_log::{self, Reach},
+			snooze,
 			staff::{
 				access::{ManageGate, StaffGate},
 				events::StaffEvent,
@@ -120,6 +122,7 @@ enum Released {
 		ticket: support_tickets::Model,
 		lines: Vec<support_messages::Model>,
 		moved: bool,
+		rested: bool,
 		handed: Option<Outcome>
 	},
 	Draft(Box<Delivered>)
@@ -236,11 +239,13 @@ async fn release(
 	if let Some(outcome) = &handed {
 		ticket = outcome.ticket().clone();
 	}
+	let (ticket, rested) = tracked::after_delivery(db, ticket).await?;
 	Ok(Some(Released::Reply {
 		sent,
 		ticket,
 		lines,
 		moved,
+		rested,
 		handed
 	}))
 }
@@ -545,6 +550,7 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 			ticket,
 			lines,
 			moved,
+			rested,
 			handed
 		}) => {
 			after_reply(state, &sent).await;
@@ -560,6 +566,7 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 			if let Some(outcome) = &handed {
 				handoff::after(state, outcome).await;
 			}
+			snooze::wake_after(state, &ticket, None, rested).await;
 			if moved {
 				fanout::release_if_off(state, ticket.id).await;
 			}

@@ -79,7 +79,7 @@ pub(super) fn set_event(
 pub(super) struct Ended {
 	pub(super) ticket: support_tickets::Model,
 	pub(super) note: support_messages::Model,
-	pub(super) reopened: bool,
+	pub(super) moved: bool,
 	pub(super) wake: Option<&'static str>
 }
 
@@ -140,7 +140,7 @@ pub(super) async fn end(
 	Ok(Ended {
 		ticket: updated,
 		note,
-		reopened: reopen,
+		moved: reopen,
 		wake
 	})
 }
@@ -164,7 +164,7 @@ pub(super) async fn end_tracked(
 	let note = messages::insert(db, cipher, NewMessage {
 		ticket_id: done.ticket.id,
 		author_kind: Some(SupportAuthorKind::System),
-		content: &copy::tracked_release_reached(key, version, done.reopened),
+		content: &copy::tracked_release_reached(key, version, done.reopened()),
 		internal: true,
 		to_agent: true,
 		..Default::default()
@@ -173,18 +173,20 @@ pub(super) async fn end_tracked(
 	Ok(Ended {
 		ticket: done.ticket,
 		note,
-		reopened: done.reopened,
+		moved: done.moved,
 		wake
 	})
 }
 
+/// Whether a snooze or tracked releases still hold the ticket. Releases hold it
+/// only when every unfinished issue waits on one.
 pub(super) async fn still_waiting(
 	db: &impl ConnectionTrait,
 	ticket: &support_tickets::Model
 ) -> Result<bool, DbErr> {
 	Ok(ticket.snoozed_until.is_some()
 		|| ticket.snooze_release.is_some()
-		|| tracked::unfinished(db, ticket.id).await?.release_wait)
+		|| tracked::unfinished(db, ticket.id).await?.release_only)
 }
 
 pub(super) async fn end_on_reply(
@@ -223,22 +225,22 @@ pub(super) async fn after_end(state: &ApiState, ended: &Ended) {
 			Some(copy::snooze_ended(ticket.number))
 		);
 	}
-	wake_after(state, ticket, ended.wake, ended.reopened).await;
+	wake_after(state, ticket, ended.wake, ended.moved).await;
 }
 
-/// Wakes the agent with `wake` and, when the ticket reopened, shows the player.
-/// Every reopen or wake decided for a snooze or a tracked issue goes through
+/// Wakes the agent with `wake` and, when the ticket's status moved, shows the
+/// player. Every move or wake decided for a snooze or a tracked issue goes through
 /// here after commit.
 pub(in crate::api) async fn wake_after(
 	state: &ApiState,
 	ticket: &support_tickets::Model,
 	wake: Option<&str>,
-	reopened: bool
+	moved: bool
 ) {
 	if let Some(reason) = wake {
 		state.support_runtime.agent_events().wake(ticket, reason);
 	}
-	if !reopened {
+	if !moved {
 		return;
 	}
 	match contacts::by_id(&state.database, ticket.contact_id).await {
@@ -252,7 +254,7 @@ pub(in crate::api) async fn wake_after(
 		}
 		Ok(None) => {}
 		Err(error) =>
-			tracing::warn!(error = %error, "couldn't load a reopened ticket's contact"),
+			tracing::warn!(error = %error, "couldn't load a moved ticket's contact"),
 	}
 }
 

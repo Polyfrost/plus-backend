@@ -62,7 +62,6 @@ use super::issues::{
 	check_personal,
 	clean,
 	issue_event,
-	locked_ticket,
 	mark_filed,
 	neutralize,
 	owner,
@@ -97,6 +96,7 @@ use crate::api::{
 			hold,
 			issue_gone,
 			linked_tickets,
+			lock_issue,
 			move_tickets,
 			remote_of,
 			settle
@@ -860,9 +860,7 @@ async fn set_fix(
 	mod_id: Option<String>
 ) -> SupportResult<()> {
 	let txn = state.database.begin().await?;
-	let issue = SupportIssues::find_by_id(issue_id)
-		.lock_exclusive()
-		.one(&txn)
+	let (issue, mut tickets) = lock_issue(&txn, issue_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	if issue.state != SupportIssueState::ClosedCompleted {
@@ -907,7 +905,6 @@ async fn set_fix(
 	active.fixed_mod_id = Set(mod_id);
 	let issue = active.update(&txn).await?;
 	settle(&txn, issue.id, &[FIXED_VERSION]).await?;
-	let mut tickets = linked_tickets(&txn, issue.id).await?;
 	tickets.retain(|ticket| !told.contains(&ticket.id));
 	add_watches(&txn, &issue, &tickets, Some(staff.user.id)).await?;
 	txn.commit().await?;
@@ -966,9 +963,7 @@ async fn answer_duplicate(
 		None => Some(remote_target(state, &repo, target.number).await?)
 	};
 	let txn = state.database.begin().await?;
-	let issue = SupportIssues::find_by_id(issue_id)
-		.lock_exclusive()
-		.one(&txn)
+	let (issue, _) = lock_issue(&txn, issue_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	let asked = SupportNeedsYou::find()
@@ -1190,9 +1185,7 @@ async fn file_saved(
 		.map_err(|error| SupportError::internal(error.to_string()))?;
 	let recorded: Result<_, IssueError> = async {
 		let txn = db.begin().await?;
-		let locked = SupportIssues::find_by_id(issue.id)
-			.lock_exclusive()
-			.one(&txn)
+		let (locked, linked) = lock_issue(&txn, issue.id)
 			.await?
 			.ok_or(SupportError::NotFound)?;
 		let unowned = locked.created_by.is_none();
@@ -1205,8 +1198,7 @@ async fn file_saved(
 		}
 		let filed = mark_filed(&txn, active.update(&txn).await?, &created).await?;
 		let mut done = Vec::new();
-		for ticket in &tickets {
-			let ticket = locked_ticket(&txn, ticket.id).await?;
+		for ticket in linked {
 			issue_event(&txn, ticket.id, staff.map(|staff| staff.user.id), &filed)
 				.await?;
 			let (contact, user) = owner(&txn, &ticket).await?;
@@ -1276,9 +1268,7 @@ pub(super) async fn discard(
 	};
 	let me = staff.user.id;
 	let txn = state.database.begin().await?;
-	let issue = SupportIssues::find_by_id(path.id)
-		.lock_exclusive()
-		.one(&txn)
+	let (issue, tickets) = lock_issue(&txn, path.id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	if issue.state != SupportIssueState::Draft || issue.number.is_some() {
@@ -1288,10 +1278,7 @@ pub(super) async fn discard(
 		return Err(filing_now());
 	}
 	let mut changed = Vec::new();
-	for ticket in linked_tickets(&txn, issue.id).await? {
-		let ticket = locked_ticket(&txn, ticket.id)
-			.await
-			.map_err(|_| SupportError::NotFound)?;
+	for ticket in tickets {
 		staff.require(&txn, &ticket, Need::Manage).await?;
 		events::write(
 			&txn,
@@ -1456,6 +1443,11 @@ async fn link_ticket(
 	let cipher = state.support_runtime.cipher()?;
 	let me = staff.user.id;
 	let txn = state.database.begin().await?;
+	let ticket = SupportTickets::find_by_id(ticket_id)
+		.lock_exclusive()
+		.one(&txn)
+		.await?
+		.ok_or(SupportError::NotFound)?;
 	let issue = SupportIssues::find_by_id(issue_id)
 		.lock_exclusive()
 		.one(&txn)
@@ -1464,11 +1456,6 @@ async fn link_ticket(
 	if issue.gone_at.is_some() {
 		return Err(issue_gone());
 	}
-	let ticket = SupportTickets::find_by_id(ticket_id)
-		.lock_exclusive()
-		.one(&txn)
-		.await?
-		.ok_or(SupportError::NotFound)?;
 	staff.require(&txn, &ticket, Need::Manage).await?;
 	let inserted = SupportTicketIssues::insert(support_ticket_issues::ActiveModel {
 		ticket_id: Set(ticket.id),
@@ -1583,6 +1570,7 @@ pub(super) async fn unlink(
 ) -> SupportResult<StatusCode> {
 	let txn = state.database.begin().await?;
 	let ticket = SupportTickets::find_by_id(path.ticket_id)
+		.lock_exclusive()
 		.one(&txn)
 		.await?
 		.ok_or(SupportError::NotFound)?;

@@ -517,7 +517,7 @@ async fn pending(
 		.into_iter()
 		.filter_map(|ticket| SnoozeRelease::of(&ticket).map(|release| (ticket, release)))
 		.collect();
-	let waits = tracked::release_waits(db, project.id).await?;
+	let waits = tracked::release_waits(db, project.id, None).await?;
 	let waiting: HashMap<Uuid, support_tickets::Model> = SupportTickets::find()
 		.filter(
 			support_tickets::Column::Id.is_in(
@@ -884,7 +884,7 @@ async fn check_project(
 		let ticket_facts = facts.get(&ticket.id).unwrap_or(&none);
 		if check.reached(ticket_facts, release.mod_id.as_deref(), &release.version)
 			&& let Err(error) =
-				fire_tracked(state, ticket.id, *id, release, snooze::ENDED_BY_RELEASE)
+				fire_tracked(state, ticket.id, *id, release, None, snooze::ENDED_BY_RELEASE)
 					.await
 		{
 			tracing::warn!(ticket = %ticket.id, error = %error, "a tracked issue's release wait failed to end");
@@ -1220,6 +1220,7 @@ async fn fire_tracked(
 	ticket_id: Uuid,
 	id: i64,
 	expected: &SnoozeRelease,
+	issue_id: Option<Uuid>,
 	reason: &'static str
 ) -> SupportResult<bool> {
 	let cipher = state.support_runtime.cipher()?;
@@ -1228,7 +1229,7 @@ async fn fire_tracked(
 		return Ok(false);
 	};
 	let Some((key, release)) =
-		tracked::reopen_on_release(&txn, id, ticket.id, expected).await?
+		tracked::reopen_on_release(&txn, id, ticket.id, expected, issue_id).await?
 	else {
 		return Ok(false);
 	};
@@ -1292,13 +1293,13 @@ pub(in crate::api) async fn send_incident_fix(
 		incident.id,
 		"fix_sent"
 	);
-	snooze::wake_after(state, ticket, sent.wake, sent.reopened).await;
+	snooze::wake_after(state, ticket, sent.wake, sent.moved).await;
 	Ok(true)
 }
 
 pub(in crate::api) struct FixSent {
 	pub(in crate::api) delivered: Delivered,
-	pub(in crate::api) reopened: bool,
+	pub(in crate::api) moved: bool,
 	pub(in crate::api) wake: Option<&'static str>
 }
 
@@ -1335,7 +1336,7 @@ pub(in crate::api) async fn fix_ticket(
 		delivered.ticket.status,
 		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
 	);
-	let mut reopened = false;
+	let mut moved = false;
 	let mut wake = None;
 	if live {
 		let resolved = tickets::auto_resolve(
@@ -1352,7 +1353,7 @@ pub(in crate::api) async fn fix_ticket(
 			Ok(resolved) => resolved,
 			Err(kept) => {
 				let left = incidents::leave(db, kept.ticket, None, "fix").await?;
-				reopened = left.reopened;
+				moved = left.moved;
 				wake = left.wake;
 				left.ticket
 			}
@@ -1372,7 +1373,7 @@ pub(in crate::api) async fn fix_ticket(
 	.await?;
 	Ok(Some(FixSent {
 		delivered,
-		reopened,
+		moved,
 		wake
 	}))
 }
@@ -1434,7 +1435,7 @@ pub(in crate::api) async fn shipped(
 			mod_id,
 			&release.version,
 			release.mod_id.as_deref()
-		) && fire_tracked(state, ticket.id, *id, release, snooze::ENDED_BY_SHIPPED)
+		) && fire_tracked(state, ticket.id, *id, release, None, snooze::ENDED_BY_SHIPPED)
 			.await?
 		{
 			fired.snoozes += 1;
@@ -1464,12 +1465,11 @@ pub(in crate::api) async fn shipped(
 
 pub(in crate::api) async fn issue_shipped(
 	state: &ApiState,
+	project: &support_projects::Model,
 	issue: &support_issues::Model,
 	actor: i32
 ) -> SupportResult<Fired> {
-	let project_id = issue.project_id.ok_or_else(|| {
-		SupportError::conflict("no_project", "This issue has no project to ship")
-	})?;
+	let project_id = project.id;
 	let linked: Vec<Uuid> = SupportTicketIssues::find()
 		.filter(support_ticket_issues::Column::IssueId.eq(issue.id))
 		.all(&state.database)
@@ -1534,6 +1534,33 @@ pub(in crate::api) async fn issue_shipped(
 			if fire_watch(state, watch_id).await? {
 				fired.watches += 1;
 			}
+		}
+	}
+	for (id, ticket_id, release) in
+		tracked::release_waits(&state.database, project_id, Some(issue.id)).await?
+	{
+		// Without a fixed version, staff's word that the fix is out is all there is.
+		let reached = issue.fixed_in_version.as_deref().is_none_or(|version| {
+			shipped_match(
+				project.release_source == SOURCE_BUNDLES,
+				version,
+				issue.fixed_mod_id.as_deref(),
+				&release.version,
+				release.mod_id.as_deref()
+			)
+		});
+		if reached
+			&& fire_tracked(
+				state,
+				ticket_id,
+				id,
+				&release,
+				Some(issue.id),
+				snooze::ENDED_BY_SHIPPED
+			)
+			.await?
+		{
+			fired.snoozes += 1;
 		}
 	}
 	SupportNeedsYou::update_many()

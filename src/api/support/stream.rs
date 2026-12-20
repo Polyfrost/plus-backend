@@ -21,10 +21,8 @@ use entities::{
 	sea_orm_active_enums::{
 		SupportAttachmentKind,
 		SupportAttachmentStorage,
-		SupportAuthorKind,
 		SupportDeliveryKind,
-		SupportDeliveryStatus,
-		SupportTicketStatus
+		SupportDeliveryStatus
 	},
 	support_attachments,
 	support_deliveries,
@@ -41,7 +39,6 @@ use sea_orm::{
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
-	QueryOrder,
 	QuerySelect,
 	Set,
 	Statement,
@@ -71,9 +68,11 @@ use crate::{
 			events,
 			feed,
 			panel,
+			realtime,
 			rules,
 			staff::replies::MESSAGE_DELETED,
-			switcher
+			switcher,
+			tickets
 		}
 	},
 	utils::encryption::MessageCipher
@@ -783,31 +782,10 @@ async fn sent(
 					)
 					.count(&txn)
 					.await?;
-				let latest_reply = SupportMessages::find()
-					.filter(support_messages::Column::TicketId.eq(ticket_id))
-					.filter(support_messages::Column::Internal.eq(false))
-					.filter(support_messages::Column::DeletedAt.is_null())
-					.filter(support_messages::Column::AuthorKind.is_in([
-						SupportAuthorKind::Staff,
-						SupportAuthorKind::Agent,
-						SupportAuthorKind::Auto
-					]))
-					.order_by_desc(support_messages::Column::Id)
-					.one(&txn)
-					.await?;
 				if pieces_left == 0
-					&& latest_reply.is_some_and(|reply| reply.id == message_id)
+					&& realtime::latest_reply_id(&txn, ticket_id).await? == Some(message_id)
 				{
-					SupportTickets::update_many()
-						.col_expr(support_tickets::Column::PendingSince, Expr::value(now))
-						.filter(support_tickets::Column::Id.eq(ticket_id))
-						.filter(
-							support_tickets::Column::Status
-								.eq(SupportTicketStatus::Pending)
-						)
-						.filter(support_tickets::Column::PendingSince.is_null())
-						.exec(&txn)
-						.await?;
+					tickets::player_saw(&txn, ticket_id, message_id).await?;
 				}
 			}
 		}
