@@ -1514,8 +1514,8 @@ pub(super) fn upsert_doc(op: TransformOperation) -> TransformOperation {
 			 or `pending` while one is `open`, nor set `pending` while every unfinished \
 			 one is `waiting_release` (use `on_hold`). Your replies leave the ticket \
 			 `open` in those cases. Setting one `open` on a `pending` or `on_hold` \
-			 ticket reopens it, unless it's in an incident. When staff, a rule resolve \
-			 or close the ticket, its unfinished issues become `done` with the ticket's \
+			 ticket reopens it, unless it's in an incident. When staff resolve or \
+			 close the ticket, or the player presses Solved, its unfinished issues become `done` with the ticket's \
 			 resolution. The no-reply clock finishes only the `waiting_player` ones \
 			 while another is `open` or `waiting_release`, and the ticket goes back to \
 			 `open` or `on_hold`. At most 20 per ticket (`422 too_many`). Same \
