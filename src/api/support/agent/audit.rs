@@ -104,17 +104,14 @@ const CANDIDATES_SQL: &str =
 	 CROSS JOIN LATERAL unnest(r.ticket_ids) AS u(id) WHERE r.status = 'ended' AND \
 	 r.created_at > now() - interval '60 days' GROUP BY u.id) SELECT t.id, t.category, \
 	 t.project_ids FROM support_tickets t LEFT JOIN audited d ON d.id = t.id WHERE \
-	 t.assignment = 'agent' AND t.agent_notes IS NOT NULL AND t.snoozed_until IS NULL AND t.snooze_release IS NULL \
-	 AND (t.agent_paused_until IS NULL OR t.agent_paused_until <= now()) AND \
+	 t.assignment = 'agent' AND t.agent_notes IS NOT NULL AND \
+	 (t.agent_paused_until IS NULL OR t.agent_paused_until <= now()) AND \
 	 (t.status IN ('pending', 'on_hold') OR (t.status = 'open' AND EXISTS (SELECT 1 FROM \
 	 support_tracked_issues i WHERE i.ticket_id = t.id AND i.state = 'open') AND NOT \
 	 EXISTS (SELECT 1 FROM support_agent_turns q WHERE q.ticket_id = t.id AND \
 	 q.started_at > now() - interval '2 hours') AND NOT EXISTS (SELECT 1 FROM \
 	 support_messages q WHERE q.ticket_id = t.id AND q.created_at > now() - interval \
-	 '2 hours'))) AND NOT (EXISTS (SELECT 1 FROM support_tracked_issues i WHERE \
-	 i.ticket_id = t.id AND i.state = 'waiting_release') AND NOT EXISTS (SELECT 1 FROM \
-	 support_tracked_issues i WHERE i.ticket_id = t.id AND i.state IN ('open', \
-	 'waiting_player'))) AND NOT EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = \
+	 '2 hours'))) AND NOT EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = \
 	 'audit' AND e.created_at > COALESCE((SELECT MAX(a.started_at) FROM \
 	 support_agent_turns a WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND \
 	 a.outcome IS DISTINCT FROM 'error'), '-infinity'::timestamptz)) ORDER BY (t.id = \
@@ -613,9 +610,7 @@ async fn record_finding(
 			SupportTicketStatus::Open
 				| SupportTicketStatus::Pending
 				| SupportTicketStatus::OnHold
-		) || ticket.snoozed_until.is_some()
-		|| ticket.snooze_release.is_some()
-	{
+		) {
 		return Ok(false);
 	}
 	let event_id = events::write(
@@ -942,7 +937,7 @@ mod tests {
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]
-	async fn candidates_skip_snoozed_and_release_waiting_tickets() {
+	async fn candidates_include_open_tracked_and_held_tickets() {
 		use migrations::{Migrator, MigratorTrait};
 		use sea_orm::{ConnectionTrait, Database, DbBackend, FromQueryResult, Statement};
 
@@ -1005,11 +1000,16 @@ mod tests {
 		.into_iter()
 		.map(|row| row.id)
 		.collect();
-		for id in [open_tracked, on_hold_waiting_player, pending_plain, release_and_player] {
+		for id in [
+			open_tracked,
+			on_hold_waiting_player,
+			pending_plain,
+			release_and_player,
+			snoozed,
+			release_only
+		] {
 			assert!(found.contains(&id));
 		}
-		for id in [open_plain, snoozed, release_only] {
-			assert!(!found.contains(&id));
-		}
+		assert!(!found.contains(&open_plain));
 	}
 }
