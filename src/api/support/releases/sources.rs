@@ -117,6 +117,8 @@ pub(super) fn modrinth_out(
 #[derive(Debug, Clone, Default)]
 pub(super) struct BundledMod {
 	pub(super) project: String,
+	/// The pack's own lowercase name for the file, which mod IDs often match.
+	pub(super) alias: Option<String>,
 	pub(super) version: String
 }
 
@@ -140,7 +142,10 @@ impl BundleIndex {
 			.any(|(_, mods)| {
 				let mut found = mods
 					.iter()
-					.filter(|bundled| bundled.project == project)
+					.filter(|bundled| {
+						bundled.project == project
+							|| bundled.alias.as_deref() == Some(lowered.as_str())
+					})
 					.peekable();
 				found.peek().is_some()
 					&& found.all(|bundled| at_least(&bundled.version, target))
@@ -249,7 +254,6 @@ enum PackVersion {
 #[derive(Debug, Clone)]
 struct PackMod {
 	project: String,
-	/// The pack's own name for the file, which mod IDs often match.
 	alias: Option<String>,
 	version: PackVersion
 }
@@ -330,13 +334,13 @@ fn read_index(bytes: Vec<u8>) -> Result<Vec<PackMod>, SourceError> {
 				version_ref(url)
 					.map(|(project, version)| PackMod {
 						project,
-						alias: file.id.clone(),
+						alias: file.id.as_deref().map(str::to_lowercase),
 						version: pack_version(version)
 					})
 					.or_else(|| {
 						github_ref(url).map(|(project, tag)| PackMod {
 							project,
-							alias: file.id.clone(),
+							alias: file.id.as_deref().map(str::to_lowercase),
 							version: PackVersion::Tag(tag)
 						})
 					})
@@ -472,7 +476,6 @@ impl Sources {
 			get_json(client, &format!("{BUNDLES_HOST}{BUNDLES_METADATA}"), &[]).await?;
 		let mut index = BundleIndex::default();
 		let mut seen = HashSet::new();
-		let mut aliases = Vec::new();
 		for (minecraft, loaders) in metadata.versions {
 			for (loader, packs) in loaders {
 				let mut mods = Vec::new();
@@ -501,11 +504,6 @@ impl Sources {
 						.collect()
 				)
 				.await?;
-				for entry in &mods {
-					if let Some(alias) = &entry.alias {
-						aliases.push((alias.to_lowercase(), entry.project.clone()));
-					}
-				}
 				let named = mods
 					.into_iter()
 					.filter_map(|entry| {
@@ -516,7 +514,8 @@ impl Sources {
 						};
 						Some(BundledMod {
 							version,
-							project: entry.project
+							project: entry.project,
+							alias: entry.alias
 						})
 					})
 					.collect();
@@ -539,9 +538,6 @@ impl Sources {
 			if let Some(slug) = self.project_slugs.get(&project) {
 				index.slugs.insert(slug.to_lowercase(), project);
 			}
-		}
-		for (alias, project) in aliases {
-			index.slugs.entry(alias).or_insert(project);
 		}
 		Ok(index)
 	}
@@ -707,6 +703,7 @@ mod tests {
 			.insert(("1.21.1".to_owned(), "fabric".to_owned()), vec![
 				BundledMod {
 					project: "abc".to_owned(),
+					alias: None,
 					version: "2.0.0".to_owned()
 				},
 			]);
@@ -731,11 +728,16 @@ mod tests {
 			.packs
 			.insert(("1.8.9".to_owned(), "ornithe".to_owned()), vec![BundledMod {
 				project: "DQKdq5re".to_owned(),
+				alias: Some("betterhurtcam".to_owned()),
 				version: "1.15.3".to_owned()
 			}]);
 		index
-			.slugs
-			.insert("betterhurtcam".to_owned(), "DQKdq5re".to_owned());
+			.packs
+			.insert(("1.21.1".to_owned(), "fabric".to_owned()), vec![BundledMod {
+				project: "Ha28R6CL".to_owned(),
+				alias: Some("ha28r6cl".to_owned()),
+				version: "1.14.4".to_owned()
+			}]);
 		let log = "[main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
 		           0.16.14\n[main/INFO]: Loading 2 mods:\n\t- betterhurtcam 1.15.2\n\t- \
 		           osl 0.16.3\n";
@@ -748,5 +750,6 @@ mod tests {
 		assert!(index.has(&facts, "DQKdq5re", "1.15.3"));
 		assert!(index.has(&facts, "betterhurtcam", "1.15.3"));
 		assert!(!index.has(&facts, "betterhurtcam", "1.15.4"));
+		assert!(!index.has(&facts, "Ha28R6CL", "1.0.0"));
 	}
 }
