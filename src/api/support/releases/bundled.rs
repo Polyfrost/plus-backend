@@ -210,5 +210,11 @@ mod tests {
 		index.packs.remove(&("26.3".to_owned(), "fabric".to_owned()));
 		pack(&mut index, "1.21.11", "fabricmc/fabric-language-kotlin", "1.14.4");
 		assert_eq!(reached(refs, &index, &unknown, "1.14.4"), Some(true));
+		pack(&mut index, "26.3", "Ha28R6CL", "");
+		assert_eq!(
+			reached(refs, &index, &unknown, "1.14.4"),
+			Some(false),
+			"a build Modrinth didn't name a version for has no fix yet"
+		);
 	}
 }

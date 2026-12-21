@@ -521,18 +521,20 @@ impl Sources {
 						.collect()
 				)
 				.await?;
+				// A version Modrinth didn't name stays in with no number, so the pack
+				// still ships the mod but never counts as having a fix.
 				let named = mods
 					.into_iter()
-					.filter_map(|entry| {
+					.map(|entry| {
 						let version = match entry.version {
 							PackVersion::Modrinth(id) =>
-								self.version_numbers.get(&id)?.clone(),
+								self.version_numbers.get(&id).cloned().unwrap_or_default(),
 							PackVersion::Tag(tag) => tag
 						};
-						Some(BundledMod {
+						BundledMod {
 							version,
 							project: entry.project
-						})
+						}
 					})
 					.collect();
 				index
