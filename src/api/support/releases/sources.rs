@@ -117,8 +117,6 @@ pub(super) fn modrinth_out(
 #[derive(Debug, Clone, Default)]
 pub(super) struct BundledMod {
 	pub(super) project: String,
-	/// The pack's own lowercase name for the file, which mod IDs often match.
-	pub(super) alias: Option<String>,
 	pub(super) version: String
 }
 
@@ -131,26 +129,18 @@ pub(super) struct BundleIndex {
 impl BundleIndex {
 	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
 		let lowered = project.to_lowercase();
-		let slug = self.slugs.get(&lowered);
-		let project = match slug {
+		let project = match self.slugs.get(&lowered) {
 			Some(id) => id.as_str(),
 			None if project.contains('/') => lowered.as_str(),
 			None => project
 		};
-		// Pack file names stand in only for names that aren't a real project or slug.
-		let alias = (slug.is_none()
-			&& !self.packs.values().flatten().any(|bundled| bundled.project == project))
-		.then_some(lowered.as_str());
 		self.packs
 			.iter()
 			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
 			.any(|(_, mods)| {
 				let mut found = mods
 					.iter()
-					.filter(|bundled| {
-						bundled.project == project
-							|| (alias.is_some() && bundled.alias.as_deref() == alias)
-					})
+					.filter(|bundled| bundled.project == project)
 					.peekable();
 				found.peek().is_some()
 					&& found.all(|bundled| at_least(&bundled.version, target))
@@ -179,8 +169,6 @@ struct PackIndex {
 
 #[derive(Debug, Deserialize)]
 struct PackFile {
-	#[serde(default)]
-	id: Option<String>,
 	#[serde(default)]
 	downloads: Vec<String>,
 	#[serde(default = "enabled_by_default")]
@@ -259,7 +247,6 @@ enum PackVersion {
 #[derive(Debug, Clone)]
 struct PackMod {
 	project: String,
-	alias: Option<String>,
 	version: PackVersion
 }
 
@@ -339,13 +326,11 @@ fn read_index(bytes: Vec<u8>) -> Result<Vec<PackMod>, SourceError> {
 				version_ref(url)
 					.map(|(project, version)| PackMod {
 						project,
-						alias: file.id.as_deref().map(str::to_lowercase),
 						version: pack_version(version)
 					})
 					.or_else(|| {
 						github_ref(url).map(|(project, tag)| PackMod {
 							project,
-							alias: file.id.as_deref().map(str::to_lowercase),
 							version: PackVersion::Tag(tag)
 						})
 					})
@@ -519,8 +504,7 @@ impl Sources {
 						};
 						Some(BundledMod {
 							version,
-							project: entry.project,
-							alias: entry.alias
+							project: entry.project
 						})
 					})
 					.collect();
@@ -683,7 +667,6 @@ mod tests {
 		let bytes = zip.finish().unwrap().into_inner();
 		let mods = read_index(bytes).unwrap();
 		assert_eq!(mods[0].project, "DQKdq5re");
-		assert_eq!(mods[0].alias.as_deref(), Some("betterhurtcam"));
 	}
 
 	#[test]
@@ -708,7 +691,6 @@ mod tests {
 			.insert(("1.21.1".to_owned(), "fabric".to_owned()), vec![
 				BundledMod {
 					project: "abc".to_owned(),
-					alias: None,
 					version: "2.0.0".to_owned()
 				},
 			]);
@@ -733,14 +715,12 @@ mod tests {
 			.packs
 			.insert(("1.8.9".to_owned(), "ornithe".to_owned()), vec![BundledMod {
 				project: "DQKdq5re".to_owned(),
-				alias: Some("betterhurtcam".to_owned()),
 				version: "1.15.3".to_owned()
 			}]);
 		index
 			.packs
 			.insert(("1.21.1".to_owned(), "fabric".to_owned()), vec![BundledMod {
 				project: "Ha28R6CL".to_owned(),
-				alias: Some("ha28r6cl".to_owned()),
 				version: "1.14.4".to_owned()
 			}]);
 		let log = "[main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
@@ -753,18 +733,7 @@ mod tests {
 		});
 		let facts = Facts::of(None, Some(&summary));
 		assert!(index.has(&facts, "DQKdq5re", "1.15.3"));
-		assert!(index.has(&facts, "betterhurtcam", "1.15.3"));
-		assert!(!index.has(&facts, "betterhurtcam", "1.15.4"));
+		assert!(!index.has(&facts, "DQKdq5re", "1.15.4"));
 		assert!(!index.has(&facts, "Ha28R6CL", "1.0.0"));
-		index.packs.get_mut(&("1.8.9".to_owned(), "ornithe".to_owned())).unwrap().push(
-			BundledMod {
-				project: "polyfrost/spark".to_owned(),
-				alias: Some("spark".to_owned()),
-				version: "1.10.194".to_owned()
-			}
-		);
-		assert!(index.has(&facts, "spark", "1.10.194"));
-		index.slugs.insert("spark".to_owned(), "l6YH9Als".to_owned());
-		assert!(!index.has(&facts, "spark", "1.10.109"));
 	}
 }
