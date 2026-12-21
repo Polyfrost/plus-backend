@@ -2,6 +2,7 @@
 
 mod analytics_rollup;
 mod instrumentation;
+mod mod_usage;
 mod perf_daily;
 mod perf_regression;
 mod persistence;
@@ -276,6 +277,7 @@ impl ApiState {
 		let catalog_updates = spawn_catalog_notifier(realtime.clone());
 		persistence::spawn_playtime_flush(database.clone(), realtime.playtime.clone());
 		analytics_rollup::spawn_analytics_rollup(database.clone());
+		mod_usage::spawn_mod_usage_refresh(database.clone());
 		perf_regression::spawn_perf_regression(
 			database.clone(),
 			args.perf_regression_webhook.clone(),
