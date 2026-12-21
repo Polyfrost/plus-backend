@@ -688,4 +688,19 @@ mod tests {
 		};
 		assert!(!index.has(&other, "abc", "1.0.0"));
 	}
+
+	#[test]
+	fn log_only_ornithe_tickets_match_the_ornithe_bundle() {
+		let mut index = BundleIndex::default();
+		index
+			.packs
+			.insert(("1.8.9".to_owned(), "ornithe".to_owned()), vec![BundledMod {
+				project: "abc".to_owned(),
+				version: "1.15.3".to_owned()
+			}]);
+		let summary = json!({ "minecraft_version": "1.8.9", "loader": "ornithe" });
+		let facts = Facts::of(None, Some(&summary));
+		assert!(facts.fits("1.8.9", "ornithe"));
+		assert!(index.has(&facts, "abc", "1.15.3"));
+	}
 }
