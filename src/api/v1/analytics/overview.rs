@@ -6,16 +6,15 @@ use axum::{
 	extract::{Query, State},
 };
 use chrono::{Days, NaiveDate, Utc};
-use entities::{analytics_daily, ownership_grant, player_owned_cosmetic, prelude::*, user};
+use entities::{analytics_daily, ownership_grant, prelude::*, user};
 use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait as _, ConnectionTrait as _, DatabaseConnection, DbErr, EntityTrait,
-	FromQueryResult, PaginatorTrait as _, QueryFilter as _, QuerySelect as _,
-	QueryTrait as _,
-	sea_query::{Alias, Asterisk, Expr, Func, SimpleExpr},
+	ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
+	PaginatorTrait as _, QueryFilter as _, QuerySelect as _, sea_query::Alias,
 };
 use serde::Serialize;
+use serde_json::{Value, from_value};
 
 use super::{
 	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, filter_date_period,
@@ -26,7 +25,7 @@ use crate::{
 	api::ApiState,
 	database::{
 		MONTHLY_WINDOW, active_players, count_acquired, count_first_logins,
-		first_logins, owned_cosmetic_key,
+		owned_items_histogram,
 	},
 };
 
@@ -38,71 +37,6 @@ static OVERVIEWS: LazyLock<Cache<AnalyticsPeriod, AnalyticsOverviewResponse>> =
 			.time_to_live(Duration::from_secs(5 * 60))
 			.build()
 	});
-
-/// Buckets in the database, so the result is one row however many players.
-async fn owned_items_histogram(
-	database: &DatabaseConnection,
-	period: AnalyticsPeriod,
-) -> Result<OwnedItemsCounts, sea_orm::DbErr> {
-	let owned = Alias::new("owned");
-
-	// Only players, so it shares `total_users` as its denominator.
-	let per_player = filter_timestamp_period(
-		PlayerOwnedCosmetic::find(),
-		player_owned_cosmetic::Column::AcquiredAt,
-		period,
-	)
-	.filter(
-		player_owned_cosmetic::Column::PlayerId
-			.in_subquery(first_logins(None, period.end_timestamp_exclusive()).into_query()),
-	)
-	.inner_join(Cosmetic)
-	.select_only()
-	.column(player_owned_cosmetic::Column::PlayerId)
-	.column_as(
-		Expr::expr(Func::count_distinct(owned_cosmetic_key())),
-		"owned",
-	)
-	.group_by(player_owned_cosmetic::Column::PlayerId)
-	.into_query();
-
-	// Summing over no rows gives NULL rather than 0.
-	let bucket = |condition: SimpleExpr| {
-		SimpleExpr::from(Func::coalesce([
-			Expr::expr(Expr::case(condition, 1).finally(0)).sum(),
-			Expr::val(0i64).into(),
-		]))
-	};
-
-	let query = sea_orm::sea_query::Query::select()
-		.expr_as(
-			Func::coalesce([
-				Expr::col(owned.clone()).sum().cast_as(Alias::new("bigint")),
-				Expr::val(0i64).into(),
-			]),
-			Alias::new("total_owned_items"),
-		)
-		.expr_as(Expr::col(Asterisk).count(), Alias::new("users_with_any"))
-		.expr_as(bucket(Expr::col(owned.clone()).eq(1)), Alias::new("one"))
-		.expr_as(
-			bucket(Expr::col(owned.clone()).between(2, 5)),
-			Alias::new("two_5"),
-		)
-		.expr_as(
-			bucket(Expr::col(owned.clone()).between(6, 10)),
-			Alias::new("six_10"),
-		)
-		.expr_as(bucket(Expr::col(owned).gte(11)), Alias::new("eleven_plus"))
-		.from_subquery(per_player, Alias::new("per_player"))
-		.to_owned();
-
-	let backend = database.get_database_backend();
-
-	Ok(OwnedItemsCounts::find_by_statement(backend.build(&query))
-		.one(database)
-		.await?
-		.unwrap_or_default())
-}
 
 pub(super) fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getAnalyticsOverview")
@@ -122,7 +56,8 @@ pub(super) fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 the end of the period, including ones only looked up, gifted or met in a \
 			 lobby, and `never_logged_in` those of them without a login by then. \
 			 `playtime.average_seconds_per_user` is per player active in the period. \
-			 Results are cached for five minutes.",
+			 Owned items come from the daily rollup's row for `end`, so today's can be \
+			 up to an hour old. Results are cached for five minutes.",
 		)
 		.tag("analytics")
 }
@@ -168,16 +103,6 @@ pub(super) struct OwnedItemsDistribution {
 	#[serde(rename = "6_10")]
 	six_10: i64,
 	#[serde(rename = "11_plus")]
-	eleven_plus: i64,
-}
-
-#[derive(Debug, Default, FromQueryResult)]
-pub(super) struct OwnedItemsCounts {
-	total_owned_items: i64,
-	users_with_any: i64,
-	one: i64,
-	two_5: i64,
-	six_10: i64,
 	eleven_plus: i64,
 }
 
@@ -262,12 +187,14 @@ async fn load(
 		filter_timestamp_period(User::find(), user::Column::CreatedAt, up_to_end)
 			.count(database)
 			.await?;
-	let stored_mau = AnalyticsDaily::find_by_id(window_end)
+	let stored = AnalyticsDaily::find_by_id(window_end)
 		.select_only()
 		.column(analytics_daily::Column::Mau)
-		.into_tuple::<i32>()
+		.column(analytics_daily::Column::OwnedItems)
+		.into_tuple::<(i32, Option<Value>)>()
 		.one(database)
 		.await?;
+	let (stored_mau, stored_owned) = stored.unzip();
 	let monthly_active_users = match stored_mau {
 		Some(mau) => i64::from(mau),
 		None =>
@@ -284,7 +211,10 @@ async fn load(
 				.await? as i64
 		};
 	let linked_accounts = linked_account_totals(database, period.end).await?;
-	let owned_counts = owned_items_histogram(database, up_to_end).await?;
+	let owned_counts = match stored_owned.flatten().map(from_value) {
+		Some(Ok(owned)) => owned,
+		_ => owned_items_histogram(database, period.end_timestamp_exclusive()).await?,
+	};
 	let items_acquired = count_acquired(
 		database,
 		filter_timestamp_period(

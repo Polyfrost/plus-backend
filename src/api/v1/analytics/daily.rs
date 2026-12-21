@@ -6,26 +6,19 @@ use axum::{
 	extract::{Query, State},
 };
 use chrono::{NaiveDate, Utc};
-use entities::{analytics_daily, analytics_hourly, prelude::*};
+use entities::{analytics_daily, prelude::*};
 use schemars::JsonSchema;
-use sea_orm::{
-	ColumnTrait as _, EntityTrait, QueryFilter as _, QueryOrder as _, QuerySelect as _,
-	sea_query::{Alias, Expr},
-};
+use sea_orm::{ColumnTrait as _, EntityTrait, QueryFilter as _, QueryOrder as _};
 use serde::Serialize;
 use serde_json::from_value;
 
 use super::{
-	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, end_exclusive,
-	resolve_series_bounds, utc_day,
+	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, resolve_series_bounds,
 };
-use crate::{
-	api::{
-		ApiState,
-		permissions::{self, Require, perm},
-		state::ANALYTICS_DAILY_JOB,
-	},
-	utils::time::start_of_day,
+use crate::api::{
+	ApiState,
+	permissions::{self, Require, perm},
+	state::ANALYTICS_DAILY_JOB,
 };
 
 pub(super) fn daily_doc(op: TransformOperation) -> TransformOperation {
@@ -118,7 +111,7 @@ impl From<analytics_daily::Model> for DailyPoint {
 			total_users: row.total_users,
 			playtime_seconds: row.playtime_seconds,
 			sessions: row.sessions,
-			peak_concurrent: 0,
+			peak_concurrent: row.peak_concurrent,
 			cosmetics_acquired: row.cosmetics_acquired,
 			cosmetics_acquired_paid: Some(row.cosmetics_acquired_paid),
 			cosmetics_acquired_free: Some(row.cosmetics_acquired_free),
@@ -152,22 +145,6 @@ pub(super) async fn daily_endpoint(
 	let (start, end) =
 		resolve_series_bounds(period.validate()?, Utc::now().date_naive())?;
 
-	let peaks: HashMap<NaiveDate, i32> = AnalyticsHourly::find()
-		.filter(analytics_hourly::Column::HourStart.gte(start_of_day(start)))
-		.filter(analytics_hourly::Column::HourStart.lt(end_exclusive(end)))
-		.select_only()
-		.column_as(
-			utc_day(Expr::col(analytics_hourly::Column::HourStart).into()),
-			"day",
-		)
-		.column_as(analytics_hourly::Column::PeakConcurrent.max(), "peak")
-		.group_by(Expr::col(Alias::new("day")))
-		.into_tuple::<(NaiveDate, i32)>()
-		.all(&state.database)
-		.await?
-		.into_iter()
-		.collect();
-
 	let days = AnalyticsDaily::find()
 		.filter(analytics_daily::Column::Day.gte(start))
 		.filter(analytics_daily::Column::Day.lte(end))
@@ -177,7 +154,6 @@ pub(super) async fn daily_endpoint(
 		.into_iter()
 		.map(DailyPoint::from)
 		.map(|mut point| {
-			point.peak_concurrent = peaks.get(&point.day).copied().unwrap_or(0);
 			if !permissions::has(granted, perm::VIEW_REVENUE) {
 				point.hide_sales();
 			}

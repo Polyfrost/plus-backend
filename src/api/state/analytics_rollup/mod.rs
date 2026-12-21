@@ -119,16 +119,20 @@ async fn run_rollup(database: &DatabaseConnection, full: bool) -> Result<Rollup,
 	let mut day = from;
 	while day <= to {
 		let spans = hourly::session_spans_for_day(&txn, day).await?;
+		let buckets = block_in_place(|| hourly::bucket_sessions_into_hours(day, &spans));
+		let peak_concurrent = buckets.iter().map(|bucket| bucket.peak_concurrent).max();
 		rows.push(
-			daily::collect_day(&txn, day, hourly::sessions_started(day, &spans), full)
-				.await?,
+			daily::collect_day(
+				&txn,
+				day,
+				hourly::sessions_started(day, &spans),
+				peak_concurrent.unwrap_or_default(),
+				full,
+			)
+			.await?,
 		);
 
-		hourly.extend(hourly::hourly_rows(
-			day,
-			block_in_place(|| hourly::bucket_sessions_into_hours(day, &spans)),
-			computed_at,
-		));
+		hourly.extend(hourly::hourly_rows(day, buckets, computed_at));
 		lengths.extend(hourly::session_length_rows(day, &spans, computed_at));
 		items.extend(catalog::item_rows(&txn, day, &keys, computed_at).await?);
 		countries.extend(country::country_rows(&txn, day, &spans, computed_at).await?);
