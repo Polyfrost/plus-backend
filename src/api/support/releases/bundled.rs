@@ -5,7 +5,7 @@ use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
 use super::{
 	SOURCE_BUNDLES,
-	sources::{BundleIndex, BundledMods, Facts, FeedMod, bundle_project}
+	sources::{BundleIndex, BundledMods, Facts, FeedMod, index_project}
 };
 use crate::api::{
 	ApiState,
@@ -49,7 +49,7 @@ pub(super) fn refs(feed: &[FeedMod]) -> BundleRefs {
 	for build in feed.iter().flat_map(|bundled| &bundled.builds) {
 		let (Some(loader), Some(project)) = (
 			build.loader.as_deref(),
-			build.url.as_deref().and_then(bundle_project)
+			build.url.as_deref().and_then(|url| index_project(url, build.id.as_deref()))
 		) else {
 			continue;
 		};

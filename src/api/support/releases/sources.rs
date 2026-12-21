@@ -205,6 +205,9 @@ pub(super) struct FeedBuild {
 	pub(super) loader: Option<String>,
 	#[serde(default)]
 	pub(super) url: Option<String>,
+	/// The packwiz id the bundle index lists this file under; see `read_index`.
+	#[serde(default)]
+	pub(super) id: Option<String>,
 	#[serde(default, rename = "modIds")]
 	pub(super) mod_ids: Vec<String>
 }
@@ -296,6 +299,15 @@ pub(super) fn github_ref(url: &str) -> Option<(String, String)> {
 	parts.next()?;
 	(!owner.is_empty() && !repo.is_empty() && !tag.is_empty())
 		.then(|| (format!("{owner}/{repo}").to_lowercase(), tag))
+}
+
+/// The project a bundle index file is keyed by: its packwiz id for a Modrinth
+/// download, as `read_index` does, so feed builds and the index agree.
+pub(super) fn index_project(url: &str, id: Option<&str>) -> Option<String> {
+	match (version_ref(url), id) {
+		(Some(_), Some(id)) => Some(id.to_owned()),
+		_ => bundle_project(url)
+	}
 }
 
 pub(super) fn bundle_project(url: &str) -> Option<String> {
@@ -585,6 +597,7 @@ mod tests {
 		Facts,
 		ModrinthVersion,
 		PackVersion,
+		index_project,
 		modrinth_out,
 		pack_version,
 		version_ref
@@ -687,5 +700,20 @@ mod tests {
 			..facts
 		};
 		assert!(!index.has(&other, "abc", "1.0.0"));
+	}
+
+	#[test]
+	fn feed_builds_key_by_the_packwiz_id() {
+		let modrinth = "https://cdn.modrinth.com/data/DQKdq5re/versions/LkOyvGps/a.jar";
+		let github = "https://github.com/Polyfrost/AutoText/releases/download/0.1.2/a.jar";
+		assert_eq!(
+			index_project(modrinth, Some("betterhurtcam")).as_deref(),
+			Some("betterhurtcam")
+		);
+		assert_eq!(index_project(modrinth, None).as_deref(), Some("DQKdq5re"));
+		assert_eq!(
+			index_project(github, Some("polyfrost-autotext")).as_deref(),
+			Some("polyfrost/autotext")
+		);
 	}
 }
