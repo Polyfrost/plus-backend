@@ -1,3 +1,4 @@
+pub(in crate::api) mod deletion_request;
 mod link_puid;
 pub(crate) mod links;
 mod login;
@@ -41,6 +42,7 @@ pub const PASETO_IMPLICIT_ASSERT: Option<&[u8]> = Some(b"plus-backend");
 
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
+		.merge(deletion_request::router())
 		.merge(login::router())
 		.merge(link_puid::router())
 		.merge(links::router())

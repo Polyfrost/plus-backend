@@ -23,6 +23,7 @@ use crate::api::{
 	v0::account::AuthenticatedPlayer,
 	v0::websocket::{broadcast_all, structs::ClientBoundPacket},
 };
+use crate::database::author_uuid;
 
 const MAX_MESSAGE_LENGTH: usize = 500;
 const DEFAULT_PAGE_SIZE: u64 = 100;
@@ -122,7 +123,7 @@ async fn list(
 		.all(&state.database)
 		.await?
 		.into_iter()
-		.map(|user| (user.id, user.minecraft_uuid))
+		.map(|user| (user.id, author_uuid(&user)))
 		.collect::<std::collections::HashMap<_, _>>();
 
 	Ok(Json(

@@ -210,6 +210,7 @@ pub(super) async fn find_user_by_uuid(
 ) -> Result<user::Model, SocialError> {
 	User::find()
 		.filter(user::Column::MinecraftUuid.eq(uuid))
+		.filter(user::Column::ErasedAt.is_null())
 		.one(&state.database)
 		.await?
 		.ok_or(SocialError::PlayerMissing)
