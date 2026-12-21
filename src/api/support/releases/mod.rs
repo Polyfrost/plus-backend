@@ -613,12 +613,13 @@ impl Check<'_> {
 			Availability::Bundles => match (self.bundles, mod_id) {
 				(Some(index), Some(mod_id)) => {
 					let key = mod_id.to_lowercase();
-					// The feed can be partial, so its builds only add a match to the
-					// lookup by id below.
+					// Feed builds decide once one fits the ticket; otherwise fall back
+					// to the lookup by id.
 					if let Some(bundled) = self.bundle_refs.get(&key)
-						&& bundled::reached(bundled, index, facts, version)
+						&& let Some(reached) =
+							bundled::reached(bundled, index, facts, version)
 					{
-						return true;
+						return reached;
 					}
 					let mut candidates = vec![mod_id.to_owned()];
 					if let Some(refs) = self.mod_refs.get(&key) {

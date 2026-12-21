@@ -73,28 +73,32 @@ pub(super) fn refs(feed: &BundledMods) -> BundleRefs {
 	refs
 }
 
-/// Every build the ticket could be running has the fix. A mod can come from
-/// different downloads per version (Modrinth on one, GitHub on another), so each
-/// build is checked against its own project in its own pack.
+/// Whether every build the ticket could be running has the fix, or `None` when
+/// no such build is in the bundle index (disabled, or not bundled for the
+/// ticket). A mod can come from different downloads per version (Modrinth on
+/// one, GitHub on another), so each build is checked against its own project in
+/// its own pack.
 pub(super) fn reached(
 	refs: &[BundleRef],
 	index: &BundleIndex,
 	facts: &Facts,
 	version: &str
-) -> bool {
-	let mut fitting = refs
+) -> Option<bool> {
+	let mut shipped = refs
 		.iter()
 		.filter(|bundled| facts.fits(&bundled.minecraft, &bundled.loader))
-		.peekable();
-	fitting.peek().is_some()
-		&& fitting.all(|bundled| {
+		.map(|bundled| {
 			let scoped = Facts {
 				minecraft: Some(bundled.minecraft.clone()),
 				loader: Some(bundled.loader.clone()),
 				bundle: facts.bundle
 			};
-			index.has(&scoped, &bundled.project, version)
+			(scoped, bundled.project.as_str())
 		})
+		.filter(|(scoped, project)| index.ships(scoped, project))
+		.peekable();
+	shipped.peek()?;
+	Some(shipped.all(|(scoped, project)| index.has(&scoped, project, version)))
 }
 
 pub(super) async fn sync(state: &ApiState, feed: &BundledMods) -> SupportResult<()> {
@@ -189,18 +193,22 @@ mod tests {
 		let mut index = BundleIndex::default();
 		pack(&mut index, "26.3", "Ha28R6CL", "1.14.4");
 		pack(&mut index, "1.21.11", "fabricmc/fabric-language-kotlin", "1.14.4");
-		assert!(reached(refs, &index, &unknown, "1.14.4"));
+		assert_eq!(reached(refs, &index, &unknown, "1.14.4"), Some(true));
 		pack(&mut index, "1.21.11", "fabricmc/fabric-language-kotlin", "1.14.3");
-		assert!(!reached(refs, &index, &unknown, "1.14.4"));
+		assert_eq!(reached(refs, &index, &unknown, "1.14.4"), Some(false));
 		let on_26_3 = Facts {
 			minecraft: Some("26.3".to_owned()),
 			..Facts::default()
 		};
-		assert!(reached(refs, &index, &on_26_3, "1.14.4"));
+		assert_eq!(reached(refs, &index, &on_26_3, "1.14.4"), Some(true));
 		let on_1_8_9 = Facts {
 			minecraft: Some("1.8.9".to_owned()),
 			..Facts::default()
 		};
-		assert!(!reached(refs, &index, &on_1_8_9, "1.0.0"));
+		assert_eq!(reached(refs, &index, &on_1_8_9, "1.0.0"), None);
+		// A build missing from the index, like a disabled one, is skipped.
+		index.packs.remove(&("26.3".to_owned(), "fabric".to_owned()));
+		pack(&mut index, "1.21.11", "fabricmc/fabric-language-kotlin", "1.14.4");
+		assert_eq!(reached(refs, &index, &unknown, "1.14.4"), Some(true));
 	}
 }

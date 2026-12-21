@@ -127,13 +127,26 @@ pub(super) struct BundleIndex {
 }
 
 impl BundleIndex {
-	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+	fn project_id(&self, project: &str) -> String {
 		let lowered = project.to_lowercase();
-		let project = match self.slugs.get(&lowered) {
-			Some(id) => id.as_str(),
-			None if project.contains('/') => lowered.as_str(),
-			None => project
-		};
+		match self.slugs.get(&lowered) {
+			Some(id) => id.clone(),
+			None if project.contains('/') => lowered,
+			None => project.to_owned()
+		}
+	}
+
+	/// Any pack the facts fit ships the project, whatever its version.
+	pub(super) fn ships(&self, facts: &Facts, project: &str) -> bool {
+		let project = self.project_id(project);
+		self.packs
+			.iter()
+			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
+			.any(|(_, mods)| mods.iter().any(|bundled| bundled.project == project))
+	}
+
+	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+		let project = self.project_id(project);
 		self.packs
 			.iter()
 			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
