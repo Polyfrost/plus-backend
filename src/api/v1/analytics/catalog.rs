@@ -49,6 +49,8 @@ pub(super) struct CatalogQuery {
 	sort: CatalogSort,
 	/// Defaults to 50.
 	limit: Option<u64>,
+	/// Only the item holding this cosmetic, any variant of a group.
+	cosmetic_id: Option<i32>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -142,7 +144,8 @@ pub(super) fn catalog_doc(op: TransformOperation) -> TransformOperation {
 			 returned order lines on the day they were returned, with their share of \
 			 the returned amount. Without `VIEW_REVENUE` all of these are null.\n\n\
 			 `owners`, `equipped` and the per-variant figures come from the latest \
-			 weekly snapshot on or before `end`.",
+			 weekly snapshot on or before `end`.\n\n`cosmetic_id` narrows the list to \
+			 the item holding that cosmetic.",
 		)
 		.tag("analytics")
 }
@@ -299,6 +302,12 @@ pub(super) async fn catalog_endpoint(
 	}
 
 	let mut items: Vec<CatalogItem> = items.into_values().collect();
+	if let Some(id) = query.cosmetic_id {
+		items.retain(|item| {
+			item.cosmetic_id == Some(id)
+				|| item.variants.iter().any(|variant| variant.cosmetic_id == id)
+		});
+	}
 	for item in &mut items {
 		#[expect(
 			clippy::cast_precision_loss,
