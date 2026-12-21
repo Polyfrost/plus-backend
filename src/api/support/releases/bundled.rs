@@ -68,6 +68,11 @@ pub(super) fn refs(feed: &[FeedMod]) -> BundleRefs {
 	refs
 }
 
+pub(super) fn fits(refs: &[BundleRef], facts: &Facts) -> bool {
+	refs.iter()
+		.any(|bundled| facts.fits(&bundled.minecraft, &bundled.loader))
+}
+
 pub(super) fn reached(
 	refs: &[BundleRef],
 	index: &BundleIndex,
@@ -135,4 +140,35 @@ pub(super) async fn sync(state: &ApiState, feed: &BundledMods) -> SupportResult<
 	active.update(&state.database).await?;
 	tracing::info!(project = %project.slug, count, "synced the bundled mod IDs");
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::{FeedMod, fits, refs};
+	use crate::api::support::releases::sources::Facts;
+
+	#[test]
+	fn a_mod_fits_only_the_versions_its_builds_list() {
+		let feed: Vec<FeedMod> = serde_json::from_value(json!([{
+			"modIds": ["slipstream"],
+			"builds": [{
+				"minecraftVersion": "26.3",
+				"loader": "fabric",
+				"url": "https://cdn.modrinth.com/data/XDGYMuZ6/versions/abcdefgh/a.jar",
+				"id": "slipstream",
+				"modIds": ["slipstream"]
+			}]
+		}]))
+		.expect("test step");
+		let refs = refs(&feed);
+		let facts = |minecraft: &str| Facts {
+			minecraft: Some(minecraft.to_owned()),
+			loader: Some("fabric".to_owned()),
+			bundle: true
+		};
+		assert!(fits(&refs["slipstream"], &facts("26.3")));
+		assert!(!fits(&refs["slipstream"], &facts("1.21.11")));
+	}
 }

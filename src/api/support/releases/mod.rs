@@ -613,7 +613,11 @@ impl Check<'_> {
 			Availability::Bundles => match (self.bundles, mod_id) {
 				(Some(index), Some(mod_id)) => {
 					let key = mod_id.to_lowercase();
-					if let Some(bundled) = self.bundle_refs.get(&key) {
+					// A partial feed can list a mod without this version's build; the
+					// lookup by id below still covers that.
+					if let Some(bundled) = self.bundle_refs.get(&key)
+						&& bundled::fits(bundled, facts)
+					{
 						return bundled::reached(bundled, index, facts, version);
 					}
 					let mut candidates = vec![mod_id.to_owned()];
