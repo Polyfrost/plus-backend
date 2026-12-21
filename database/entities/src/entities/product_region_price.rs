@@ -10,6 +10,7 @@ pub struct Model {
 	pub cosmetic_id: Option<i32>,
 	pub cosmetic_group_id: Option<i32>,
 	pub bundle_id: Option<i32>,
+	pub plan_id: Option<i32>,
 	#[sea_orm(column_type = "Text")]
 	pub paynow_region_id: String,
 	pub price_minor: i64,

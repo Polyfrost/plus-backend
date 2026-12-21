@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use super::{
 	DOWNLOAD_TTL, LIST_PAGE_SIZE, MAX_DEVICE_CHARS, MAX_FORMAT, MAX_NAME_CHARS,
-	MAX_VERSION_CHARS, SyncError, UPLOAD_GRACE, UPLOAD_TTL,
+	MAX_VERSION_CHARS, SyncError, UPLOAD_GRACE, UPLOAD_TTL, limits_of,
 	payload::{self, Contents, Declared, PayloadError},
 	storage::{SyncStorage, TempFile},
 };
@@ -921,8 +921,7 @@ async fn create(
 			));
 		}
 	};
-	let settings = state.settings.get();
-	let limits = &settings.cluster_sharing;
+	let limits = &limits_of(&state, player.id).await?;
 	let (declared, provisioned, device) = validate(&body, limits)?;
 	let provisioned = provisioned && visibility == PRIVATE;
 	storage.check_write(player.id, declared.size, limits).await?;
@@ -1011,8 +1010,7 @@ async fn update(
 	let storage = storage(&state)?;
 	let code = parse_code(&path.id)?;
 	let if_match = parse_if_match(&headers)?;
-	let settings = state.settings.get();
-	let limits = &settings.cluster_sharing;
+	let limits = &limits_of(&state, player.id).await?;
 	let (declared, provisioned, device) = validate(&body, limits)?;
 	storage.check_write(player.id, declared.size, limits).await?;
 
@@ -1076,7 +1074,13 @@ async fn update(
 	} else {
 		0
 	};
-	check_quota(used - current, declared.size, limits.max_account_bytes)?;
+	// The owner's storage, so the owner's quota.
+	let quota = if collaborator {
+		limits_of(&state, record.player_id).await?.max_account_bytes
+	} else {
+		limits.max_account_bytes
+	};
+	check_quota(used - current, declared.size, quota)?;
 
 	let upload = new_upload(
 		record.id,
@@ -1156,8 +1160,7 @@ async fn apply_commit(
 		});
 	};
 
-	let settings = state.settings.get();
-	let limits = &settings.cluster_sharing;
+	let limits = &limits_of(&state, player_id).await?;
 	storage.check_write(player_id, upload.size, limits).await?;
 
 	match storage.uploaded_size(&upload.staging_key).await? {

@@ -1112,6 +1112,8 @@ pub enum TransactionProvider {
 	GiftCode,
 	#[sea_orm(string_value = "account_link")]
 	AccountLink,
+	#[sea_orm(string_value = "subscription")]
+	Subscription,
 }
 #[derive(
 	Debug,

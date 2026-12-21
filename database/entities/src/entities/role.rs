@@ -13,6 +13,7 @@ pub struct Model {
 	pub position: i32,
 	pub permissions: i64,
 	pub created_at: DateTimeWithTimeZone,
+	pub badge_asset_id: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

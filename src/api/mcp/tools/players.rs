@@ -6,7 +6,7 @@ type Fields = &'static [(&'static str, Source)];
 const USERNAMES: Fields = &[("username", Source::Profile)];
 
 const SUBSCRIPTIONS: Fields = &[
-	("bundle_name", Source::Catalog),
+	("plan_name", Source::Catalog),
 	("cancel_reason", Source::Billing)
 ];
 

@@ -1,8 +1,10 @@
 //! Recurring purchases. Each paid cycle is its own order granting a fixed
 //! window; `subscription` only mirrors PayNow's state.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Days, Months, Utc};
-use entities::{bundles, prelude::*, subscription};
+use entities::{prelude::*, subscription, subscription_plan, subscription_trial};
 use sea_orm::{
 	ActiveModelTrait as _, DbErr, QuerySelect as _, Set, prelude::*,
 	sea_query::OnConflict,
@@ -76,7 +78,7 @@ impl Interval {
 pub(crate) struct Mirror {
 	pub provider_subscription_id: String,
 	pub player_id: i32,
-	pub bundle_id: Option<i32>,
+	pub plan_id: Option<i32>,
 	pub product_id: String,
 	pub status: String,
 	pub billing_cycle_sequence: i32,
@@ -109,7 +111,7 @@ pub(crate) async fn mirror(
 		subscription::ActiveModel {
 			provider_subscription_id: Set(Some(mirror.provider_subscription_id.clone())),
 			player_id: Set(mirror.player_id),
-			bundle_id: Set(mirror.bundle_id),
+			plan_id: Set(mirror.plan_id),
 			product_id: Set(mirror.product_id.clone()),
 			status: Set(mirror.status.clone()),
 			billing_cycle_sequence: Set(mirror.billing_cycle_sequence),
@@ -133,9 +135,9 @@ pub(crate) async fn mirror(
 	let cancel_at_period_end = mirror
 		.cancel_at_period_end
 		.unwrap_or(stored.cancel_at_period_end);
-	let bundle_id = mirror.bundle_id.or(stored.bundle_id);
+	let plan_id = mirror.plan_id.or(stored.plan_id);
 	let mut update: subscription::ActiveModel = stored.into();
-	update.bundle_id = Set(bundle_id);
+	update.plan_id = Set(plan_id);
 	update.status = Set(mirror.status);
 	update.billing_cycle_sequence = Set(mirror.billing_cycle_sequence);
 	update.current_period_start = Set(mirror.current_period_start);
@@ -157,14 +159,12 @@ pub(crate) async fn link_order(
 	interval: Option<Interval>,
 	completed_at: DateTime<Utc>,
 ) -> Result<subscription::Model, DbErr> {
-	let bundle_id = bundle_of(txn, product_id).await?;
-	let (stored, _) = insert_or_find(
-		txn,
-		provider_subscription_id,
-		subscription::ActiveModel {
+	let plan_id = plan_of(txn, product_id).await?;
+	let (stored, _) =
+		insert_or_find(txn, provider_subscription_id, subscription::ActiveModel {
 			provider_subscription_id: Set(Some(provider_subscription_id.to_owned())),
 			player_id: Set(player_id),
-			bundle_id: Set(bundle_id),
+			plan_id: Set(plan_id),
 			product_id: Set(product_id.to_owned()),
 			status: Set(ACTIVE.to_owned()),
 			current_period_start: Set(Some(completed_at.fixed_offset())),
@@ -204,15 +204,15 @@ async fn insert_or_find(
 	Ok((stored, inserted > 0))
 }
 
-pub(crate) async fn bundle_of(
+pub(crate) async fn plan_of(
 	db: &impl ConnectionTrait,
 	product_id: &str,
 ) -> Result<Option<i32>, DbErr> {
-	Ok(Bundles::find()
-		.filter(bundles::Column::StoreProductId.eq(product_id))
+	Ok(SubscriptionPlan::find()
+		.filter(subscription_plan::Column::StoreProductId.eq(product_id))
 		.one(db)
 		.await?
-		.map(|bundle| bundle.id))
+		.map(|plan| plan.id))
 }
 
 /// Staff-granted ones are never billed, so never renew.
@@ -221,15 +221,69 @@ pub(crate) fn will_renew(row: &subscription::Model) -> bool {
 		&& !ENDED.contains(&row.status.as_str()) && row.canceled_at.is_none() && !row.cancel_at_period_end
 }
 
-/// Whether the player already has a renewing subscription to the bundle.
+/// Paid up, or on a trial: Premium perks apply.
+pub(crate) async fn is_subscriber(
+	db: &impl ConnectionTrait,
+	player_id: i32,
+) -> Result<bool, DbErr> {
+	Ok(member_until(db, player_id).await?.is_some())
+}
+
+/// When the player's perks lapse unless renewed, or `None` if not a member.
+pub(crate) async fn member_until(
+	db: &impl ConnectionTrait,
+	player_id: i32,
+) -> Result<Option<DateTime<Utc>>, DbErr> {
+	Ok(members(db, &[player_id]).await?.remove(&player_id))
+}
+
+/// The players who are Premium members now, with when each lapses.
+pub(crate) async fn members(
+	db: &impl ConnectionTrait,
+	player_ids: &[i32],
+) -> Result<HashMap<i32, DateTime<Utc>>, DbErr> {
+	let mut members = HashMap::new();
+	if player_ids.is_empty() {
+		return Ok(members);
+	}
+	let now = Utc::now();
+	let since = now.checked_sub_days(Days::new(GRACE_DAYS)).unwrap_or(now);
+	let paid = Subscription::find()
+		.filter(subscription::Column::PlayerId.is_in(player_ids.iter().copied()))
+		.filter(subscription::Column::Status.is_not_in(ENDED))
+		.filter(subscription::Column::CurrentPeriodEnd.gt(since.fixed_offset()))
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|row| {
+			let until = row.current_period_end?.to_utc();
+			Some((
+				row.player_id,
+				until.checked_add_days(Days::new(GRACE_DAYS))?,
+			))
+		});
+	let trials = SubscriptionTrial::find()
+		.filter(subscription_trial::Column::PlayerId.is_in(player_ids.iter().copied()))
+		.filter(subscription_trial::Column::Status.eq(ACTIVE))
+		.filter(subscription_trial::Column::EndsAt.gt(now.fixed_offset()))
+		.all(db)
+		.await?
+		.into_iter()
+		.filter_map(|trial| Some((trial.player_id, trial.ends_at?.to_utc())));
+	for (player_id, until) in paid.chain(trials) {
+		let latest = members.entry(player_id).or_insert(until);
+		*latest = (*latest).max(until);
+	}
+	Ok(members)
+}
+
+/// Whether the player already has a renewing subscription.
 pub(crate) async fn renewing(
 	db: &impl ConnectionTrait,
 	player_id: i32,
-	bundle_id: i32,
 ) -> Result<bool, DbErr> {
 	Ok(Subscription::find()
 		.filter(subscription::Column::PlayerId.eq(player_id))
-		.filter(subscription::Column::BundleId.eq(bundle_id))
 		.all(db)
 		.await?
 		.iter()

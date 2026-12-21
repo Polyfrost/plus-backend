@@ -10,7 +10,7 @@ pub struct Model {
 	#[sea_orm(column_type = "Text", nullable, unique)]
 	pub provider_subscription_id: Option<String>,
 	pub player_id: i32,
-	pub bundle_id: Option<i32>,
+	pub plan_id: Option<i32>,
 	#[sea_orm(column_type = "Text")]
 	pub product_id: String,
 	#[sea_orm(column_type = "Text")]
@@ -29,13 +29,13 @@ pub struct Model {
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
 	#[sea_orm(
-		belongs_to = "super::bundles::Entity",
-		from = "Column::BundleId",
-		to = "super::bundles::Column::Id",
+		belongs_to = "super::subscription_plan::Entity",
+		from = "Column::PlanId",
+		to = "super::subscription_plan::Column::Id",
 		on_update = "NoAction",
 		on_delete = "SetNull"
 	)]
-	Bundles,
+	SubscriptionPlan,
 	#[sea_orm(has_many = "super::transaction::Entity")]
 	Transaction,
 	#[sea_orm(
@@ -48,9 +48,9 @@ pub enum Relation {
 	User,
 }
 
-impl Related<super::bundles::Entity> for Entity {
+impl Related<super::subscription_plan::Entity> for Entity {
 	fn to() -> RelationDef {
-		Relation::Bundles.def()
+		Relation::SubscriptionPlan.def()
 	}
 }
 

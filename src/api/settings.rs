@@ -32,6 +32,7 @@ const MAX_DURATION_SECS: u64 = 10 * 365 * DAY_SECS;
 #[serde(default)]
 pub(crate) struct Settings {
 	pub(crate) cluster_sharing: ClusterSharing,
+	pub(crate) premium: Premium,
 	pub(crate) chat: Chat,
 	pub(crate) outfits: Outfits,
 	pub(crate) referrals: Referrals,
@@ -112,6 +113,38 @@ impl Default for ClusterSharing {
 			large_writes_per_window: 24,
 			max_tombstones: 500,
 			tombstone_retention_secs: 90 * DAY_SECS,
+		}
+	}
+}
+
+/// OneClient Premium perks that are not rewards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Premium {
+	/// Replace the matching `cluster_sharing` limits for members.
+	pub(crate) cluster_sharing: SubscriberSharing,
+	/// The role whose badge members show in game, as if they held it.
+	pub(crate) badge_role_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct SubscriberSharing {
+	pub(crate) max_payload_bytes: u64,
+	pub(crate) max_account_bytes: i64,
+	pub(crate) max_synced_instances: u64,
+	pub(crate) max_public_shares: u64,
+	pub(crate) max_collaborators: u64,
+}
+
+impl Default for SubscriberSharing {
+	fn default() -> Self {
+		Self {
+			max_payload_bytes: 200 * 1024 * 1024,
+			max_account_bytes: 10 * 1024 * 1024 * 1024,
+			max_synced_instances: 10,
+			max_public_shares: 25,
+			max_collaborators: 25,
 		}
 	}
 }
@@ -241,8 +274,22 @@ impl Default for Perf {
 }
 
 impl Settings {
+	pub(crate) fn sharing_limits(&self, subscribed: bool) -> ClusterSharing {
+		let mut limits = self.cluster_sharing.clone();
+		if subscribed {
+			let perks = &self.premium.cluster_sharing;
+			limits.max_payload_bytes = perks.max_payload_bytes;
+			limits.max_account_bytes = perks.max_account_bytes;
+			limits.max_synced_instances = perks.max_synced_instances;
+			limits.max_public_shares = perks.max_public_shares;
+			limits.max_collaborators = perks.max_collaborators;
+		}
+		limits
+	}
+
 	fn validate(&self) -> Result<(), SettingsError> {
 		let sharing = &self.cluster_sharing;
+		let perks = &self.premium.cluster_sharing;
 		let durations = [
 			sharing.public_share_ttl_secs,
 			sharing.write_window_secs,
@@ -258,11 +305,15 @@ impl Settings {
 		];
 		let rules = [
 			(
-				(1..=MAX_UNCOMPRESSED_BYTES).contains(&sharing.max_payload_bytes),
-				"cluster_sharing.max_payload_bytes must be between 1 byte and the 256 MiB uncompressed archive limit",
+				(1..=MAX_UNCOMPRESSED_BYTES).contains(&sharing.max_payload_bytes)
+					&& (1..=MAX_UNCOMPRESSED_BYTES).contains(&perks.max_payload_bytes),
+				"max_payload_bytes must be between 1 byte and the 256 MiB uncompressed \
+				 archive limit",
 			),
 			(
-				sharing.max_account_bytes > 0 && sharing.large_write_bytes >= 0,
+				sharing.max_account_bytes > 0
+					&& perks.max_account_bytes > 0
+					&& sharing.large_write_bytes >= 0,
 				"Byte limits must not be negative",
 			),
 			(
@@ -486,6 +537,18 @@ mod tests {
 		.expect("valid patch");
 		assert!(settings.cluster_sharing.enabled);
 		assert!(!settings.perf.profiles_enabled);
+	}
+
+	#[test]
+	fn subscribers_get_their_own_quotas() {
+		let settings = patched(
+			&Settings::default(),
+			json!({ "premium": { "cluster_sharing": { "max_synced_instances": 20 } } }),
+		)
+		.expect("valid patch");
+		assert_eq!(settings.sharing_limits(false).max_synced_instances, 2);
+		assert_eq!(settings.sharing_limits(true).max_synced_instances, 20);
+		assert_eq!(settings.sharing_limits(true).writes_per_window, 240);
 	}
 
 	#[test]

@@ -6,16 +6,13 @@ use axum::{
 };
 use chrono::Utc;
 use entities::{
-	bundles_cosmetics, cosmetic,
 	prelude::*,
-	product_settings,
-	sea_orm_active_enums::{OwnershipEventKind, TransactionProvider, TransactionStatus},
+	sea_orm_active_enums::{TransactionProvider, TransactionStatus},
 	subscription, transaction,
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
-	prelude::DateTimeWithTimeZone,
+	ActiveModelTrait, EntityTrait, Set, TransactionTrait, prelude::DateTimeWithTimeZone,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -25,14 +22,12 @@ use super::{AdminPlayerError, ManagePlayers, ViewPlayers, find_player};
 use crate::{
 	api::{
 		ApiState,
-		v0::cosmetics::grant::{notify, split_emotes},
-		v1::subscriptions::{SubscriptionView, of_player, views},
+		v1::{
+			premium::spawn_refresh,
+			subscriptions::{SubscriptionView, of_player, views},
+		},
 	},
-	database::record_ownership_events,
-	store::{
-		ownership::{self, Settled, Term},
-		subscriptions::{ACTIVE, Interval},
-	},
+	store::subscriptions::{ACTIVE, Interval},
 };
 
 pub(super) fn doc(op: TransformOperation) -> TransformOperation {
@@ -61,8 +56,8 @@ pub(super) async fn endpoint(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct CreateRequest {
-	/// A subscription plan: a bundle with `subscription_months`.
-	bundle_id: i32,
+	/// The Premium plan.
+	plan_id: i32,
 	/// Defaults to now. May be in the past, never the future.
 	starts_at: Option<DateTimeWithTimeZone>,
 }
@@ -71,17 +66,16 @@ pub(super) fn create_doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminCreatePlayerSubscription")
 		.summary("Give a player a subscription")
 		.description(
-			"Grants the player one period of a subscription plan from `starts_at`, \
-			 as a paid cycle would, without billing or telling PayNow. It never \
-			 renews; canceling it now takes back what it granted. Requires \
-			 `MANAGE_PLAYERS`.",
+			"Gives the player one period of a Premium plan from `starts_at`, as a paid \
+			 cycle would, without billing or telling PayNow: the perks, and the rewards \
+			 due for it. It never renews; canceling it now takes the rewards back. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("players")
 		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
-			res.description("No such player or bundle")
+			res.description("No such player or plan")
 		})
 		.response_with::<{ StatusCode::BAD_REQUEST.as_u16() }, String, _>(|res| {
-			res.description("Not a plan, or a period in the future or already over")
+			res.description("A period in the future or already over")
 		})
 }
 
@@ -94,17 +88,12 @@ pub(super) async fn create(
 ) -> Result<Json<SubscriptionView>, AdminPlayerError> {
 	let db = &state.database;
 	let player = find_player(db, uuid).await?;
-	let bundle = Bundles::find_by_id(body.bundle_id)
+	let plan = SubscriptionPlan::find_by_id(body.plan_id)
 		.one(db)
 		.await?
-		.ok_or(AdminPlayerError::Missing("No such bundle"))?;
-	let interval = ProductSettings::find()
-		.filter(product_settings::Column::BundleId.eq(bundle.id))
-		.one(db)
-		.await?
-		.and_then(|settings| settings.subscription_months)
-		.and_then(Interval::months)
-		.ok_or(AdminPlayerError::Invalid("That bundle is not a subscription plan"))?;
+		.ok_or(AdminPlayerError::Missing("No such plan"))?;
+	let interval = Interval::months(plan.interval_months)
+		.ok_or(AdminPlayerError::Invalid("That plan has no interval"))?;
 	let now = Utc::now();
 	let start = body.starts_at.map_or(now, |at| at.to_utc());
 	if start > now {
@@ -120,8 +109,8 @@ pub(super) async fn create(
 	let row = subscription::ActiveModel {
 		provider_subscription_id: Set(None),
 		player_id: Set(player.id),
-		bundle_id: Set(Some(bundle.id)),
-		product_id: Set(bundle.store_product_id.unwrap_or_default()),
+		plan_id: Set(Some(plan.id)),
+		product_id: Set(plan.store_product_id.unwrap_or_default()),
 		status: Set(ACTIVE.to_owned()),
 		billing_cycle_sequence: Set(1),
 		current_period_start: Set(Some(start.fixed_offset())),
@@ -130,62 +119,20 @@ pub(super) async fn create(
 	}
 	.insert(&txn)
 	.await?;
-	let order = transaction::ActiveModel {
+	// The paid cycle the rewards follow.
+	transaction::ActiveModel {
 		player_id: Set(player.id),
 		provider: Set(TransactionProvider::AdminGrant),
 		status: Set(TransactionStatus::Completed),
 		raw_metadata: Set(json!({ "reason": "admin_subscription" })),
 		subscription_id: Set(Some(row.id)),
-		completed_at: Set(Some(now.fixed_offset())),
+		completed_at: Set(Some(start.fixed_offset())),
 		..Default::default()
 	}
 	.insert(&txn)
 	.await?;
-
-	let cosmetic_ids: Vec<i32> = BundlesCosmetics::find()
-		.filter(bundles_cosmetics::Column::BundleId.eq(bundle.id))
-		.all(&txn)
-		.await?
-		.into_iter()
-		.map(|row| row.cosmetic_id)
-		.collect();
-	ownership::record(
-		&txn,
-		player.id,
-		&cosmetic_ids,
-		TransactionProvider::AdminGrant,
-		Some(order.id),
-		None,
-		Term::Until(end),
-	)
-	.await?;
-	let mut granted = Vec::new();
-	for (id, settled) in ownership::settle(&txn, player.id, &cosmetic_ids).await? {
-		if let Settled::Added(held) | Settled::Changed(held) = settled {
-			record_ownership_events(
-				&txn,
-				player.id,
-				&[id],
-				OwnershipEventKind::Granted,
-				TransactionProvider::AdminGrant,
-				Some(order.id),
-				None,
-				held.expires_at(),
-			)
-			.await?;
-			granted.push(id);
-		}
-	}
 	txn.commit().await?;
-
-	if !granted.is_empty() {
-		let cosmetics = Cosmetic::find()
-			.filter(cosmetic::Column::Id.is_in(granted))
-			.all(db)
-			.await?;
-		let (cosmetic_ids, emote_ids) = split_emotes(cosmetics.iter());
-		notify(&state, uuid, &cosmetic_ids, &emote_ids, false).await;
-	}
+	spawn_refresh(&state, player.id);
 
 	views(db, vec![row])
 		.await?

@@ -10,6 +10,7 @@ use aide::{
 };
 use axum::{
 	Json,
+	body::{Body, to_bytes},
 	extract::{Path, Query, State},
 	http::StatusCode,
 	response::IntoResponse,
@@ -33,6 +34,7 @@ use crate::{
 		permissions::{self, Require, RequirePlayer, perm},
 		v0::{
 			account::AuthenticatedPlayer,
+			collections::{StoreAssetError, store_asset},
 			cosmetics::{
 				grant::{notify, split_emotes},
 				owned_ids,
@@ -61,6 +63,10 @@ pub enum RoleError {
 		 permissions you have"
 	)]
 	Hierarchy,
+	#[error("A badge is a PNG body, at most 256 KiB")]
+	InvalidBadge,
+	#[error("Unable to store the badge: {0}")]
+	Storage(#[from] StoreAssetError),
 	#[error("Unable to query database: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
 }
@@ -70,13 +76,14 @@ impl IntoResponse for RoleError {
 		// Not `admin_error_response`: `/v1/me` answers any player.
 		crate::api::error_response(
 			match self {
-				Self::InvalidName | Self::InvalidColor | Self::InvalidPermissions => {
-					StatusCode::BAD_REQUEST
-				}
+				Self::InvalidName
+				| Self::InvalidColor
+				| Self::InvalidPermissions
+				| Self::InvalidBadge => StatusCode::BAD_REQUEST,
 				Self::NameTaken => StatusCode::CONFLICT,
 				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::Hierarchy => StatusCode::FORBIDDEN,
-				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Database(_) | Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
 		)
@@ -94,6 +101,9 @@ pub struct RoleInfo {
 	/// u64 permission flags as a decimal string, since JSON numbers lose
 	/// precision above 2^53.
 	permissions: String,
+	/// The monochrome in-game icon, tinted with `color`; served at
+	/// `/v0/asset/{id}`.
+	badge_asset_id: Option<i32>,
 }
 
 impl From<role::Model> for RoleInfo {
@@ -104,6 +114,7 @@ impl From<role::Model> for RoleInfo {
 			name: value.name,
 			color: value.color,
 			position: value.position,
+			badge_asset_id: value.badge_asset_id,
 		}
 	}
 }
@@ -163,6 +174,23 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/roles", post_with(self::create, doc("createRole", "Create a role")))
 		.api_route("/roles/{id}", put_with(self::update, doc("updateRole", "Replace a role")))
 		.api_route("/roles/{id}", delete_with(self::delete, doc("deleteRole", "Delete a role")))
+		.api_route(
+			"/roles/{id}/badge",
+			put_with(
+				self::set_badge,
+				doc(
+					"setRoleBadge",
+					"Upload a role's in-game badge as a PNG body",
+				),
+			),
+		)
+		.api_route(
+			"/roles/{id}/badge",
+			delete_with(
+				self::remove_badge,
+				doc("removeRoleBadge", "Remove a role's badge"),
+			),
+		)
 		.api_route(
 			"/roles/{id}/members",
 			get_with(self::members, doc("listRoleMembers", "List a role's members")),
@@ -395,6 +423,70 @@ async fn delete(
 	tracing::info!(id, name = %existing.name, by = %actor.minecraft_uuid, "Deleted a role");
 
 	Ok(StatusCode::NO_CONTENT)
+}
+
+const BADGE_LIMIT: usize = 256 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+#[tracing::instrument(level = "debug", skip(state, body))]
+async fn set_badge(
+	State(state): State<ApiState>,
+	RequirePlayer(actor): RequirePlayer<{ perm::MANAGE_ROLES }>,
+	Path(id): Path<i32>,
+	body: Body,
+) -> Result<Json<RoleInfo>, RoleError> {
+	let existing = find_role(&state, id).await?;
+	guard(
+		&state,
+		&actor,
+		existing.position,
+		permissions::flags(&existing),
+	)
+	.await?;
+
+	let badge = to_bytes(body, BADGE_LIMIT)
+		.await
+		.ok()
+		.filter(|data| data.starts_with(PNG_MAGIC))
+		.ok_or(RoleError::InvalidBadge)?;
+
+	let asset_id = store_asset(
+		&state,
+		&badge,
+		Some("image/png".to_owned()),
+		"png",
+		"badges",
+	)
+	.await?;
+	let mut active: role::ActiveModel = existing.into();
+	active.badge_asset_id = Set(Some(asset_id));
+	let updated = active.update(&state.database).await?;
+	tracing::info!(id, by = %actor.minecraft_uuid, "Set a role badge");
+
+	Ok(Json(updated.into()))
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+async fn remove_badge(
+	State(state): State<ApiState>,
+	RequirePlayer(actor): RequirePlayer<{ perm::MANAGE_ROLES }>,
+	Path(id): Path<i32>,
+) -> Result<Json<RoleInfo>, RoleError> {
+	let existing = find_role(&state, id).await?;
+	guard(
+		&state,
+		&actor,
+		existing.position,
+		permissions::flags(&existing),
+	)
+	.await?;
+
+	let mut active: role::ActiveModel = existing.into();
+	active.badge_asset_id = Set(None);
+	let updated = active.update(&state.database).await?;
+	tracing::info!(id, by = %actor.minecraft_uuid, "Removed a role badge");
+
+	Ok(Json(updated.into()))
 }
 
 #[tracing::instrument(level = "debug", skip(state, _auth))]

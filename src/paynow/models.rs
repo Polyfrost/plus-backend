@@ -100,6 +100,20 @@ pub(crate) struct UpsertProduct<'a> {
 	pub is_gifting_disabled: Option<bool>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub is_coupons_disabled: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub trial: Option<ProductTrial<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ProductTrial<'a> {
+	pub enabled: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub period_value: Option<i32>,
+	/// `day`, `week`, `month` or `year`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub period_scale: Option<&'a str>,
+	pub allow_repeat_trials: bool,
+	pub revoke_immediately_when_canceled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -228,6 +242,9 @@ pub(crate) struct OrderLine {
 	pub subscription_interval_value: Option<i32>,
 	#[serde(default)]
 	pub subscription_interval_scale: Option<String>,
+	/// Set on the line that started a trial, which pays nothing.
+	#[serde(default)]
+	pub trial_id: Option<String>,
 	/// Present on the order read back from the API, absent on the webhook.
 	#[serde(default)]
 	pub refunded_amount: Option<i64>,
@@ -276,6 +293,20 @@ pub(crate) struct Order {
 	pub lines: Vec<OrderLine>,
 	#[serde(default)]
 	pub applied_coupons: Vec<AppliedCoupon>,
+}
+
+/// The body of an `ON_TRIAL_*` webhook.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PayNowTrial {
+	pub id: String,
+	/// `created`, `active`, `canceled` or `completed`.
+	pub status: String,
+	pub product_id: String,
+	#[serde(default)]
+	pub customer: Option<Customer>,
+	/// Kept as text: a malformed timestamp must not fail the mirror.
+	#[serde(default)]
+	pub ends_at: Option<String>,
 }
 
 /// The body of an `ON_SUBSCRIPTION_*` webhook.

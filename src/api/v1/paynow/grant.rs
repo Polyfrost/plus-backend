@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use entities::{
 	cosmetic, ownership_grant,
 	prelude::*,
@@ -22,7 +22,6 @@ use crate::{
 	store::{
 		ownership::{self, Settled, Term},
 		product_settings,
-		subscriptions::Interval,
 	},
 };
 
@@ -54,8 +53,6 @@ pub(super) struct GrantContext<'a> {
 	pub player: Uuid,
 	pub transaction: &'a transaction::Model,
 	pub currency: String,
-	/// Where a subscription cycle starts.
-	pub completed_at: DateTime<Utc>,
 }
 
 fn recipient_of(line: &OrderLine, buyer: Uuid) -> Uuid {
@@ -134,14 +131,11 @@ pub(super) async fn grant_lines(
 			.await?
 			.remove(&product.key())
 			.map(|settings| settings.model);
-		let subscription = line.subscription_id.is_some();
-		let term = term(
-			line,
-			settings.as_ref().and_then(|model| model.expires_after_days),
-			settings.and_then(|model| model.subscription_months),
-			context.completed_at,
-		);
-		let cosmetic_ids: Vec<i32> = cosmetics.iter().map(|cosmetic| cosmetic.id).collect();
+		let term = settings
+			.and_then(|model| model.expires_after_days)
+			.map_or(Term::Permanent, Term::Days);
+		let cosmetic_ids: Vec<i32> =
+			cosmetics.iter().map(|cosmetic| cosmetic.id).collect();
 		ownership::record(
 			txn,
 			recipient.id,
@@ -165,11 +159,7 @@ pub(super) async fn grant_lines(
 		// A renewal only moves the window on; it is not another sale.
 		let purchased: Vec<i32> = settled
 			.iter()
-			.filter(|(_, settled)| match settled {
-				Settled::Added(_) => true,
-				Settled::Changed(_) => !subscription,
-				Settled::Removed | Settled::Unchanged => false,
-			})
+			.filter(|(_, settled)| matches!(settled, Settled::Added(_) | Settled::Changed(_)))
 			.map(|(id, _)| *id)
 			.collect();
 		if granted.is_empty() {
@@ -204,31 +194,6 @@ pub(super) async fn grant_lines(
 	Ok(grants)
 }
 
-/// A subscription cycle runs for the billed interval plus grace from when it
-/// was paid; anything else for its rental days, or for good.
-fn term(
-	line: &OrderLine,
-	expires_after_days: Option<i32>,
-	subscription_months: Option<i32>,
-	completed_at: DateTime<Utc>,
-) -> Term {
-	if line.subscription_id.is_none() {
-		return expires_after_days.map_or(Term::Permanent, Term::Days);
-	}
-
-	Interval::parse(
-		line.subscription_interval_value,
-		line.subscription_interval_scale.as_deref(),
-	)
-	.or_else(|| subscription_months.and_then(Interval::months))
-	.or_else(|| {
-		warn!(line = %line.id, "Subscription line carries no interval; granting one month");
-		Interval::months(1)
-	})
-	.and_then(|interval| interval.access_until(completed_at))
-	.map_or(Term::Permanent, |until| Term::Until(until.fixed_offset()))
-}
-
 /// Events carry the expiry, so one call per distinct expiry.
 fn by_expiry(
 	rows: &[(i32, Option<DateTimeWithTimeZone>)],
@@ -248,11 +213,9 @@ async fn insert_line(
 	product: &Option<Product>,
 	recipient_id: i32,
 ) -> Result<Option<transaction_line::Model>, DbErr> {
-	let (bundle_id, group_id, cosmetic_id) = match product {
-		Some(Product::Bundle { bundle, .. }) => (Some(bundle.id), None, None),
-		Some(Product::CosmeticGroup { group_id, .. }) => (None, Some(*group_id), None),
-		Some(Product::Cosmetic(cosmetic)) => (None, None, Some(cosmetic.id)),
-		None => (None, None, None),
+	let (cosmetic_id, group_id, bundle_id, plan_id) = match product {
+		Some(product) => product.key().columns(),
+		None => (None, None, None, None),
 	};
 
 	let inserted = TransactionLine::insert(transaction_line::ActiveModel {
@@ -260,6 +223,7 @@ async fn insert_line(
 		provider_line_id: Set(line.id.clone()),
 		product_id: Set(line.product_id.clone()),
 		bundle_id: Set(bundle_id),
+		plan_id: Set(plan_id),
 		cosmetic_group_id: Set(group_id),
 		cosmetic_id: Set(cosmetic_id),
 		recipient_id: Set(Some(recipient_id)),
@@ -520,43 +484,4 @@ pub(super) async fn uuids_by_id(
 		.await?
 		.into_iter()
 		.collect())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	fn at(value: &str) -> DateTime<Utc> {
-		value.parse().expect("fixture is a valid date")
-	}
-
-	fn line(value: Option<i32>, scale: Option<&str>) -> OrderLine {
-		OrderLine {
-			id: "l1".to_owned(),
-			product_id: "p1".to_owned(),
-			subscription_id: Some("s1".to_owned()),
-			subscription_interval_value: value,
-			subscription_interval_scale: scale.map(str::to_owned),
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn a_subscription_cycle_runs_paynows_interval_plus_grace() {
-		let paid = at("2026-01-31T10:00:00Z");
-		assert_eq!(
-			term(&line(Some(1), Some("month")), None, None, paid),
-			Term::Until(at("2026-03-03T10:00:00Z").fixed_offset())
-		);
-		// PayNow's interval wins over a setting changed since.
-		assert_eq!(
-			term(&line(Some(1), Some("year")), None, Some(1), paid),
-			Term::Until(at("2027-02-03T10:00:00Z").fixed_offset())
-		);
-		// Falls back to the plan's months when the line leaves it out.
-		assert_eq!(
-			term(&line(None, None), None, Some(3), paid),
-			Term::Until(at("2026-05-03T10:00:00Z").fixed_offset())
-		);
-	}
 }
