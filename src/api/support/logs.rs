@@ -469,8 +469,12 @@ fn mods_of(text: &str) -> (Vec<ModEntry>, Vec<ModEntry>) {
 					if let Some(id) = parts.next() {
 						push_mod(&mut mods, &mut builtins, id, parts.next());
 					}
-				} else if !(trimmed.starts_with("|--") || trimmed.starts_with("\\--")) {
-					break;
+				} else {
+					// Nested entries sit under `|--`/`\--`, deeper ones behind more `|` bars.
+					let nested = trimmed.trim_start_matches(|c: char| c == '|' || c.is_whitespace());
+					if !(nested.starts_with("--") || nested.starts_with("\\--")) {
+						break;
+					}
 				}
 				lines.next();
 			}
@@ -1130,7 +1134,9 @@ mod tests {
 	fn ornithe_logs_report_the_ornithe_loader() {
 		let log = "[12:00:00] [main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
 		           0.16.14\n[12:00:00] [main/INFO]: Loading 4 mods:\n\t- betterhurtcam \
-		           1.15.2\n\t- fabricloader 0.16.14\n\t- minecraft 1.8.9\n\t- osl \
+		           1.15.2\n\t- fabricloader 0.16.14\n\t- minecraft 1.8.9\n\t- oneconfig \
+		           1.0.0\n\t   |-- hypixel-mod-api 1.0.2\n\t   |    \\-- \
+		           net_hypixel_mod-api 1.0.2\n\t   \\-- polyui 1.0.0\n\t- osl \
 		           0.16.3\n\t   |-- osl-core 0.6.0\n";
 		let parsed = parse(log, "latest.log");
 		assert_eq!(parsed.minecraft_version.as_deref(), Some("1.8.9"));
