@@ -377,7 +377,6 @@ pub(crate) fn acquired_count() -> SimpleExpr {
 
 /// Distinct (player, [owned_cosmetic_key]) pairs granted, so a group's variants
 /// count once. Grants are kept after a refund, so a sale stays counted.
-/// Grouped rather than `COUNT(DISTINCT (..))`, which sorts every row as a record.
 pub(crate) async fn count_acquired(
 	db: &impl ConnectionTrait,
 	select: Select<OwnershipGrant>,

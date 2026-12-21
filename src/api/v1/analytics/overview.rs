@@ -262,7 +262,6 @@ async fn load(
 		filter_timestamp_period(User::find(), user::Column::CreatedAt, up_to_end)
 			.count(database)
 			.await?;
-	// The rollup already counts it for every day it has reached.
 	let stored_mau = AnalyticsDaily::find_by_id(window_end)
 		.select_only()
 		.column(analytics_daily::Column::Mau)
