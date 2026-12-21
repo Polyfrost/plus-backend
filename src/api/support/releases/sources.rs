@@ -106,11 +106,10 @@ pub(super) fn modrinth_out(
 					.iter()
 					.any(|known| known.eq_ignore_ascii_case(minecraft))
 			}) && facts.loader.as_deref().is_none_or(|loader| {
-			// Ornithe runs Fabric Loader, so Fabric-tagged releases load on it too.
-			version.loaders.iter().any(|known| {
-				known.eq_ignore_ascii_case(loader)
-					|| (loader == "ornithe" && known.eq_ignore_ascii_case("fabric"))
-			})
+			version
+				.loaders
+				.iter()
+				.any(|known| known.eq_ignore_ascii_case(loader))
 		})
 	})
 }
@@ -170,6 +169,8 @@ struct PackIndex {
 
 #[derive(Debug, Deserialize)]
 struct PackFile {
+	#[serde(default)]
+	id: Option<String>,
 	#[serde(default)]
 	downloads: Vec<String>,
 	#[serde(default = "enabled_by_default")]
@@ -248,6 +249,8 @@ enum PackVersion {
 #[derive(Debug, Clone)]
 struct PackMod {
 	project: String,
+	/// The pack's own name for the file, which mod IDs often match.
+	alias: Option<String>,
 	version: PackVersion
 }
 
@@ -327,11 +330,13 @@ fn read_index(bytes: Vec<u8>) -> Result<Vec<PackMod>, SourceError> {
 				version_ref(url)
 					.map(|(project, version)| PackMod {
 						project,
+						alias: file.id.clone(),
 						version: pack_version(version)
 					})
 					.or_else(|| {
 						github_ref(url).map(|(project, tag)| PackMod {
 							project,
+							alias: file.id.clone(),
 							version: PackVersion::Tag(tag)
 						})
 					})
@@ -467,6 +472,7 @@ impl Sources {
 			get_json(client, &format!("{BUNDLES_HOST}{BUNDLES_METADATA}"), &[]).await?;
 		let mut index = BundleIndex::default();
 		let mut seen = HashSet::new();
+		let mut aliases = Vec::new();
 		for (minecraft, loaders) in metadata.versions {
 			for (loader, packs) in loaders {
 				let mut mods = Vec::new();
@@ -495,6 +501,11 @@ impl Sources {
 						.collect()
 				)
 				.await?;
+				for entry in &mods {
+					if let Some(alias) = &entry.alias {
+						aliases.push((alias.to_lowercase(), entry.project.clone()));
+					}
+				}
 				let named = mods
 					.into_iter()
 					.filter_map(|entry| {
@@ -528,6 +539,9 @@ impl Sources {
 			if let Some(slug) = self.project_slugs.get(&project) {
 				index.slugs.insert(slug.to_lowercase(), project);
 			}
+		}
+		for (alias, project) in aliases {
+			index.slugs.entry(alias).or_insert(project);
 		}
 		Ok(index)
 	}
@@ -582,6 +596,7 @@ mod tests {
 	use zip::{ZipWriter, write::SimpleFileOptions};
 
 	use super::{
+		super::super::logs::parse,
 		BundleIndex,
 		BundledMod,
 		Facts,
@@ -631,10 +646,8 @@ mod tests {
 			"1.4.32"
 		));
 		assert!(modrinth_out(&versions, &on(None, None), "1.4.32"));
-		let legacy = vec![version("0.1.1", &["1.8.9"], &["fabric", "quilt"])];
-		assert!(modrinth_out(&legacy, &on(Some("1.8.9"), Some("ornithe")), "0.1.1"));
-		let ornithe = vec![version("1.15.3", &["1.8.9"], &["ornithe"])];
-		assert!(!modrinth_out(&ornithe, &on(Some("1.8.9"), Some("fabric")), "1.15.3"));
+		let legacy = vec![version("1.11.0", &["1.8.9"], &["fabric"])];
+		assert!(!modrinth_out(&legacy, &on(Some("1.8.9"), Some("ornithe")), "1.11.0"));
 	}
 
 	#[test]
@@ -669,6 +682,7 @@ mod tests {
 		let bytes = zip.finish().unwrap().into_inner();
 		let mods = read_index(bytes).unwrap();
 		assert_eq!(mods[0].project, "DQKdq5re");
+		assert_eq!(mods[0].alias.as_deref(), Some("betterhurtcam"));
 	}
 
 	#[test]
@@ -716,12 +730,23 @@ mod tests {
 		index
 			.packs
 			.insert(("1.8.9".to_owned(), "ornithe".to_owned()), vec![BundledMod {
-				project: "abc".to_owned(),
+				project: "DQKdq5re".to_owned(),
 				version: "1.15.3".to_owned()
 			}]);
-		let summary = json!({ "minecraft_version": "1.8.9", "loader": "ornithe" });
+		index
+			.slugs
+			.insert("betterhurtcam".to_owned(), "DQKdq5re".to_owned());
+		let log = "[main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
+		           0.16.14\n[main/INFO]: Loading 2 mods:\n\t- betterhurtcam 1.15.2\n\t- \
+		           osl 0.16.3\n";
+		let parsed = parse(log, "latest.log");
+		let summary = json!({
+			"minecraft_version": parsed.minecraft_version,
+			"loader": parsed.loader
+		});
 		let facts = Facts::of(None, Some(&summary));
-		assert!(facts.fits("1.8.9", "ornithe"));
-		assert!(index.has(&facts, "abc", "1.15.3"));
+		assert!(index.has(&facts, "DQKdq5re", "1.15.3"));
+		assert!(index.has(&facts, "betterhurtcam", "1.15.3"));
+		assert!(!index.has(&facts, "betterhurtcam", "1.15.4"));
 	}
 }
