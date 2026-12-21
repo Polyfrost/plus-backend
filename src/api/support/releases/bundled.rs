@@ -68,27 +68,21 @@ pub(super) fn refs(feed: &[FeedMod]) -> BundleRefs {
 	refs
 }
 
-pub(super) fn fits(refs: &[BundleRef], facts: &Facts) -> bool {
-	refs.iter()
-		.any(|bundled| facts.fits(&bundled.minecraft, &bundled.loader))
-}
-
+/// Every build the ticket could be running has the fix. A mod can come from
+/// different downloads per version (Modrinth on one, GitHub on another), so each
+/// build is checked against its own project in its own pack.
 pub(super) fn reached(
 	refs: &[BundleRef],
 	index: &BundleIndex,
 	facts: &Facts,
 	version: &str
 ) -> bool {
-	let fitting: Vec<&BundleRef> = refs
+	let mut fitting = refs
 		.iter()
 		.filter(|bundled| facts.fits(&bundled.minecraft, &bundled.loader))
-		.collect();
-	let projects: HashSet<&str> = fitting
-		.iter()
-		.map(|bundled| bundled.project.as_str())
-		.collect();
-	projects.len() == 1
-		&& fitting.iter().any(|bundled| {
+		.peekable();
+	fitting.peek().is_some()
+		&& fitting.all(|bundled| {
 			let scoped = Facts {
 				minecraft: Some(bundled.minecraft.clone()),
 				loader: Some(bundled.loader.clone()),
@@ -146,29 +140,54 @@ pub(super) async fn sync(state: &ApiState, feed: &BundledMods) -> SupportResult<
 mod tests {
 	use serde_json::json;
 
-	use super::{FeedMod, fits, refs};
-	use crate::api::support::releases::sources::Facts;
+	use super::{FeedMod, reached, refs};
+	use crate::api::support::releases::sources::{BundleIndex, BundledMod, Facts};
+
+	fn pack(index: &mut BundleIndex, minecraft: &str, project: &str, version: &str) {
+		index
+			.packs
+			.insert((minecraft.to_owned(), "fabric".to_owned()), vec![BundledMod {
+				project: project.to_owned(),
+				version: version.to_owned()
+			}]);
+	}
 
 	#[test]
-	fn a_mod_fits_only_the_versions_its_builds_list() {
+	fn every_fitting_build_needs_the_fix() {
 		let feed: Vec<FeedMod> = serde_json::from_value(json!([{
-			"modIds": ["slipstream"],
+			"modIds": ["fabric-language-kotlin"],
 			"builds": [{
 				"minecraftVersion": "26.3",
 				"loader": "fabric",
-				"url": "https://cdn.modrinth.com/data/XDGYMuZ6/versions/abcdefgh/a.jar",
-				"id": "slipstream",
-				"modIds": ["slipstream"]
+				"url": "https://cdn.modrinth.com/data/Ha28R6CL/versions/5gm6MHc3/a.jar",
+				"id": "Ha28R6CL",
+				"modIds": ["fabric-language-kotlin"]
+			}, {
+				"minecraftVersion": "1.21.11",
+				"loader": "fabric",
+				"url": "https://github.com/FabricMC/fabric-language-kotlin/releases/download/1.14.4/a.jar",
+				"modIds": ["fabric-language-kotlin"]
 			}]
 		}]))
 		.expect("test step");
 		let refs = refs(&feed);
-		let facts = |minecraft: &str| Facts {
-			minecraft: Some(minecraft.to_owned()),
-			loader: Some("fabric".to_owned()),
-			bundle: true
+		let refs = &refs["fabric-language-kotlin"];
+		let unknown = Facts::default();
+		let mut index = BundleIndex::default();
+		pack(&mut index, "26.3", "Ha28R6CL", "1.14.4");
+		pack(&mut index, "1.21.11", "fabricmc/fabric-language-kotlin", "1.14.4");
+		assert!(reached(refs, &index, &unknown, "1.14.4"));
+		pack(&mut index, "1.21.11", "fabricmc/fabric-language-kotlin", "1.14.3");
+		assert!(!reached(refs, &index, &unknown, "1.14.4"));
+		let on_26_3 = Facts {
+			minecraft: Some("26.3".to_owned()),
+			..Facts::default()
 		};
-		assert!(fits(&refs["slipstream"], &facts("26.3")));
-		assert!(!fits(&refs["slipstream"], &facts("1.21.11")));
+		assert!(reached(refs, &index, &on_26_3, "1.14.4"));
+		let on_1_8_9 = Facts {
+			minecraft: Some("1.8.9".to_owned()),
+			..Facts::default()
+		};
+		assert!(!reached(refs, &index, &on_1_8_9, "1.0.0"));
 	}
 }

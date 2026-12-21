@@ -122,7 +122,7 @@ pub(super) struct BundledMod {
 
 #[derive(Debug, Default)]
 pub(super) struct BundleIndex {
-	packs: HashMap<(String, String), Vec<BundledMod>>,
+	pub(super) packs: HashMap<(String, String), Vec<BundledMod>>,
 	slugs: HashMap<String, String>
 }
 
