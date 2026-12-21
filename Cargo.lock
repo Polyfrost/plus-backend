@@ -2705,6 +2705,7 @@ dependencies = [
  "rmcp",
  "rsa",
  "rust-s3",
+ "rustix",
  "rustls",
  "schemars 0.9.0",
  "sea-orm",
