@@ -21,8 +21,8 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
-	QueryFilter, Set, TransactionTrait, prelude::Expr,
+	ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
+	EntityTrait, QueryFilter, QuerySelect, QueryTrait, Set, TransactionTrait, prelude::Expr,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -386,18 +386,22 @@ pub(in crate::api) async fn notify(
 }
 
 /// Grants every enabled cosmetic unlocked by linking `provider` to every
-/// player who has linked it.
+/// player who has linked it. Without a provider, grants those unlocked by any
+/// link to every player with one.
 pub(in crate::api) async fn backfill_link_unlocks(
 	state: &ApiState,
-	provider: LinkProvider,
+	provider: Option<LinkProvider>,
 ) -> Result<(), DbErr> {
 	let linked: Vec<i32> = LinkedAccount::find()
-		.filter(linked_account::Column::Provider.eq(provider))
+		.select_only()
+		.column(linked_account::Column::UserId)
+		.distinct()
+		.apply_if(provider, |links, provider| {
+			links.filter(linked_account::Column::Provider.eq(provider))
+		})
+		.into_tuple()
 		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|link| link.user_id)
-		.collect();
+		.await?;
 	// Chunks keep each transaction's player locks short and its binds under
 	// PostgreSQL's limit.
 	for chunk in linked.chunks(1000) {
@@ -406,12 +410,19 @@ pub(in crate::api) async fn backfill_link_unlocks(
 	Ok(())
 }
 
-/// Grants every enabled cosmetic unlocked by linking `provider` to those of
-/// `player_ids` that don't hold a link grant for it yet, then tells their
-/// clients. A purchase doesn't count, so a later refund keeps the item.
+fn unlocked_by(provider: Option<LinkProvider>) -> Condition {
+	Condition::any()
+		.add(cosmetic::Column::UnlockAnyLink.eq(true))
+		.add_option(provider.map(|provider| cosmetic::Column::UnlockLink.eq(provider)))
+}
+
+/// Grants every enabled cosmetic unlocked by linking `provider`, or by linking
+/// any account, to those of `player_ids` that don't hold a link grant for it
+/// yet, then tells their clients. A purchase doesn't count, so a later refund
+/// keeps the item.
 pub(in crate::api) async fn grant_link_unlocks(
 	state: &ApiState,
-	provider: LinkProvider,
+	provider: Option<LinkProvider>,
 	player_ids: &[i32],
 ) -> Result<(), DbErr> {
 	if player_ids.is_empty() {
@@ -419,7 +430,7 @@ pub(in crate::api) async fn grant_link_unlocks(
 	}
 	let txn = state.database.begin().await?;
 	let cosmetics = Cosmetic::find()
-		.filter(cosmetic::Column::UnlockLink.eq(provider))
+		.filter(unlocked_by(provider))
 		.filter(cosmetic::Column::Enabled.eq(true))
 		.filter(super::in_enabled_group())
 		.all(&txn)
@@ -473,4 +484,26 @@ pub(in crate::api) async fn grant_link_unlocks(
 		notify(state, uuid, &cosmetic_ids, &emote_ids, false).await;
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use entities::{prelude::Cosmetic, sea_orm_active_enums::LinkProvider};
+	use sea_orm::{DbBackend, EntityTrait, QueryFilter, QueryTrait};
+
+	use super::unlocked_by;
+
+	#[test]
+	fn a_link_earns_the_any_link_rewards_and_its_own() {
+		let sql = |provider| {
+			Cosmetic::find().filter(unlocked_by(provider)).build(DbBackend::Postgres).to_string()
+		};
+
+		let any = sql(None);
+		assert!(any.contains(r#""unlock_any_link" = TRUE"#), "{any}");
+		assert!(!any.contains(r#""unlock_link" ="#), "{any}");
+		let discord = sql(Some(LinkProvider::Discord));
+		assert!(discord.contains(r#""unlock_any_link" = TRUE OR "#), "{discord}");
+		assert!(discord.contains(r#""unlock_link" = "#), "{discord}");
+	}
 }
