@@ -631,9 +631,9 @@ pub(in crate::api) fn parse(text: &str, file_name: &str) -> Parsed {
 		parsed.loader = Some("fabric".to_owned());
 		parsed.loader_version = builtin("fabricloader");
 	}
-	// Ornithe runs on Fabric Loader and logs it as such; OSL or its package marks it.
+	// Ornithe runs on Fabric Loader and logs it as such; its OSL mod gives it away.
 	if parsed.loader.as_deref() == Some("fabric")
-		&& (parsed.mods.iter().any(|entry| entry.id == "osl") || lower.contains("net.ornithemc"))
+		&& parsed.mods.iter().any(|entry| entry.id == "osl")
 	{
 		parsed.loader = Some("ornithe".to_owned());
 	}

@@ -106,10 +106,11 @@ pub(super) fn modrinth_out(
 					.iter()
 					.any(|known| known.eq_ignore_ascii_case(minecraft))
 			}) && facts.loader.as_deref().is_none_or(|loader| {
-			version
-				.loaders
-				.iter()
-				.any(|known| known.eq_ignore_ascii_case(loader))
+			// Ornithe runs Fabric Loader, so Fabric-tagged releases load on it too.
+			version.loaders.iter().any(|known| {
+				known.eq_ignore_ascii_case(loader)
+					|| (loader == "ornithe" && known.eq_ignore_ascii_case("fabric"))
+			})
 		})
 	})
 }
@@ -169,8 +170,6 @@ struct PackIndex {
 
 #[derive(Debug, Deserialize)]
 struct PackFile {
-	#[serde(default)]
-	id: Option<String>,
 	#[serde(default)]
 	downloads: Vec<String>,
 	#[serde(default = "enabled_by_default")]
@@ -327,7 +326,7 @@ fn read_index(bytes: Vec<u8>) -> Result<Vec<PackMod>, SourceError> {
 			file.downloads.iter().find_map(|url| {
 				version_ref(url)
 					.map(|(project, version)| PackMod {
-						project: file.id.clone().unwrap_or(project),
+						project,
 						version: pack_version(version)
 					})
 					.or_else(|| {
@@ -577,7 +576,10 @@ impl Sources {
 
 #[cfg(test)]
 mod tests {
+	use std::io::{Cursor, Write};
+
 	use serde_json::json;
+	use zip::{ZipWriter, write::SimpleFileOptions};
 
 	use super::{
 		BundleIndex,
@@ -587,6 +589,7 @@ mod tests {
 		PackVersion,
 		modrinth_out,
 		pack_version,
+		read_index,
 		version_ref
 	};
 
@@ -628,6 +631,10 @@ mod tests {
 			"1.4.32"
 		));
 		assert!(modrinth_out(&versions, &on(None, None), "1.4.32"));
+		let legacy = vec![version("0.1.1", &["1.8.9"], &["fabric", "quilt"])];
+		assert!(modrinth_out(&legacy, &on(Some("1.8.9"), Some("ornithe")), "0.1.1"));
+		let ornithe = vec![version("1.15.3", &["1.8.9"], &["ornithe"])];
+		assert!(!modrinth_out(&ornithe, &on(Some("1.8.9"), Some("fabric")), "1.15.3"));
 	}
 
 	#[test]
@@ -648,6 +655,20 @@ mod tests {
 			Some(("5lvjfaRs".to_owned(), "sONVk6J8".to_owned()))
 		);
 		assert_eq!(version_ref("https://example.com/file.jar"), None);
+	}
+
+	#[test]
+	fn pack_mods_are_keyed_by_the_modrinth_project_id() {
+		let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+		zip.start_file("modrinth.index.json", SimpleFileOptions::default())
+			.unwrap();
+		zip.write_all(
+			br#"{"files":[{"id":"betterhurtcam","downloads":["https://cdn.modrinth.com/data/DQKdq5re/versions/LkOyvGps/BetterHurtCam.jar"]}]}"#
+		)
+		.unwrap();
+		let bytes = zip.finish().unwrap().into_inner();
+		let mods = read_index(bytes).unwrap();
+		assert_eq!(mods[0].project, "DQKdq5re");
 	}
 
 	#[test]
