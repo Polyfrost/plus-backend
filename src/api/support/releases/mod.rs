@@ -767,7 +767,7 @@ async fn check_all(state: &ApiState, checker: &mut Checker) {
 			if let Err(error) = bundled::sync(state, &feed).await {
 				tracing::warn!(error = %error, "couldn't sync the bundled mod IDs");
 			}
-			bundled::refs(&feed.mods)
+			bundled::refs(&feed)
 		}
 		Err(error) => {
 			tracing::warn!(error = %error, "couldn't fetch the bundled mod list");

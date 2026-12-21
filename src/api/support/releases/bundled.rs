@@ -44,9 +44,14 @@ pub(super) struct BundleRef {
 
 pub(super) type BundleRefs = HashMap<String, Vec<BundleRef>>;
 
-pub(super) fn refs(feed: &[FeedMod]) -> BundleRefs {
+/// Builds by mod ID. Only a complete feed is used: a build whose jar couldn't be
+/// read has no mod IDs, and leaving it out could make an older pack look fixed.
+pub(super) fn refs(feed: &BundledMods) -> BundleRefs {
 	let mut refs = BundleRefs::new();
-	for build in feed.iter().flat_map(|bundled| &bundled.builds) {
+	if !feed.complete {
+		return refs;
+	}
+	for build in feed.mods.iter().flat_map(|bundled| &bundled.builds) {
 		let (Some(loader), Some(project)) = (
 			build.loader.as_deref(),
 			build.url.as_deref().and_then(|url| index_project(url, build.id.as_deref()))
@@ -140,7 +145,7 @@ pub(super) async fn sync(state: &ApiState, feed: &BundledMods) -> SupportResult<
 mod tests {
 	use serde_json::json;
 
-	use super::{FeedMod, reached, refs};
+	use super::{BundledMods, FeedMod, reached, refs};
 	use crate::api::support::releases::sources::{BundleIndex, BundledMod, Facts};
 
 	fn pack(index: &mut BundleIndex, minecraft: &str, project: &str, version: &str) {
@@ -170,7 +175,15 @@ mod tests {
 			}]
 		}]))
 		.expect("test step");
-		let refs = refs(&feed);
+		let partial = BundledMods {
+			complete: false,
+			mods: feed.clone()
+		};
+		assert!(refs(&partial).is_empty());
+		let refs = refs(&BundledMods {
+			complete: true,
+			mods: feed
+		});
 		let refs = &refs["fabric-language-kotlin"];
 		let unknown = Facts::default();
 		let mut index = BundleIndex::default();
