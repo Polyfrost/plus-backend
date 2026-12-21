@@ -131,11 +131,16 @@ pub(super) struct BundleIndex {
 impl BundleIndex {
 	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
 		let lowered = project.to_lowercase();
-		let project = match self.slugs.get(&lowered) {
+		let slug = self.slugs.get(&lowered);
+		let project = match slug {
 			Some(id) => id.as_str(),
 			None if project.contains('/') => lowered.as_str(),
 			None => project
 		};
+		// Pack file names stand in only for names that aren't a real project or slug.
+		let alias = (slug.is_none()
+			&& !self.packs.values().flatten().any(|bundled| bundled.project == project))
+		.then_some(lowered.as_str());
 		self.packs
 			.iter()
 			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
@@ -144,7 +149,7 @@ impl BundleIndex {
 					.iter()
 					.filter(|bundled| {
 						bundled.project == project
-							|| bundled.alias.as_deref() == Some(lowered.as_str())
+							|| (alias.is_some() && bundled.alias.as_deref() == alias)
 					})
 					.peekable();
 				found.peek().is_some()
@@ -751,5 +756,15 @@ mod tests {
 		assert!(index.has(&facts, "betterhurtcam", "1.15.3"));
 		assert!(!index.has(&facts, "betterhurtcam", "1.15.4"));
 		assert!(!index.has(&facts, "Ha28R6CL", "1.0.0"));
+		index.packs.get_mut(&("1.8.9".to_owned(), "ornithe".to_owned())).unwrap().push(
+			BundledMod {
+				project: "polyfrost/spark".to_owned(),
+				alias: Some("spark".to_owned()),
+				version: "1.10.194".to_owned()
+			}
+		);
+		assert!(index.has(&facts, "spark", "1.10.194"));
+		index.slugs.insert("spark".to_owned(), "l6YH9Als".to_owned());
+		assert!(!index.has(&facts, "spark", "1.10.109"));
 	}
 }
