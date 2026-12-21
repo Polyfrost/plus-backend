@@ -124,6 +124,7 @@ impl RealtimeState {
 	}
 
 	pub async fn connection_counts(&self) -> ConnectionCounts {
+		let players = self.playtime.read().await.len();
 		let connections = self.connections.read().await;
 		let total = connections.len();
 		let game = connections
@@ -140,6 +141,7 @@ impl RealtimeState {
 		}
 
 		ConnectionCounts {
+			players,
 			total,
 			game,
 			other: total - game,
@@ -231,6 +233,8 @@ impl SocketRetirements {
 /// Live websocket connections, split by what kind of client holds them.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConnectionCounts {
+	/// Players with a play session open, as `peak_concurrent` counts them.
+	pub players: usize,
 	pub total: usize,
 	pub game: usize,
 	pub other: usize,

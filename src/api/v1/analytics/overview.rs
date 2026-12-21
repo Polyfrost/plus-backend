@@ -6,7 +6,7 @@ use axum::{
 	extract::{Query, State},
 };
 use chrono::{Days, NaiveDate, Utc};
-use entities::{analytics_daily, ownership_grant, player_owned_cosmetic, prelude::*};
+use entities::{analytics_daily, ownership_grant, player_owned_cosmetic, prelude::*, user};
 use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
@@ -116,8 +116,11 @@ pub(super) fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 sessions) only count activity inside the period. Without either parameter \
 			 the response is the all-time overview.\n\n`monthly_active_users` and \
 			 `playtime.last_30d_seconds` cover the 30 days ending on `end` (today \
-			 without one), matching `mau` in `/analytics/daily`. A player is active on a \
-			 day they played, and a user is someone who has logged in at least once. \
+			 without one); the former is `mau` from `/analytics/daily` for that day. A \
+			 player is active on a day they played, and a user is someone who has logged \
+			 in at least once. `known_accounts` counts every Minecraft account stored by \
+			 the end of the period, including ones only looked up, gifted or met in a \
+			 lobby, and `never_logged_in` those of them without a login by then. \
 			 `playtime.average_seconds_per_user` is per player active in the period. \
 			 Results are cached for five minutes.",
 		)
@@ -130,6 +133,8 @@ pub(super) struct AnalyticsOverviewResponse {
 	total_users: i64,
 	new_users: i64,
 	monthly_active_users: i64,
+	known_accounts: i64,
+	never_logged_in: i64,
 	owned_items_per_user: OwnedItemsPerUser,
 	playtime: Playtime,
 	linked_accounts: LinkedAccountTotals,
@@ -253,12 +258,32 @@ async fn load(
 		period.end_timestamp_exclusive(),
 	)
 	.await?;
-	let monthly_active_users = active_players(Some(window_start), Some(window_end))
-		.count(database)
+	let known_accounts =
+		filter_timestamp_period(User::find(), user::Column::CreatedAt, up_to_end)
+			.count(database)
+			.await?;
+	// The rollup already counts it for every day it has reached.
+	let stored_mau = AnalyticsDaily::find_by_id(window_end)
+		.select_only()
+		.column(analytics_daily::Column::Mau)
+		.into_tuple::<i32>()
+		.one(database)
 		.await?;
-	let active_in_period = active_players(period.start, period.end)
-		.count(database)
-		.await?;
+	let monthly_active_users = match stored_mau {
+		Some(mau) => i64::from(mau),
+		None =>
+			active_players(Some(window_start), Some(window_end))
+				.count(database)
+				.await? as i64,
+	};
+	let active_in_period =
+		if period.start == Some(window_start) && period.end == Some(window_end) {
+			monthly_active_users
+		} else {
+			active_players(period.start, period.end)
+				.count(database)
+				.await? as i64
+		};
 	let linked_accounts = linked_account_totals(database, period.end).await?;
 	let owned_counts = owned_items_histogram(database, up_to_end).await?;
 	let items_acquired = count_acquired(
@@ -272,8 +297,7 @@ async fn load(
 	.await?;
 	let total_users = total_users as i64;
 	let new_users = new_users as i64;
-	let monthly_active_users = monthly_active_users as i64;
-	let active_in_period = active_in_period as i64;
+	let known_accounts = known_accounts as i64;
 	let playtime_totals = playtime_totals.unwrap_or_default();
 	let last_30d_seconds = last_30d.unwrap_or_default().total_seconds.unwrap_or(0);
 
@@ -295,6 +319,8 @@ async fn load(
 		total_users,
 		new_users,
 		monthly_active_users,
+		known_accounts,
+		never_logged_in: (known_accounts - total_users).max(0),
 		linked_accounts,
 		playtime: Playtime {
 			total_seconds: total_playtime_seconds,

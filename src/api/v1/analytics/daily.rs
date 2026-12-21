@@ -6,19 +6,26 @@ use axum::{
 	extract::{Query, State},
 };
 use chrono::{NaiveDate, Utc};
-use entities::{analytics_daily, prelude::*};
+use entities::{analytics_daily, analytics_hourly, prelude::*};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait as _, EntityTrait, QueryFilter as _, QueryOrder as _};
+use sea_orm::{
+	ColumnTrait as _, EntityTrait, QueryFilter as _, QueryOrder as _, QuerySelect as _,
+	sea_query::{Alias, Expr},
+};
 use serde::Serialize;
 use serde_json::from_value;
 
 use super::{
-	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, resolve_series_bounds,
+	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, end_exclusive,
+	resolve_series_bounds, utc_day,
 };
-use crate::api::{
-	ApiState,
-	permissions::{self, Require, perm},
-	state::ANALYTICS_DAILY_JOB,
+use crate::{
+	api::{
+		ApiState,
+		permissions::{self, Require, perm},
+		state::ANALYTICS_DAILY_JOB,
+	},
+	utils::time::start_of_day,
 };
 
 pub(super) fn daily_doc(op: TransformOperation) -> TransformOperation {
@@ -32,7 +39,8 @@ pub(super) fn daily_doc(op: TransformOperation) -> TransformOperation {
 			 reports the last day the job considers final; use `/analytics/health` to \
 			 check whether it is keeping up.\n\nWithout `VIEW_REVENUE`, \
 			 `cosmetics_acquired_paid`, `cosmetics_acquired_free`, `transactions_*` \
-			 and `gift_transactions` are null.",
+			 and `gift_transactions` are null.\n\n`peak_concurrent` is the highest \
+			 `peak_concurrent` of the day's hours in `/analytics/activity`.",
 		)
 		.tag("analytics")
 }
@@ -61,6 +69,8 @@ pub(super) struct DailyPoint {
 	total_users: i32,
 	playtime_seconds: i64,
 	sessions: i32,
+	/// Most players online at once in any hour of the day.
+	peak_concurrent: i32,
 	cosmetics_acquired: i32,
 	cosmetics_acquired_paid: Option<i32>,
 	cosmetics_acquired_free: Option<i32>,
@@ -108,6 +118,7 @@ impl From<analytics_daily::Model> for DailyPoint {
 			total_users: row.total_users,
 			playtime_seconds: row.playtime_seconds,
 			sessions: row.sessions,
+			peak_concurrent: 0,
 			cosmetics_acquired: row.cosmetics_acquired,
 			cosmetics_acquired_paid: Some(row.cosmetics_acquired_paid),
 			cosmetics_acquired_free: Some(row.cosmetics_acquired_free),
@@ -141,6 +152,22 @@ pub(super) async fn daily_endpoint(
 	let (start, end) =
 		resolve_series_bounds(period.validate()?, Utc::now().date_naive())?;
 
+	let peaks: HashMap<NaiveDate, i32> = AnalyticsHourly::find()
+		.filter(analytics_hourly::Column::HourStart.gte(start_of_day(start)))
+		.filter(analytics_hourly::Column::HourStart.lt(end_exclusive(end)))
+		.select_only()
+		.column_as(
+			utc_day(Expr::col(analytics_hourly::Column::HourStart).into()),
+			"day",
+		)
+		.column_as(analytics_hourly::Column::PeakConcurrent.max(), "peak")
+		.group_by(Expr::col(Alias::new("day")))
+		.into_tuple::<(NaiveDate, i32)>()
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.collect();
+
 	let days = AnalyticsDaily::find()
 		.filter(analytics_daily::Column::Day.gte(start))
 		.filter(analytics_daily::Column::Day.lte(end))
@@ -150,6 +177,7 @@ pub(super) async fn daily_endpoint(
 		.into_iter()
 		.map(DailyPoint::from)
 		.map(|mut point| {
+			point.peak_concurrent = peaks.get(&point.day).copied().unwrap_or(0);
 			if !permissions::has(granted, perm::VIEW_REVENUE) {
 				point.hide_sales();
 			}
