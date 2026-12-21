@@ -49,6 +49,12 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 		("gpu", Source::Client),
 		("event_name", Source::Catalog)
 	]),
+	tool("adminPlayerDevices", &[
+		("username", Source::Profile),
+		("cpu", Source::Client),
+		("gpu", Source::Client),
+		("os", Source::Client)
+	]),
 	tool("adminPlayerSubscriptions", SUBSCRIPTIONS),
 	confirmed("adminRemovePlayerFromGroup", "Remove them from this group?"),
 	confirmed("adminRemovePlayerFriend", "Remove this player as a friend?"),
@@ -194,6 +200,7 @@ mod tests {
 			false,
 			false
 		),
+		expect("adminPlayerDevices", VIEW, &["uuid"], false, false),
 		expect("adminPlayerSubscriptions", VIEW, &["uuid"], false, false),
 		expect(
 			"adminRemovePlayerFromGroup",

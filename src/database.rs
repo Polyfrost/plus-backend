@@ -1,9 +1,10 @@
 use std::str::FromStr;
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
 use entities::{
 	cosmetic, cosmetic_ownership_event, daily_login, daily_playtime, monthly_active_login,
-	ownership_grant, player_client_daily, player_client_info, player_geo,
+	ownership_grant, player_address, player_client_daily, player_client_info,
+	player_device, player_geo,
 	prelude::*,
 	sea_orm_active_enums::{OwnershipEventKind, TransactionProvider, TransactionStatus},
 	transaction, user,
@@ -488,6 +489,58 @@ pub(crate) async fn record_player_geo(
 	)
 	.exec_without_returning(db)
 	.await?;
+
+	Ok(())
+}
+
+pub(crate) async fn record_player_address(
+	db: &impl ConnectionTrait,
+	player_id: i32,
+	ip_hash: String,
+) -> Result<(), DbErr> {
+	PlayerAddress::insert(player_address::ActiveModel {
+		player_id: Set(player_id),
+		ip_hash: Set(ip_hash),
+		..Default::default()
+	})
+	.on_conflict(
+		OnConflict::columns([
+			player_address::Column::PlayerId,
+			player_address::Column::IpHash,
+		])
+		.value(player_address::Column::LastSeenAt, Expr::current_timestamp())
+		.to_owned(),
+	)
+	.exec_without_returning(db)
+	.await?;
+
+	Ok(())
+}
+
+pub(crate) async fn record_player_device(
+	db: &impl ConnectionTrait,
+	device: player_device::ActiveModel,
+) -> Result<(), DbErr> {
+	PlayerDevice::insert(device)
+		.on_conflict(
+			OnConflict::columns([
+				player_device::Column::PlayerId,
+				player_device::Column::Cpu,
+				player_device::Column::CpuCores,
+				player_device::Column::RamGb,
+				player_device::Column::Gpu,
+			])
+			.update_column(player_device::Column::Os)
+			.value(player_device::Column::LastSeenAt, Expr::current_timestamp())
+			// Reports come every few minutes; hourly is precise enough.
+			.action_and_where(
+				Expr::col((PlayerDevice, player_device::Column::LastSeenAt))
+					.lt(Utc::now() - TimeDelta::hours(1)),
+			)
+			.to_owned(),
+		)
+		.exec_without_returning(db)
+		.await?;
 
 	Ok(())
 }

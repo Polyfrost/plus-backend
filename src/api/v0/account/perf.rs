@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 use chrono::{Duration, Utc};
 use regex::Regex;
-use entities::{perf_pack, perf_profile, perf_report, prelude::*};
+use entities::{perf_pack, perf_profile, perf_report, player_device, prelude::*};
 use s3::error::S3Error;
 use schemars::JsonSchema;
 use sea_orm::{
@@ -31,7 +31,7 @@ use crate::api::{
 	state::ALL_VERSIONS,
 	v0::account::{AuthenticatedPlayer, ClientKind, mods::valid_version},
 };
-use crate::utils::hash::sha256_hex;
+use crate::{database::record_player_device, utils::hash::sha256_hex};
 
 const MAX_TEXT_LEN: usize = 128;
 const MAX_DIMENSION: i32 = 16384;
@@ -298,6 +298,32 @@ fn validate(
 	}, pack))
 }
 
+/// The hardware half of a report. `None` when it names neither CPU nor GPU.
+fn device(report: &perf_report::ActiveModel) -> Option<player_device::ActiveModel> {
+	let cpu = report.cpu.as_ref().clone().unwrap_or_default();
+	// Mesa appends its driver and kernel versions in brackets.
+	let gpu = report
+		.gpu
+		.as_ref()
+		.as_deref()
+		.and_then(|gpu| gpu.split(" (").next())
+		.unwrap_or_default()
+		.to_owned();
+	if cpu.is_empty() && gpu.is_empty() {
+		return None;
+	}
+	let ram_gb = report.ram_mb.as_ref().map_or(0, |mb| mb.saturating_add(512) / 1024);
+	Some(player_device::ActiveModel {
+		player_id: report.player_id.clone(),
+		cpu: Set(cpu),
+		cpu_cores: report.cpu_cores.clone(),
+		ram_gb: Set(i32::try_from(ram_gb).unwrap_or_default()),
+		gpu: Set(gpu),
+		os: Set(Some(report.os.as_ref().clone())),
+		..Default::default()
+	})
+}
+
 #[tracing::instrument(level = "debug", skip(state, body))]
 async fn endpoint(
 	State(state): State<ApiState>,
@@ -326,7 +352,11 @@ async fn endpoint(
 		return Ok(NoContent);
 	}
 
+	let device = device(&report);
 	PerfReport::insert(report).exec_without_returning(&state.database).await?;
+	if let Some(device) = device {
+		record_player_device(&state.database, device).await?;
+	}
 
 	Ok(NoContent)
 }
@@ -426,7 +456,9 @@ mod tests {
 
 	use uuid::Uuid;
 
-	use super::{PerfError, ProfileQuery, RequestBody, pack_hash, validate, validate_profile};
+	use super::{
+		PerfError, ProfileQuery, RequestBody, device, pack_hash, validate, validate_profile,
+	};
 
 	fn report(extra: serde_json::Value) -> RequestBody {
 		let mut body = serde_json::json!({
@@ -454,6 +486,17 @@ mod tests {
 		let (row, _) = validate(report(serde_json::json!({})), 1).expect("valid report");
 		assert_eq!(*row.server.as_ref(), None);
 		assert_eq!(*row.gpus.as_ref(), None);
+	}
+
+	#[test]
+	fn device_rounds_ram_and_needs_a_cpu_or_gpu() {
+		let of = |extra| device(&validate(report(extra), 1).expect("valid report").0);
+		let found = of(serde_json::json!({ "cpu": "Ryzen 5", "ram_mb": 15_800 })).expect("device");
+		assert_eq!(*found.ram_gb.as_ref(), 15);
+		assert_eq!(found.gpu.as_ref(), "");
+		let mesa = of(serde_json::json!({ "gpu": "AMD Radeon RX 6700 (radeonsi, LLVM 19, 6.12)" }));
+		assert_eq!(mesa.expect("device").gpu.as_ref(), "AMD Radeon RX 6700");
+		assert!(of(serde_json::json!({ "ram_mb": 15_800 })).is_none());
 	}
 
 	#[test]
