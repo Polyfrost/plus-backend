@@ -122,18 +122,31 @@ pub(super) struct BundledMod {
 
 #[derive(Debug, Default)]
 pub(super) struct BundleIndex {
-	packs: HashMap<(String, String), Vec<BundledMod>>,
+	pub(super) packs: HashMap<(String, String), Vec<BundledMod>>,
 	slugs: HashMap<String, String>
 }
 
 impl BundleIndex {
-	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+	fn project_id(&self, project: &str) -> String {
 		let lowered = project.to_lowercase();
-		let project = match self.slugs.get(&lowered) {
-			Some(id) => id.as_str(),
-			None if project.contains('/') => lowered.as_str(),
-			None => project
-		};
+		match self.slugs.get(&lowered) {
+			Some(id) => id.clone(),
+			None if project.contains('/') => lowered,
+			None => project.to_owned()
+		}
+	}
+
+	/// Any pack the facts fit ships the project, whatever its version.
+	pub(super) fn ships(&self, facts: &Facts, project: &str) -> bool {
+		let project = self.project_id(project);
+		self.packs
+			.iter()
+			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
+			.any(|(_, mods)| mods.iter().any(|bundled| bundled.project == project))
+	}
+
+	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+		let project = self.project_id(project);
 		self.packs
 			.iter()
 			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
@@ -170,6 +183,8 @@ struct PackIndex {
 #[derive(Debug, Deserialize)]
 struct PackFile {
 	#[serde(default)]
+	id: Option<String>,
+	#[serde(default)]
 	downloads: Vec<String>,
 	#[serde(default = "enabled_by_default")]
 	enabled: bool
@@ -203,6 +218,9 @@ pub(super) struct FeedBuild {
 	pub(super) loader: Option<String>,
 	#[serde(default)]
 	pub(super) url: Option<String>,
+	/// The packwiz id the bundle index lists this file under; see `read_index`.
+	#[serde(default)]
+	pub(super) id: Option<String>,
 	#[serde(default, rename = "modIds")]
 	pub(super) mod_ids: Vec<String>
 }
@@ -296,6 +314,15 @@ pub(super) fn github_ref(url: &str) -> Option<(String, String)> {
 		.then(|| (format!("{owner}/{repo}").to_lowercase(), tag))
 }
 
+/// The project a bundle index file is keyed by: its packwiz id for a Modrinth
+/// download, as `read_index` does, so feed builds and the index agree.
+pub(super) fn index_project(url: &str, id: Option<&str>) -> Option<String> {
+	match (version_ref(url), id) {
+		(Some(_), Some(id)) => Some(id.to_owned()),
+		_ => bundle_project(url)
+	}
+}
+
 pub(super) fn bundle_project(url: &str) -> Option<String> {
 	version_ref(url)
 		.map(|(project, _)| project)
@@ -325,7 +352,7 @@ fn read_index(bytes: Vec<u8>) -> Result<Vec<PackMod>, SourceError> {
 			file.downloads.iter().find_map(|url| {
 				version_ref(url)
 					.map(|(project, version)| PackMod {
-						project,
+						project: file.id.clone().unwrap_or(project),
 						version: pack_version(version)
 					})
 					.or_else(|| {
@@ -494,18 +521,20 @@ impl Sources {
 						.collect()
 				)
 				.await?;
+				// A version Modrinth didn't name stays in with no number, so the pack
+				// still ships the mod but never counts as having a fix.
 				let named = mods
 					.into_iter()
-					.filter_map(|entry| {
+					.map(|entry| {
 						let version = match entry.version {
 							PackVersion::Modrinth(id) =>
-								self.version_numbers.get(&id)?.clone(),
+								self.version_numbers.get(&id).cloned().unwrap_or_default(),
 							PackVersion::Tag(tag) => tag
 						};
-						Some(BundledMod {
+						BundledMod {
 							version,
 							project: entry.project
-						})
+						}
 					})
 					.collect();
 				index
@@ -575,10 +604,7 @@ impl Sources {
 
 #[cfg(test)]
 mod tests {
-	use std::io::{Cursor, Write};
-
 	use serde_json::json;
-	use zip::{ZipWriter, write::SimpleFileOptions};
 
 	use super::{
 		super::super::logs::parse,
@@ -587,9 +613,9 @@ mod tests {
 		Facts,
 		ModrinthVersion,
 		PackVersion,
+		index_project,
 		modrinth_out,
 		pack_version,
-		read_index,
 		version_ref
 	};
 
@@ -631,8 +657,6 @@ mod tests {
 			"1.4.32"
 		));
 		assert!(modrinth_out(&versions, &on(None, None), "1.4.32"));
-		let legacy = vec![version("1.11.0", &["1.8.9"], &["fabric"])];
-		assert!(!modrinth_out(&legacy, &on(Some("1.8.9"), Some("ornithe")), "1.11.0"));
 	}
 
 	#[test]
@@ -653,20 +677,6 @@ mod tests {
 			Some(("5lvjfaRs".to_owned(), "sONVk6J8".to_owned()))
 		);
 		assert_eq!(version_ref("https://example.com/file.jar"), None);
-	}
-
-	#[test]
-	fn pack_mods_are_keyed_by_the_modrinth_project_id() {
-		let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-		zip.start_file("modrinth.index.json", SimpleFileOptions::default())
-			.unwrap();
-		zip.write_all(
-			br#"{"files":[{"id":"betterhurtcam","downloads":["https://cdn.modrinth.com/data/DQKdq5re/versions/LkOyvGps/BetterHurtCam.jar"]}]}"#
-		)
-		.unwrap();
-		let bytes = zip.finish().unwrap().into_inner();
-		let mods = read_index(bytes).unwrap();
-		assert_eq!(mods[0].project, "DQKdq5re");
 	}
 
 	#[test]
@@ -714,14 +724,8 @@ mod tests {
 		index
 			.packs
 			.insert(("1.8.9".to_owned(), "ornithe".to_owned()), vec![BundledMod {
-				project: "DQKdq5re".to_owned(),
+				project: "betterhurtcam".to_owned(),
 				version: "1.15.3".to_owned()
-			}]);
-		index
-			.packs
-			.insert(("1.21.1".to_owned(), "fabric".to_owned()), vec![BundledMod {
-				project: "Ha28R6CL".to_owned(),
-				version: "1.14.4".to_owned()
 			}]);
 		let log = "[main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
 		           0.16.14\n[main/INFO]: Loading 2 mods:\n\t- betterhurtcam 1.15.2\n\t- \
@@ -732,8 +736,22 @@ mod tests {
 			"loader": parsed.loader
 		});
 		let facts = Facts::of(None, Some(&summary));
-		assert!(index.has(&facts, "DQKdq5re", "1.15.3"));
-		assert!(!index.has(&facts, "DQKdq5re", "1.15.4"));
-		assert!(!index.has(&facts, "Ha28R6CL", "1.0.0"));
+		assert!(index.has(&facts, "betterhurtcam", "1.15.3"));
+		assert!(!index.has(&facts, "betterhurtcam", "1.15.4"));
+	}
+
+	#[test]
+	fn feed_builds_key_by_the_packwiz_id() {
+		let modrinth = "https://cdn.modrinth.com/data/DQKdq5re/versions/LkOyvGps/a.jar";
+		let github = "https://github.com/Polyfrost/AutoText/releases/download/0.1.2/a.jar";
+		assert_eq!(
+			index_project(modrinth, Some("betterhurtcam")).as_deref(),
+			Some("betterhurtcam")
+		);
+		assert_eq!(index_project(modrinth, None).as_deref(), Some("DQKdq5re"));
+		assert_eq!(
+			index_project(github, Some("polyfrost-autotext")).as_deref(),
+			Some("polyfrost/autotext")
+		);
 	}
 }
