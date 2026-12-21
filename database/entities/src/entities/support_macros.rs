@@ -43,7 +43,15 @@ pub enum Relation {
 		on_update = "NoAction",
 		on_delete = "SetNull"
 	)]
-	User1
+	User1,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::ReviewedBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User3
 }
 
 impl Related<super::support_rules::Entity> for Entity {
