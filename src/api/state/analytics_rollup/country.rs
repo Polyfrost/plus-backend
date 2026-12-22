@@ -9,7 +9,6 @@ use sea_orm::{
 	QueryFilter as _, QueryOrder as _, QuerySelect as _,
 	prelude::DateTimeWithTimeZone,
 };
-use tokio::task::block_in_place;
 
 use super::{
 	day_bounds,
@@ -85,7 +84,7 @@ pub(super) async fn country_rows(
 	Ok(days
 		.into_iter()
 		.map(|(country, entry)| {
-			let hours = block_in_place(|| bucket_sessions_into_hours(day, &entry.spans));
+			let hours = bucket_sessions_into_hours(day, &entry.spans);
 			let peak = hours
 				.iter()
 				.filter(|hour| hour.peak_concurrent > 0)

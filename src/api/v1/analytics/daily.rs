@@ -32,7 +32,8 @@ pub(super) fn daily_doc(op: TransformOperation) -> TransformOperation {
 			 reports the last day the job considers final; use `/analytics/health` to \
 			 check whether it is keeping up.\n\nWithout `VIEW_REVENUE`, \
 			 `cosmetics_acquired_paid`, `cosmetics_acquired_free`, `transactions_*` \
-			 and `gift_transactions` are null.",
+			 and `gift_transactions` are null.\n\n`peak_concurrent` is the highest \
+			 `peak_concurrent` of the day's hours in `/analytics/activity`.",
 		)
 		.tag("analytics")
 }
@@ -61,6 +62,8 @@ pub(super) struct DailyPoint {
 	total_users: i32,
 	playtime_seconds: i64,
 	sessions: i32,
+	/// Most players online at once in any hour of the day.
+	peak_concurrent: i32,
 	cosmetics_acquired: i32,
 	cosmetics_acquired_paid: Option<i32>,
 	cosmetics_acquired_free: Option<i32>,
@@ -108,6 +111,7 @@ impl From<analytics_daily::Model> for DailyPoint {
 			total_users: row.total_users,
 			playtime_seconds: row.playtime_seconds,
 			sessions: row.sessions,
+			peak_concurrent: row.peak_concurrent,
 			cosmetics_acquired: row.cosmetics_acquired,
 			cosmetics_acquired_paid: Some(row.cosmetics_acquired_paid),
 			cosmetics_acquired_free: Some(row.cosmetics_acquired_free),

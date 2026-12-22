@@ -18,6 +18,7 @@ use entities::{
 	asset,
 	asset_color_slot,
 	cosmetic_allowed_slot,
+	discount_redemption,
 	ownership_grant,
 	prelude::*,
 	product_settings,
@@ -139,6 +140,8 @@ struct CatalogCosmetic {
 	variant_key: Option<String>,
 	/// The account whose linking grants this cosmetic for free.
 	unlock_link: Option<LinkProvider>,
+	/// Linking any account grants this cosmetic for free.
+	unlock_any_link: bool,
 	asset_id: Option<i32>,
 	slots: Vec<BodySlot>,
 	color_slots: Vec<CatalogColorSlot>
@@ -270,6 +273,7 @@ async fn catalog(
 				),
 				variant_key: c.variant_key,
 				unlock_link: c.unlock_link,
+				unlock_any_link: c.unlock_any_link,
 				asset_id: c.asset_id,
 				id: c.id,
 				name: c.name,
@@ -433,7 +437,17 @@ struct Order {
 	referral_code: Option<String>,
 	ordered_at: Option<String>,
 	completed_at: Option<String>,
-	lines: Vec<OrderLine>
+	lines: Vec<OrderLine>,
+	/// Every sale and coupon redeemed on it.
+	discounts: Vec<OrderDiscount>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct OrderDiscount {
+	id: i32,
+	name: String,
+	/// Null for a sale.
+	code: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -548,6 +562,24 @@ async fn orders(
 			.filter_map(|grant| Some((grant.transaction_id?, grant.cosmetic_id)))
 	);
 
+	let mut discounts = group(
+		DiscountRedemption::find()
+			.filter(discount_redemption::Column::TransactionId.is_in(rows.iter().map(|t| t.id)))
+			.find_also_related(Discount)
+			.order_by_asc(discount_redemption::Column::Id)
+			.all(db)
+			.await?
+			.into_iter()
+			.filter_map(|(redemption, discount)| {
+				let discount = discount?;
+				Some((redemption.transaction_id?, OrderDiscount {
+					id: discount.id,
+					name: discount.name,
+					code: discount.code
+				}))
+			})
+	);
+
 	let user_ids = rows
 		.iter()
 		.flat_map(|t| [Some(t.player_id), t.buyer])
@@ -591,6 +623,7 @@ async fn orders(
 					})
 					.collect()
 			},
+			discounts: discounts.remove(&t.id).unwrap_or_default(),
 			id: t.id,
 			provider: t.provider,
 			provider_transaction_id: t.provider_transaction_id,
@@ -695,6 +728,7 @@ mod tests {
 			created_at: "2026-11-25T12:00:00+00:00".to_owned(),
 			variant_key: Some("rainbow".to_owned()),
 			unlock_link: None,
+			unlock_any_link: false,
 			asset_id: Some(40),
 			slots: vec![BodySlot::Nameplate],
 			color_slots: color_slots(&CosmeticType::Nameplate, vec!["ink".to_owned()])

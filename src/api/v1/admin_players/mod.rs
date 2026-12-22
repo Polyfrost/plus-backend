@@ -4,6 +4,7 @@ mod erase;
 mod devices;
 mod inventory;
 mod links;
+mod list;
 mod orders;
 mod social;
 mod subscriptions;
@@ -86,6 +87,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/deletion-requests/{id}/reject",
 			post_with(deletion_requests::reject, deletion_requests::reject_doc),
 		)
+		.api_route("/admin/players", get_with(list::endpoint, list::doc))
 		.api_route("/admin/players/{uuid}", get_with(summary::endpoint, summary::doc))
 		.api_route(
 			"/admin/players/{uuid}/inventory",

@@ -147,9 +147,11 @@ struct CosmeticSearchInfo {
 	cover_asset_id: Option<i32>,
 	/// Looping animation for cosmetics that move.
 	preview_url: Option<String>,
-	/// Linking this account gives it for free. Absent when it is only sold.
+	/// Linking this account gives it for free. Absent when no single account does.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	unlock_link: Option<LinkProvider>,
+	/// Linking any account gives it for free.
+	unlock_any_link: bool,
 	created_at: DateTime<FixedOffset>,
 	/// The representative variant's tags.
 	tags: CosmeticTags,
@@ -173,6 +175,7 @@ impl CosmeticSearchInfo {
 		CosmeticSearchInfo {
 			preview_url: preview_url(&cosmetic, previews),
 			unlock_link: cosmetic.unlock_link,
+			unlock_any_link: cosmetic.unlock_any_link,
 			id: cosmetic.id,
 			name,
 			description: cosmetic.description,

@@ -11,6 +11,7 @@ const SUBSCRIPTIONS: Fields = &[
 ];
 
 pub(super) const TOOLS: &[ToolSpec] = &[
+	tool("adminListPlayers", USERNAMES),
 	tool("adminLookupPlayer", USERNAMES),
 	tool("adminPlayerCosmetics", &[
 		("username", Source::Profile),
@@ -156,6 +157,21 @@ mod tests {
 			false
 		),
 		expect("resolvePlayers", Gate::Signed, &[], true, false),
+		expect(
+			"adminListPlayers",
+			VIEW,
+			&[
+				"search",
+				"status",
+				"joined_within_days",
+				"discord_linked",
+				"sort",
+				"page",
+				"nb"
+			],
+			false,
+			false
+		),
 		expect(
 			"adminLookupPlayer",
 			Gate::Any(perm::MANAGE_COSMETICS | perm::VIEW_PLAYERS),
