@@ -367,6 +367,7 @@ pub(crate) async fn find_user_by_uuid(
 
 	User::find()
 		.filter(user::Column::MinecraftUuid.eq(uuid))
+		.filter(user::Column::ErasedAt.is_null())
 		.one(&state.database)
 		.await?
 		.ok_or(GroupError::PlayerMissing)

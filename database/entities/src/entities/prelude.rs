@@ -32,6 +32,7 @@ pub use super::cosmetic_set::Entity as CosmeticSet;
 pub use super::cosmetic_set_requirement::Entity as CosmeticSetRequirement;
 pub use super::daily_login::Entity as DailyLogin;
 pub use super::daily_playtime::Entity as DailyPlaytime;
+pub use super::deletion_request::Entity as DeletionRequest;
 pub use super::discount::Entity as Discount;
 pub use super::discount_redemption::Entity as DiscountRedemption;
 pub use super::discount_target::Entity as DiscountTarget;

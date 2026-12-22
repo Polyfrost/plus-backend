@@ -44,6 +44,7 @@ use crate::{
 			social::{are_friends, group_adds_refused, is_blocked_either_way},
 		},
 	},
+	database::shown_uuid,
 	utils::pagination::{Cursor, CursorPage, CursorQuery, Page, split_page},
 };
 
@@ -214,6 +215,7 @@ struct Member {
 	muted_until: Option<DateTime<FixedOffset>>,
 	minecraft_uuid: Uuid,
 	blacklisted: bool,
+	erased_at: Option<DateTime<FixedOffset>>,
 }
 
 async fn members_of(
@@ -228,7 +230,11 @@ async fn members_of(
 			group_members::Column::AddedBy,
 			group_members::Column::MutedUntil,
 		])
-		.columns([user::Column::MinecraftUuid, user::Column::Blacklisted])
+		.columns([
+			user::Column::MinecraftUuid,
+			user::Column::Blacklisted,
+			user::Column::ErasedAt,
+		])
 		.inner_join(User)
 		.filter(group_members::Column::GroupId.into_expr().eq(PgFunc::any(group_ids)))
 		.order_by_asc(group_members::Column::UserId)
@@ -305,7 +311,9 @@ async fn summarize_all(
 	let mut uuids = members
 		.values()
 		.flatten()
-		.map(|member| (member.user_id, member.minecraft_uuid))
+		.map(|member| {
+			(member.user_id, shown_uuid(member.minecraft_uuid, member.erased_at))
+		})
 		.collect::<HashMap<_, _>>();
 	// Owners, adders and senders may have left the group since.
 	let gone = groups
@@ -325,11 +333,17 @@ async fn summarize_all(
 		uuids.extend(
 			User::find()
 				.select_only()
-				.columns([user::Column::Id, user::Column::MinecraftUuid])
+				.columns([
+					user::Column::Id,
+					user::Column::MinecraftUuid,
+					user::Column::ErasedAt,
+				])
 				.filter(user::Column::Id.into_expr().eq(PgFunc::any(gone)))
-				.into_tuple::<(i32, Uuid)>()
+				.into_tuple::<(i32, Uuid, Option<DateTime<FixedOffset>>)>()
 				.all(db)
-				.await?,
+				.await?
+				.into_iter()
+				.map(|(id, uuid, erased_at)| (id, shown_uuid(uuid, erased_at))),
 		);
 	}
 
@@ -370,7 +384,10 @@ async fn summarize_all(
 						.iter()
 						.filter(|member| member.user_id != viewer_id)
 						.all(|member| member.blacklisted),
-				members: members.iter().map(|member| member.minecraft_uuid).collect(),
+				members: members
+					.iter()
+					.map(|member| shown_uuid(member.minecraft_uuid, member.erased_at))
+					.collect(),
 				name: display_name(&group.kind, group.name),
 				kind: group.kind,
 				last_message,

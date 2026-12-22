@@ -1652,3 +1652,28 @@ pub enum ImpersonationVia {
 	#[sea_orm(string_value = "mcp")]
 	Mcp,
 }
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "deletion_request_status")]
+#[serde(rename_all = "snake_case")]
+pub enum DeletionRequestStatus {
+	#[sea_orm(string_value = "pending")]
+	Pending,
+	#[sea_orm(string_value = "cancelled")]
+	Cancelled,
+	#[sea_orm(string_value = "completed")]
+	Completed,
+	#[sea_orm(string_value = "rejected")]
+	Rejected,
+}

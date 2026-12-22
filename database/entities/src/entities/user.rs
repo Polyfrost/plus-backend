@@ -28,6 +28,7 @@ pub struct Model {
 	pub invite_code: Option<String>,
 	pub first_login_at: Option<DateTimeWithTimeZone>,
 	pub invite_adjustment: i32,
+	pub erased_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

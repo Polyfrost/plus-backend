@@ -34,6 +34,7 @@ pub mod cosmetic_set;
 pub mod cosmetic_set_requirement;
 pub mod daily_login;
 pub mod daily_playtime;
+pub mod deletion_request;
 pub mod discount;
 pub mod discount_redemption;
 pub mod discount_target;

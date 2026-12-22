@@ -31,6 +31,47 @@ pub struct Model {
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::SeverityBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User1,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::HasReproBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User2,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::RegressionBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User3,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::PinnedBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User4,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::ManualBandBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User5,
+}
 
 impl ActiveModelBehavior for ActiveModel {}

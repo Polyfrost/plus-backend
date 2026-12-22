@@ -114,6 +114,8 @@ const PARTY_INVITE_WINDOW: Duration = Duration::from_secs(60);
 const PARTY_INVITES_PER_WINDOW: u32 = 20;
 const VOICE_WINDOW: Duration = Duration::from_secs(60);
 const VOICE_REQUESTS_PER_WINDOW: u32 = 10;
+const DELETION_REQUEST_WINDOW: Duration = Duration::from_secs(10 * 60);
+const DELETION_REQUESTS_PER_WINDOW: u32 = 5;
 const PARTY_STATE_WINDOW: Duration = Duration::from_secs(1);
 const ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
 const ACTIVITY_CHANGES_PER_WINDOW: u32 = 20;
@@ -217,6 +219,7 @@ pub(super) struct ApiStateInner {
 	pub(super) party_state_limit: RateLimiter<ConnectionId>,
 	pub(super) activity_limit: RateLimiter<ConnectionId>,
 	pub(super) voice_token_limit: RateLimiter<i32>,
+	pub(super) deletion_request_limit: RateLimiter<i32>,
 	pub(super) voice_pass_limit: RateLimiter<i32>,
 	pub(super) play_together_limit: RateLimiter<i32>,
 	pub(super) play_response_limit: RateLimiter<i32>,
@@ -404,6 +407,11 @@ impl ApiState {
 				"voice_tokens",
 				VOICE_REQUESTS_PER_WINDOW,
 				VOICE_WINDOW,
+			),
+			deletion_request_limit: lockouts.limiter(
+				"deletion_requests",
+				DELETION_REQUESTS_PER_WINDOW,
+				DELETION_REQUEST_WINDOW,
 			),
 			voice_pass_limit: lockouts.limiter(
 				"voice_passes",

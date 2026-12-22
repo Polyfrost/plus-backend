@@ -17,7 +17,7 @@ mod needs_you;
 mod notify;
 mod ownership;
 pub(in crate::api) mod pause;
-mod privacy;
+pub(in crate::api::support) mod privacy;
 pub(in crate::api::support) mod projects;
 pub(in crate::api::support) mod public_name;
 mod release_notes;
