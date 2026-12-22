@@ -18,10 +18,11 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{AdminPlayerError, ManagePlayers, ViewPlayers, find_player};
+use super::{AdminPlayerError, ManagePlayers, ViewPlayers, find_managed, find_player};
 use crate::{
 	api::{
 		ApiState,
+		permissions::Require,
 		v1::{
 			premium::spawn_refresh,
 			subscriptions::{SubscriptionView, of_player, views},
@@ -79,15 +80,15 @@ pub(super) fn create_doc(op: TransformOperation) -> TransformOperation {
 		})
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn create(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path(uuid): Path<Uuid>,
 	Json(body): Json<CreateRequest>,
 ) -> Result<Json<SubscriptionView>, AdminPlayerError> {
 	let db = &state.database;
-	let player = find_player(db, uuid).await?;
+	let player = find_managed(db, &caller, uuid).await?;
 	let plan = SubscriptionPlan::find_by_id(body.plan_id)
 		.one(db)
 		.await?

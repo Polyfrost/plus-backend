@@ -4,21 +4,18 @@ use axum::{
 	extract::{Path, State},
 	http::StatusCode,
 };
-use chrono::Utc;
-use entities::{linked_account, prelude::*, sea_orm_active_enums::LinkProvider};
+use entities::{linked_account, prelude::*, sea_orm_active_enums::LinkProvider, user};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, Set, SqlErr, sea_query::OnConflict};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{AdminPlayerError, ManagePlayers, find_player};
+use super::{AdminPlayerError, ManagePlayers, find_managed};
 use crate::api::{
 	ApiState,
-	support::{DiscordLinkSource, SupportError, after_discord_unlink},
-	v0::cosmetics::grant::grant_link_unlocks,
+	permissions::Require,
+	support::{DiscordIdentity, DiscordLinkSource, after_discord_unlink, link_discord},
 };
-
-const DISCORD_REFUSAL: &str = "Staff can't link Discord accounts. Use Send link button on one of the player's tickets so they link it themselves.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct LinkRequest {
@@ -32,8 +29,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Link an account to a player")
 		.description(
 			"Links an outside account to the player without its OAuth flow, replacing \
-			 any account they linked on that provider. Discord is refused with `400`: \
-			 players link Discord themselves through the support link button. \
+			 any account they linked on that provider. Support tickets follow the \
+			 link, as when the player links it themselves. \
 			 Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("players")
@@ -52,82 +49,79 @@ pub(super) fn unlink_doc(op: TransformOperation) -> TransformOperation {
 		})
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn link(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path((uuid, provider)): Path<(Uuid, LinkProvider)>,
 	Json(body): Json<LinkRequest>,
 ) -> Result<StatusCode, AdminPlayerError> {
-	if provider == LinkProvider::Discord {
-		return Err(AdminPlayerError::Invalid(DISCORD_REFUSAL));
+	let db = &state.database;
+	let player = find_managed(db, &caller, uuid).await?;
+	match provider {
+		LinkProvider::Discord => link_discord_account(&state, &player, body).await?,
 	}
-	let provider_user_id = body.provider_user_id.trim().to_owned();
-	let valid = match provider {
-		LinkProvider::Discord => {
-			(1..=20).contains(&provider_user_id.len())
-				&& provider_user_id.bytes().all(|byte| byte.is_ascii_digit())
-		}
-	};
-	if !valid {
-		return Err(AdminPlayerError::Invalid("That is not a valid account id for the provider"));
-	}
-	let player = find_player(&state.database, uuid).await?;
-
-	LinkedAccount::insert(linked_account::ActiveModel {
-		user_id: Set(player.id),
-		provider: Set(provider),
-		provider_user_id: Set(provider_user_id),
-		username: Set(body.username.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())),
-		linked_at: Set(Utc::now().fixed_offset()),
-	})
-	.on_conflict(
-		OnConflict::columns([linked_account::Column::UserId, linked_account::Column::Provider])
-			.update_columns([
-				linked_account::Column::ProviderUserId,
-				linked_account::Column::Username,
-				linked_account::Column::LinkedAt,
-			])
-			.to_owned(),
-	)
-	.exec_without_returning(&state.database)
-	.await
-	.map_err(|error| match error.sql_err() {
-		Some(SqlErr::UniqueConstraintViolation(_)) => {
-			AdminPlayerError::Conflict("That account is linked to another player")
-		}
-		_ => error.into(),
-	})?;
-	grant_link_unlocks(&state, Some(provider), &[player.id]).await?;
-
 	Ok(StatusCode::NO_CONTENT)
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+async fn link_discord_account(
+	state: &ApiState,
+	player: &user::Model,
+	body: LinkRequest,
+) -> Result<(), AdminPlayerError> {
+	let db = &state.database;
+	let id = body.provider_user_id.trim().to_owned();
+	if !(1..=20).contains(&id.len()) || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+		return Err(AdminPlayerError::Invalid("That is not a valid account id for the provider"));
+	}
+	// Checked before the old account is unlinked, so a refusal leaves it in place.
+	let taken = LinkedAccount::find()
+		.filter(linked_account::Column::Provider.eq(LinkProvider::Discord))
+		.filter(linked_account::Column::ProviderUserId.eq(&id))
+		.filter(linked_account::Column::UserId.ne(player.id))
+		.one(db)
+		.await?;
+	if taken.is_some() {
+		return Err(AdminPlayerError::Conflict("That account is linked to another player"));
+	}
+	let current = LinkedAccount::find_by_id((player.id, LinkProvider::Discord)).one(db).await?;
+	let mut known_name = None;
+	if let Some(current) = current {
+		if current.provider_user_id == id {
+			known_name = current.username;
+		} else {
+			after_discord_unlink(state, player, Some(&current), DiscordLinkSource::Admin).await?;
+		}
+	}
+	let username = body
+		.username
+		.map(|name| name.trim().to_owned())
+		.filter(|name| !name.is_empty())
+		.or(known_name)
+		.unwrap_or_else(|| id.clone());
+	let discord = DiscordIdentity {
+		id,
+		display_name: username.clone(),
+		username,
+		avatar: None,
+	};
+	link_discord(state, player, &discord, DiscordLinkSource::Admin).await?;
+	Ok(())
+}
+
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn unlink(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path((uuid, provider)): Path<(Uuid, LinkProvider)>,
 ) -> Result<StatusCode, AdminPlayerError> {
-	let player = find_player(&state.database, uuid).await?;
-	let removed = if provider == LinkProvider::Discord {
-		after_discord_unlink(&state, &player, None, DiscordLinkSource::Admin)
-			.await
-			.map_err(|error| match error {
-				SupportError::Database(error) => AdminPlayerError::Database(error),
-				other => AdminPlayerError::Database(DbErr::Custom(other.to_string())),
-			})?
-			.is_some()
-	} else {
-		LinkedAccount::delete_many()
-			.filter(linked_account::Column::UserId.eq(player.id))
-			.filter(linked_account::Column::Provider.eq(provider))
-			.exec(&state.database)
-			.await?
-			.rows_affected
-			> 0
+	let player = find_managed(&state.database, &caller, uuid).await?;
+	let removed = match provider {
+		LinkProvider::Discord => {
+			after_discord_unlink(&state, &player, None, DiscordLinkSource::Admin).await?
+		}
 	};
-	if !removed {
+	if removed.is_none() {
 		return Err(AdminPlayerError::Missing("Nothing is linked on that provider"));
 	}
 	Ok(StatusCode::NO_CONTENT)

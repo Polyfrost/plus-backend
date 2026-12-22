@@ -5,6 +5,7 @@ mod mute;
 pub(crate) mod unread;
 
 pub(crate) use create::get_or_create_dm_group;
+pub(crate) use members::hand_over;
 
 use std::{collections::HashMap, time::Duration};
 
@@ -505,7 +506,7 @@ pub(super) async fn outside_delegates(
 		.await
 }
 
-pub(super) async fn member_ids(
+pub(crate) async fn member_ids(
 	state: &ApiState,
 	group_id: i32,
 ) -> Result<Vec<i32>, sea_orm::DbErr> {
@@ -520,7 +521,7 @@ pub(super) async fn member_ids(
 		.collect())
 }
 
-pub(super) fn member_cap(kind: &GroupKind) -> usize {
+pub(crate) fn member_cap(kind: &GroupKind) -> usize {
 	match kind {
 		GroupKind::Dm => MAX_DM_MEMBERS,
 		GroupKind::Group | GroupKind::Support => MAX_GROUP_MEMBERS,

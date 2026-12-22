@@ -68,6 +68,11 @@ const CHECKS: &[(&str, Gate)] = &[
 	("adminRemovePlayerBlock", Gate::All(perm::MANAGE_PLAYERS)),
 	("adminCancelFriendRequest", Gate::All(perm::MANAGE_PLAYERS)),
 	("adminUnlinkPlayerAccount", Gate::All(perm::MANAGE_PLAYERS)),
+	("adminRemovePlayerReferrer", Gate::All(perm::MANAGE_PLAYERS)),
+	(
+		"adminRemoveOrderCreatorCode",
+		Gate::All(perm::MANAGE_PLAYERS)
+	),
 	("deleteEvent", Gate::All(perm::MANAGE_EVENTS)),
 	("deleteGiftCode", Gate::All(perm::MANAGE_EVENTS)),
 	("revokeGiftCode", Gate::All(perm::MANAGE_EVENTS)),

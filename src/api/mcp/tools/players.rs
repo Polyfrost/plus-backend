@@ -61,6 +61,17 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 	confirmed("adminRemovePlayerFriend", "Remove this player as a friend?"),
 	confirmed("adminRemovePlayerBlock", "Lift this block?"),
 	confirmed("adminCancelFriendRequest", "Cancel this friend request?"),
+	tool("adminAddPlayerFriend", &[]),
+	tool("adminCreateFriendRequest", &[]),
+	tool("adminAddPlayerToGroup", &[]),
+	tool("adminSetPlayerGroupOwner", &[]),
+	tool("adminSetPlayerReferrer", &[]),
+	confirmed("adminRemovePlayerReferrer", "Remove who referred them?"),
+	tool("adminSetOrderCreatorCode", &[]),
+	confirmed(
+		"adminRemoveOrderCreatorCode",
+		"Remove the creator code from this order?"
+	),
 	tool("adminSetPlayerInvites", &[]),
 	tool("adminLinkPlayerAccount", &[]),
 	confirmed("adminUnlinkPlayerAccount", "Unlink their account?"),
@@ -243,6 +254,62 @@ mod tests {
 			"adminCancelFriendRequest",
 			MANAGE,
 			&["uuid", "id"],
+			false,
+			true
+		),
+		expect(
+			"adminAddPlayerFriend",
+			MANAGE,
+			&["uuid", "other"],
+			false,
+			false
+		),
+		expect(
+			"adminCreateFriendRequest",
+			MANAGE,
+			&["uuid"],
+			true,
+			false
+		),
+		expect(
+			"adminAddPlayerToGroup",
+			MANAGE,
+			&["uuid", "group_id"],
+			false,
+			false
+		),
+		expect(
+			"adminSetPlayerGroupOwner",
+			MANAGE,
+			&["uuid", "group_id"],
+			false,
+			false
+		),
+		expect(
+			"adminSetPlayerReferrer",
+			MANAGE,
+			&["uuid"],
+			true,
+			false
+		),
+		expect(
+			"adminRemovePlayerReferrer",
+			MANAGE,
+			&["uuid"],
+			false,
+			true
+		),
+		expect(
+			"adminSetOrderCreatorCode",
+			MANAGE,
+			&["uuid", "transaction_id"],
+			true,
+			false
+		),
+		expect(
+			"adminRemoveOrderCreatorCode",
+			MANAGE,
+			&["uuid", "transaction_id"],
 			false,
 			true
 		),

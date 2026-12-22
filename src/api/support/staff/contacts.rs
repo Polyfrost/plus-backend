@@ -106,7 +106,7 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Send the Link Minecraft account button")
 		.description(
 			"Sends the Discord-only contact the Link Minecraft account button in the DM \
-			 with the support bot. Staff can't link accounts directly. `409 \
+			 with the support bot. `409 \
 			 already_linked` when the contact is already linked to a Minecraft account, \
 			 `409 no_discord` when the contact has no Discord account and `409 closed` \
 			 on a closed ticket. Requires `MANAGE_SUPPORT`."
