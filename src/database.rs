@@ -1,19 +1,21 @@
 use std::str::FromStr;
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
 use entities::{
 	cosmetic, cosmetic_ownership_event, daily_login, daily_playtime, monthly_active_login,
-	ownership_grant, player_client_daily, player_client_info, player_geo,
+	ownership_grant, player_address, player_client_daily, player_client_info,
+	player_device, player_geo, player_owned_cosmetic,
 	prelude::*,
 	sea_orm_active_enums::{OwnershipEventKind, TransactionProvider, TransactionStatus},
 	transaction, user,
 };
 use sea_orm::{
-	ActiveValue, DbErr, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
-	Set, Statement,
+	ActiveValue, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect,
+	QueryTrait, RelationTrait, Set, Statement,
 	prelude::*,
-	sea_query::{Alias, Expr, Func, OnConflict, SimpleExpr},
+	sea_query::{Alias, Asterisk, Expr, Func, OnConflict, Query, SimpleExpr},
 };
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{paynow::models::Order, utils::time::current_utc_month};
@@ -400,12 +402,86 @@ pub(crate) async fn count_acquired(
 	let count = select
 		.join(JoinType::InnerJoin, ownership_grant::Relation::Cosmetic.def())
 		.select_only()
-		.column_as(acquired_count(), "count")
-		.into_tuple::<i64>()
-		.one(db)
+		.column(ownership_grant::Column::PlayerId)
+		.group_by(ownership_grant::Column::PlayerId)
+		.group_by(owned_cosmetic_key())
+		.count(db)
 		.await?;
 
-	Ok(count.unwrap_or_default())
+	Ok(count.try_into().unwrap_or(i64::MAX))
+}
+
+#[derive(Debug, Default, FromQueryResult, Serialize, Deserialize)]
+pub(crate) struct OwnedItemsCounts {
+	pub total_owned_items: i64,
+	pub users_with_any: i64,
+	pub one: i64,
+	pub two_5: i64,
+	pub six_10: i64,
+	pub eleven_plus: i64,
+}
+
+/// How many [owned_cosmetic_key]s each player who logged in before `end` holds
+/// from before it, bucketed in the database so the result is one row.
+pub(crate) async fn owned_items_histogram(
+	db: &impl ConnectionTrait,
+	end: Option<DateTimeWithTimeZone>,
+) -> Result<OwnedItemsCounts, DbErr> {
+	let owned = Alias::new("owned");
+
+	let mut per_player = PlayerOwnedCosmetic::find()
+		.filter(
+			player_owned_cosmetic::Column::PlayerId
+				.in_subquery(first_logins(None, end).into_query()),
+		)
+		.inner_join(Cosmetic)
+		.select_only()
+		.column(player_owned_cosmetic::Column::PlayerId)
+		.column_as(
+			Expr::expr(Func::count_distinct(owned_cosmetic_key())),
+			"owned",
+		)
+		.group_by(player_owned_cosmetic::Column::PlayerId);
+	if let Some(end) = end {
+		per_player = per_player.filter(player_owned_cosmetic::Column::AcquiredAt.lt(end));
+	}
+
+	// Summing over no rows gives NULL rather than 0.
+	let bucket = |condition: SimpleExpr| {
+		SimpleExpr::from(Func::coalesce([
+			Expr::expr(Expr::case(condition, 1).finally(0)).sum(),
+			Expr::val(0i64).into(),
+		]))
+	};
+
+	let query = Query::select()
+		.expr_as(
+			Func::coalesce([
+				Expr::col(owned.clone()).sum().cast_as(Alias::new("bigint")),
+				Expr::val(0i64).into(),
+			]),
+			Alias::new("total_owned_items"),
+		)
+		.expr_as(Expr::col(Asterisk).count(), Alias::new("users_with_any"))
+		.expr_as(bucket(Expr::col(owned.clone()).eq(1)), Alias::new("one"))
+		.expr_as(
+			bucket(Expr::col(owned.clone()).between(2, 5)),
+			Alias::new("two_5"),
+		)
+		.expr_as(
+			bucket(Expr::col(owned.clone()).between(6, 10)),
+			Alias::new("six_10"),
+		)
+		.expr_as(bucket(Expr::col(owned).gte(11)), Alias::new("eleven_plus"))
+		.from_subquery(per_player.into_query(), Alias::new("per_player"))
+		.to_owned();
+
+	Ok(
+		OwnedItemsCounts::find_by_statement(db.get_database_backend().build(&query))
+			.one(db)
+			.await?
+			.unwrap_or_default(),
+	)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -488,6 +564,58 @@ pub(crate) async fn record_player_geo(
 	)
 	.exec_without_returning(db)
 	.await?;
+
+	Ok(())
+}
+
+pub(crate) async fn record_player_address(
+	db: &impl ConnectionTrait,
+	player_id: i32,
+	ip_hash: String,
+) -> Result<(), DbErr> {
+	PlayerAddress::insert(player_address::ActiveModel {
+		player_id: Set(player_id),
+		ip_hash: Set(ip_hash),
+		..Default::default()
+	})
+	.on_conflict(
+		OnConflict::columns([
+			player_address::Column::PlayerId,
+			player_address::Column::IpHash,
+		])
+		.value(player_address::Column::LastSeenAt, Expr::current_timestamp())
+		.to_owned(),
+	)
+	.exec_without_returning(db)
+	.await?;
+
+	Ok(())
+}
+
+pub(crate) async fn record_player_device(
+	db: &impl ConnectionTrait,
+	device: player_device::ActiveModel,
+) -> Result<(), DbErr> {
+	PlayerDevice::insert(device)
+		.on_conflict(
+			OnConflict::columns([
+				player_device::Column::PlayerId,
+				player_device::Column::Cpu,
+				player_device::Column::CpuCores,
+				player_device::Column::RamGb,
+				player_device::Column::Gpu,
+			])
+			.update_column(player_device::Column::Os)
+			.value(player_device::Column::LastSeenAt, Expr::current_timestamp())
+			// Reports come every few minutes; hourly is precise enough.
+			.action_and_where(
+				Expr::col((PlayerDevice, player_device::Column::LastSeenAt))
+					.lt(Utc::now() - TimeDelta::hours(1)),
+			)
+			.to_owned(),
+		)
+		.exec_without_returning(db)
+		.await?;
 
 	Ok(())
 }

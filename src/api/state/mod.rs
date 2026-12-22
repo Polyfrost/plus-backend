@@ -2,10 +2,12 @@
 
 mod analytics_rollup;
 mod instrumentation;
+mod mod_usage;
 mod perf_daily;
 mod perf_regression;
 mod persistence;
 mod realtime;
+mod rollup_thread;
 
 use std::{
 	collections::HashSet,
@@ -50,7 +52,10 @@ pub(in crate::api) use self::{
 };
 use uuid::Uuid;
 
-use self::persistence::flush_playtime;
+use self::{
+	persistence::flush_playtime,
+	rollup_thread::{ROLLUP_CONNECTIONS, spawn_rollups},
+};
 use crate::{
 	api::{
 		api_tokens::ApiTokens,
@@ -267,8 +272,11 @@ impl std::fmt::Debug for PayNowApiState {
 impl ApiState {
 	#[tracing::instrument(skip_all, name = "initialize_state", level = "debug")]
 	pub(super) async fn new(args: &ServeArgs) -> Self {
-		let database =
-			connect_database(&args.database_url, args.database_max_connections).await;
+		let database = connect_database(
+			&args.database_url,
+			args.database_max_connections.saturating_sub(ROLLUP_CONNECTIONS).max(1),
+		)
+		.await;
 		let s3_bucket = connect_s3_bucket(args);
 		let asset_cache = build_asset_cache(&database, &s3_bucket).await;
 
@@ -278,11 +286,8 @@ impl ApiState {
 		let bonus_catalog = bonuses::new_catalog_cache();
 		let catalog_updates = spawn_catalog_notifier(realtime.clone());
 		persistence::spawn_playtime_flush(database.clone(), realtime.playtime.clone());
-		analytics_rollup::spawn_analytics_rollup(database.clone());
-		perf_regression::spawn_perf_regression(
-			database.clone(),
-			args.perf_regression_webhook.clone(),
-		);
+		mod_usage::spawn_mod_usage_refresh(database.clone());
+		spawn_rollups(args.database_url.clone(), args.perf_regression_webhook.clone());
 
 		let instrumentation = Instrumentation::default();
 		instrumentation::spawn_instrumentation_flush(

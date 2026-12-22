@@ -860,6 +860,7 @@ mod tests {
 			preview_asset_id: None,
 			variant_key: None,
 			unlock_link: None,
+			unlock_any_link: false,
 		}
 	}
 

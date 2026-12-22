@@ -29,11 +29,10 @@ use super::{
 use crate::{
 	api::{
 		ApiState,
-		rate_limit::{ClientOrPeerAddress, address_key},
+		rate_limit::{ClientOrPeerAddress, address_hash},
 		v0::account::{AuthenticatedPlayer, ClientKind},
 	},
 	store::pricing::normalise_code,
-	utils::hash::sha256_hex_parts,
 };
 
 const MAX_LOGGED_INPUT: usize = 64;
@@ -149,13 +148,7 @@ async fn redeem(
 	let caller = Caller {
 		player: &player,
 		in_game: client == ClientKind::Game,
-		ip_hash: address.map(|ip| {
-			sha256_hex_parts(&[
-				state.link_hash_salt.as_bytes(),
-				b"gift-code",
-				address_key(ip).to_string().as_bytes(),
-			])
-		}),
+		ip_hash: address.map(|ip| address_hash(&state.link_hash_salt, ip)),
 		input: normalise_code(&body.code)
 			.chars()
 			.take(MAX_LOGGED_INPUT)

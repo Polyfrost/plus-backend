@@ -15,9 +15,12 @@ use axum::{
 };
 use axum_client_ip::{ClientIp, Rejection};
 
-use crate::api::{
-	api_tokens::{ApiTokens, TOKEN_HEADER},
-	lockouts::{Lockout, LockoutLog},
+use crate::{
+	api::{
+		api_tokens::{ApiTokens, TOKEN_HEADER},
+		lockouts::{Lockout, LockoutLog},
+	},
+	utils::hash::sha256_hex_parts,
 };
 
 /// The longest a repeat offender is locked out for.
@@ -240,6 +243,16 @@ pub(in crate::api) fn address_key(ip: IpAddr) -> IpAddr {
 		}
 		ip => ip,
 	}
+}
+
+/// Salted, so staff and the database never hold the address itself.
+/// The `gift-code` tag is only there to match the hashes already stored.
+pub(in crate::api) fn address_hash(salt: &str, ip: IpAddr) -> String {
+	sha256_hex_parts(&[
+		salt.as_bytes(),
+		b"gift-code",
+		address_key(ip).to_string().as_bytes(),
+	])
 }
 
 /// The per-address limits, picked per request by path.

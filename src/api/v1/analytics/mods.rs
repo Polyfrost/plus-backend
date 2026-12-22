@@ -6,18 +6,18 @@ use axum::{
 	extract::{Query, State},
 };
 use chrono::{NaiveDate, Utc};
-use entities::{player_mod, prelude::*};
+use entities::{analytics_mod_daily, prelude::*};
 use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
-	DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryOrder as _,
-	QuerySelect as _, sea_query::Expr,
+	ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
+	QueryFilter as _, QueryOrder as _, QuerySelect as _,
+	sea_query::{Alias, Expr},
 };
 use serde::Serialize;
 
 use super::{
-	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, filter_timestamp_period,
-	resolve_series_bounds,
+	AnalyticsError, AnalyticsPeriod, PrivateAnalyticsAuth, resolve_series_bounds,
 };
 use crate::api::ApiState;
 
@@ -29,12 +29,17 @@ static MODS: LazyLock<Cache<(NaiveDate, NaiveDate), ModsResponse>> =
 			.build()
 	});
 
+const TOP_MODS: usize = 500;
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct ModsResponse {
 	start: NaiveDate,
 	end: NaiveDate,
 	/// Players whose latest mod report falls in the period.
 	reporting_players: i64,
+	/// Distinct mods reported in the period, including those past `mods`.
+	total_mods: usize,
+	/// The 500 most used mods.
 	mods: Vec<ModUsage>,
 }
 
@@ -48,10 +53,11 @@ pub(super) fn mods_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getAnalyticsMods")
 		.summary("Get installed mod usage")
 		.description(
-			"How many players have each mod installed, most used first.\n\nClients \
-			 report their top-level mods once per launch and each report replaces the \
-			 last, so a player counts in the period holding their latest report. \
-			 Results are cached for an hour.",
+			"How many players have each of the 500 most used mods installed, most used \
+			 first.\n\nClients report their top-level mods once per launch and each \
+			 report replaces the last, so a player counts in the period holding their \
+			 latest report. \
+			 Counts are refreshed once a day.",
 		)
 		.tag("analytics")
 }
@@ -76,42 +82,36 @@ async fn load(
 	start: NaiveDate,
 	end: NaiveDate,
 ) -> Result<ModsResponse, DbErr> {
-	let period = AnalyticsPeriod {
-		start: Some(start),
-		end: Some(end),
+	let players = || {
+		Expr::col(analytics_mod_daily::Column::Players)
+			.sum()
+			.cast_as(Alias::new("bigint"))
 	};
-	let reported = || {
-		filter_timestamp_period(
-			PlayerMod::find(),
-			player_mod::Column::ReportedAt,
-			period,
-		)
+
+	let mut mods = AnalyticsModDaily::find()
+		.filter(analytics_mod_daily::Column::Day.between(start, end))
 		.select_only()
-	};
-
-	let players = || Expr::col(player_mod::Column::PlayerId);
-
-	let reporting_players = reported()
-		.column_as(players().count_distinct(), "players")
-		.into_tuple::<i64>()
-		.one(database)
-		.await?
-		.unwrap_or(0);
-
-	let mods = reported()
-		.column(player_mod::Column::ModId)
-		.column_as(players().count(), "players")
-		.group_by(player_mod::Column::ModId)
-		.order_by_desc(players().count())
-		.order_by_asc(player_mod::Column::ModId)
+		.column(analytics_mod_daily::Column::ModId)
+		.column_as(players(), "players")
+		.group_by(analytics_mod_daily::Column::ModId)
+		.order_by_desc(players())
+		.order_by_asc(analytics_mod_daily::Column::ModId)
 		.into_model::<ModUsage>()
 		.all(database)
 		.await?;
+
+	let reporting_players = mods
+		.iter()
+		.position(|usage| usage.mod_id.is_empty())
+		.map_or(0, |index| mods.remove(index).players);
+	let total_mods = mods.len();
+	mods.truncate(TOP_MODS);
 
 	Ok(ModsResponse {
 		start,
 		end,
 		reporting_players,
+		total_mods,
 		mods,
 	})
 }

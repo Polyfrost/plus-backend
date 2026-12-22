@@ -31,7 +31,10 @@ use crate::{
 	},
 	database::{DatabaseTransactionExt, DatabaseUserExt, OrderCharge, parse_time},
 	paynow::{
-		models::{Customer, Order, OrderLine, PayNowSubscription, Payment, WebhookEnvelope},
+		models::{
+			Customer, Order, OrderLine, PayNowSubscription, Payment, RefundEvent,
+			WebhookEnvelope,
+		},
 		webhook::verify,
 	},
 	store::{
@@ -73,7 +76,7 @@ pub(super) async fn endpoint(
 			Err(status) => return status,
 		},
 		"ON_REFUND" => match decode(&envelope) {
-			Ok(payment) => handle_refund(&state, &envelope.event_id, payment).await,
+			Ok(event) => handle_refund(&state, &envelope.event_id, event).await,
 			Err(status) => return status,
 		},
 		"ON_CHARGEBACK" => match decode(&envelope) {
@@ -302,9 +305,8 @@ async fn handle_order(state: &ApiState, event_id: &str, mut order: Order) -> Han
 	Ok(Some((grants, false)))
 }
 
-async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Handled {
-	let Some(transaction) = find_transaction(state, payment.order_id.as_deref()).await?
-	else {
+async fn handle_refund(state: &ApiState, event_id: &str, event: RefundEvent) -> Handled {
+	let Some(transaction) = find_transaction(state, Some(&event.order_id)).await? else {
 		return Ok(None);
 	};
 
@@ -314,41 +316,21 @@ async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Ha
 		.all(&state.database)
 		.await?;
 
-	let refunded_total = payment.refunded_total().max(0);
+	let mut refunds = state
+		.paynow
+		.client
+		.order_refunds(&event.order_id)
+		.await
+		.map_err(|error| DbErr::Custom(format!("Unable to read refunds: {error}")))?;
+	refunds.retain(|refund| refund.is_completed() || refund.id == event.id);
+
+	let refunded_total: i64 = refunds.iter().map(|refund| refund.amount).sum();
 	let newly_refunded = (refunded_total - transaction.refunded_minor).max(0);
+	let covers_order = transaction
+		.amount_minor
+		.is_some_and(|amount| refunded_total >= amount);
 
-	// Costs a round trip, so only when the amount leaves room for doubt.
-	let order = if newly_refunded
-		>= outstanding.iter().map(|line| line.total_minor).sum::<i64>()
-	{
-		None
-	} else {
-		match state
-			.paynow
-			.client
-			.order(&transaction_order_id(&transaction))
-			.await
-		{
-			Ok(order) => Some(order),
-			Err(error) => {
-				warn!("Unable to read the refunded order back from PayNow: {error}");
-				None
-			}
-		}
-	};
-
-	// Stated outright when the whole payment went back.
-	let fully_refunded = payment.refund_status.as_deref().is_some_and(|status| {
-		["refunded", "full", "fully_refunded"]
-			.iter()
-			.any(|known| status.eq_ignore_ascii_case(known))
-	});
-
-	let attribution = if fully_refunded {
-		Attribution::Full
-	} else {
-		attribute(order.as_ref(), &outstanding, newly_refunded)
-	};
+	let attribution = attribute(&refunds, &outstanding, newly_refunded);
 	let (line_ids, status) = match attribution {
 		Attribution::Full => (
 			outstanding.iter().map(|line| line.id).collect::<Vec<_>>(),
@@ -365,7 +347,11 @@ async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Ha
 		}
 	};
 
-	let refunded_at = payment.refunded_at.unwrap_or_else(Utc::now);
+	let refunded_at = refunds
+		.iter()
+		.filter_map(|refund| refund.completed_at)
+		.max()
+		.unwrap_or_else(Utc::now);
 	let event_id = event_id.to_string();
 	let transaction_id = transaction.id;
 	let buyer_id = transaction.buyer.unwrap_or(transaction.player_id);
@@ -385,12 +371,13 @@ async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Ha
 				.count(txn)
 				.await?;
 
-			let transaction_status =
-				if remaining == 0 && status == TransactionStatus::Refunded {
-					TransactionStatus::Refunded
-				} else {
-					TransactionStatus::PartiallyRefunded
-				};
+			let transaction_status = if covers_order
+				|| (remaining == 0 && status == TransactionStatus::Refunded)
+			{
+				TransactionStatus::Refunded
+			} else {
+				TransactionStatus::PartiallyRefunded
+			};
 
 			finish_refund(
 				txn,

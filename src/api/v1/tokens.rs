@@ -15,7 +15,10 @@ use axum::{
 use chrono::{DateTime, FixedOffset, Utc};
 use entities::{api_token, prelude::*};
 use schemars::JsonSchema;
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use sea_orm::{
+	ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Select, Set,
+	sea_query::{Expr, ExprTrait as _, extension::postgres::PgExpr as _},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -26,6 +29,7 @@ use crate::{
 		admin_audit::{self, HighRisk},
 		api_tokens::{self, generate_token},
 		permissions::{self, Require, RequirePlayer, perm},
+		v1::discounts::escape_like,
 	},
 	utils::pagination::{NumberedPage, PageQuery, fetch_page},
 };
@@ -89,6 +93,22 @@ pub struct CreateRequest {
 	scopes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenStatus {
+	Active,
+	Revoked,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ListFilter {
+	/// Part of the label, ignoring case.
+	search: Option<String>,
+	status: Option<TokenStatus>,
+	/// u64 permission flags; keeps tokens holding all of them.
+	permissions: Option<u64>,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TokenInfo {
 	id: i32,
@@ -142,9 +162,9 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listApiTokens")
 		.summary("List API tokens")
 		.description(
-			"Lists tokens oldest first, revoked ones included, without their \
-			 secrets, paged by `nb` per 1-indexed `page`. Requires \
-			 `MANAGE_API_TOKENS`.",
+			"Lists tokens oldest first, without their secrets, paged by `nb` per \
+			 1-indexed `page`. Revoked ones are included unless `status` says \
+			 otherwise. Requires `MANAGE_API_TOKENS`.",
 		)
 		.tag("tokens")
 }
@@ -269,14 +289,34 @@ async fn create(
 async fn list(
 	State(state): State<ApiState>,
 	_auth: Require<{ perm::MANAGE_API_TOKENS }>,
+	Query(filter): Query<ListFilter>,
 	Query(page): Query<PageQuery>,
 ) -> Result<Json<NumberedPage<TokenInfo>>, TokenError> {
-	let select = ApiToken::find().order_by_asc(api_token::Column::Id);
 	Ok(Json(
-		fetch_page(select, &state.database, page)
+		fetch_page(filtered(&filter), &state.database, page)
 			.await?
 			.map(TokenInfo::from),
 	))
+}
+
+fn filtered(filter: &ListFilter) -> Select<ApiToken> {
+	let mut query = ApiToken::find().order_by_asc(api_token::Column::Id);
+	if let Some(search) = filter.search.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+		let pattern = format!("%{}%", escape_like(search));
+		query = query.filter(Expr::col((ApiToken, api_token::Column::Label)).ilike(pattern));
+	}
+	query = match filter.status {
+		Some(TokenStatus::Active) => query.filter(api_token::Column::RevokedAt.is_null()),
+		Some(TokenStatus::Revoked) => query.filter(api_token::Column::RevokedAt.is_not_null()),
+		None => query,
+	};
+	if let Some(flags) = filter.permissions {
+		let flags = flags as i64;
+		query = query.filter(
+			Expr::col((ApiToken, api_token::Column::Permissions)).bit_and(flags).eq(flags),
+		);
+	}
+	query
 }
 
 #[tracing::instrument(level = "debug", skip(state, _auth))]
@@ -306,8 +346,25 @@ async fn revoke(
 
 #[cfg(test)]
 mod tests {
-	use super::{TokenError, validate_permissions, validate_prefixes};
+	use sea_orm::{DbBackend, QueryTrait as _};
+
+	use super::{ListFilter, TokenError, TokenStatus, filtered, validate_permissions, validate_prefixes};
 	use crate::api::permissions::perm;
+
+	#[test]
+	fn filters_combine() {
+		let sql = |filter: &ListFilter| filtered(filter).build(DbBackend::Postgres).to_string();
+		assert!(!sql(&ListFilter::default()).contains("WHERE"));
+
+		let sql = sql(&ListFilter {
+			search: Some(" render ".to_owned()),
+			status: Some(TokenStatus::Active),
+			permissions: Some(perm::VIEW_ANALYTICS),
+		});
+		assert!(sql.contains(r#""label" ILIKE '%render%'"#), "{sql}");
+		assert!(sql.contains(r#""revoked_at" IS NULL"#), "{sql}");
+		assert!(sql.contains(r#"("api_token"."permissions" & 4) = 4"#), "{sql}");
+	}
 
 	#[test]
 	fn a_token_needs_a_prefix_or_a_permission() {

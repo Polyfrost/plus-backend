@@ -14,7 +14,7 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait as _, EntityTrait, FromQueryResult, QueryFilter as _, QueryOrder as _,
-	QuerySelect as _,
+	QuerySelect as _, QueryTrait as _,
 	sea_query::{Alias, Expr},
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use crate::{
 		ApiState,
 		permissions::{self, Require, perm},
 	},
+	database::owned_cosmetic_key,
 	utils::pagination::MAX_PAGE_SIZE,
 };
 
@@ -47,8 +48,10 @@ pub(super) struct CatalogQuery {
 	period: AnalyticsPeriod,
 	#[serde(default)]
 	sort: CatalogSort,
-	/// Defaults to 50.
+	/// Omit for every item.
 	limit: Option<u64>,
+	/// Only the item holding this cosmetic, any variant of a group.
+	cosmetic_id: Option<i32>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -142,7 +145,9 @@ pub(super) fn catalog_doc(op: TransformOperation) -> TransformOperation {
 			 returned order lines on the day they were returned, with their share of \
 			 the returned amount. Without `VIEW_REVENUE` all of these are null.\n\n\
 			 `owners`, `equipped` and the per-variant figures come from the latest \
-			 weekly snapshot on or before `end`.",
+			 weekly snapshot on or before `end`.\n\nWithout `limit` every item is \
+			 listed, including ones with no views or acquisitions. `cosmetic_id` narrows \
+			 the list to the item holding that cosmetic.",
 		)
 		.tag("analytics")
 }
@@ -156,14 +161,34 @@ pub(super) async fn catalog_endpoint(
 	let show_revenue = permissions::has(granted, perm::VIEW_REVENUE);
 	let (start, end) =
 		resolve_series_bounds(query.period.validate()?, Utc::now().date_naive())?;
-	let limit = usize::try_from(query.limit.unwrap_or(50).clamp(1, MAX_PAGE_SIZE))
-		.unwrap_or(50);
 
 	let sum = |column: analytics_item_daily::Column| {
 		Expr::col(column).sum().cast_as(Alias::new("bigint"))
 	};
+	let item_key = match query.cosmetic_id {
+		Some(id) => Some(
+			Cosmetic::find_by_id(id)
+				.select_only()
+				.column_as(owned_cosmetic_key(), "key")
+				.into_tuple::<i32>()
+				.one(&state.database)
+				.await?
+				.ok_or(AnalyticsError::NotFound)?,
+		),
+		None => None,
+	};
+	let item_cosmetics = |key: i32| {
+		Cosmetic::find()
+			.select_only()
+			.column(cosmetic::Column::Id)
+			.filter(Expr::expr(owned_cosmetic_key()).eq(key))
+			.into_query()
+	};
 	let rows: HashMap<i32, ItemRow> = AnalyticsItemDaily::find()
 		.filter(analytics_item_daily::Column::Day.between(start, end))
+		.apply_if(item_key, |select, key| {
+			select.filter(analytics_item_daily::Column::ItemKey.eq(key))
+		})
 		.select_only()
 		.column(analytics_item_daily::Column::ItemKey)
 		.column_as(sum(analytics_item_daily::Column::Acquisitions), "acquisitions")
@@ -189,6 +214,12 @@ pub(super) async fn catalog_endpoint(
 
 	let views: HashMap<i32, i64> = AnalyticsCosmeticDaily::find()
 		.filter(analytics_cosmetic_daily::Column::Day.between(start, end))
+		.apply_if(item_key, |select, key| {
+			select.filter(
+				analytics_cosmetic_daily::Column::CosmeticId
+					.in_subquery(item_cosmetics(key)),
+			)
+		})
 		.select_only()
 		.column(analytics_cosmetic_daily::Column::CosmeticId)
 		.column_as(
@@ -212,11 +243,17 @@ pub(super) async fn catalog_endpoint(
 		.column(cosmetic::Column::VariantName)
 		.column(cosmetic::Column::GroupId)
 		.column(cosmetic::Column::Type)
+		.apply_if(item_key, |select, key| {
+			select.filter(Expr::expr(owned_cosmetic_key()).eq(key))
+		})
 		.order_by_asc(cosmetic::Column::VariantOrder)
 		.into_model::<CosmeticRow>()
 		.all(&state.database)
 		.await?;
 	let groups: HashMap<i32, cosmetic_group::Model> = CosmeticGroup::find()
+		.apply_if(item_key, |select, key| {
+			select.filter(cosmetic_group::Column::Id.eq(key))
+		})
 		.all(&state.database)
 		.await?
 		.into_iter()
@@ -234,6 +271,9 @@ pub(super) async fn catalog_endpoint(
 	if let Some(week) = week {
 		item_stock = AnalyticsItemSnapshot::find()
 			.filter(analytics_item_snapshot::Column::WeekStart.eq(week))
+			.apply_if(item_key, |select, key| {
+				select.filter(analytics_item_snapshot::Column::ItemKey.eq(key))
+			})
 			.all(&state.database)
 			.await?
 			.into_iter()
@@ -241,6 +281,12 @@ pub(super) async fn catalog_endpoint(
 			.collect();
 		variant_stock = AnalyticsCosmeticSnapshot::find()
 			.filter(analytics_cosmetic_snapshot::Column::WeekStart.eq(week))
+			.apply_if(item_key, |select, key| {
+				select.filter(
+					analytics_cosmetic_snapshot::Column::CosmeticId
+						.in_subquery(item_cosmetics(key)),
+				)
+			})
 			.all(&state.database)
 			.await?
 			.into_iter()
@@ -322,7 +368,10 @@ pub(super) async fn catalog_endpoint(
 				.total_cmp(&a.conversion.unwrap_or_default())
 		}),
 	}
-	items.truncate(limit);
+	if let Some(limit) = query.limit {
+		let limit = usize::try_from(limit.clamp(1, MAX_PAGE_SIZE)).unwrap_or(usize::MAX);
+		items.truncate(limit);
+	}
 
 	Ok(Json(CatalogResponse { start, end, items }))
 }

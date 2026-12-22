@@ -11,6 +11,7 @@ const SUBSCRIPTIONS: Fields = &[
 ];
 
 pub(super) const TOOLS: &[ToolSpec] = &[
+	tool("adminListPlayers", USERNAMES),
 	tool("adminLookupPlayer", USERNAMES),
 	tool("adminPlayerCosmetics", &[
 		("username", Source::Profile),
@@ -48,6 +49,12 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 		("cpu", Source::Client),
 		("gpu", Source::Client),
 		("event_name", Source::Catalog)
+	]),
+	tool("adminPlayerDevices", &[
+		("username", Source::Profile),
+		("cpu", Source::Client),
+		("gpu", Source::Client),
+		("os", Source::Client)
 	]),
 	tool("adminPlayerSubscriptions", SUBSCRIPTIONS),
 	confirmed("adminRemovePlayerFromGroup", "Remove them from this group?"),
@@ -151,6 +158,21 @@ mod tests {
 		),
 		expect("resolvePlayers", Gate::Signed, &[], true, false),
 		expect(
+			"adminListPlayers",
+			VIEW,
+			&[
+				"search",
+				"status",
+				"joined_within_days",
+				"discord_linked",
+				"sort",
+				"page",
+				"nb"
+			],
+			false,
+			false
+		),
+		expect(
 			"adminLookupPlayer",
 			Gate::Any(perm::MANAGE_COSMETICS | perm::VIEW_PLAYERS),
 			&["name"],
@@ -194,6 +216,7 @@ mod tests {
 			false,
 			false
 		),
+		expect("adminPlayerDevices", VIEW, &["uuid"], false, false),
 		expect("adminPlayerSubscriptions", VIEW, &["uuid"], false, false),
 		expect(
 			"adminRemovePlayerFromGroup",

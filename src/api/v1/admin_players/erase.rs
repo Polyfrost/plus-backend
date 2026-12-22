@@ -12,7 +12,7 @@ use entities::{
 	oauth_grants, oauth_requests, oneclient_share_collaborator, oneclient_sync_garbage,
 	oneclient_sync_record, oneclient_sync_upload, ownership_grant, parties, party_invites,
 	party_members, perf_player_day, perf_profile, perf_report, play_session,
-	player_client_daily, player_client_info, player_cosmetic_colors, player_custom_status,
+	player_address, player_client_daily, player_client_info, player_device, player_cosmetic_colors, player_custom_status,
 	player_encounters, player_equipped_cosmetic, player_geo, player_last_seen, player_mod,
 	player_outfit, player_owned_cosmetic, player_pet_preferences, player_profiles,
 	player_set_discovery, player_skin, prelude::*, premium_reward_grant, relationship_requests, relationships,
@@ -406,6 +406,8 @@ async fn delete_rows(txn: &DatabaseTransaction, id: i32) -> Result<(), DbErr> {
 	purge::<PlaySession>(txn, play_session::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerClientDaily>(txn, player_client_daily::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerClientInfo>(txn, player_client_info::Column::PlayerId.eq(id)).await?;
+	purge::<PlayerAddress>(txn, player_address::Column::PlayerId.eq(id)).await?;
+	purge::<PlayerDevice>(txn, player_device::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerGeo>(txn, player_geo::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerMod>(txn, player_mod::Column::PlayerId.eq(id)).await?;
 	purge::<PerfReport>(txn, perf_report::Column::PlayerId.eq(id)).await?;
@@ -504,10 +506,12 @@ mod tests {
 		("perf_profile", "PlayerId"),
 		("perf_report", "PlayerId"),
 		("play_session", "PlayerId"),
+		("player_address", "PlayerId"),
 		("player_client_daily", "PlayerId"),
 		("player_client_info", "PlayerId"),
 		("player_cosmetic_colors", "PlayerId"),
 		("player_custom_status", "UserId"),
+		("player_device", "PlayerId"),
 		("player_encounters", "OtherId"),
 		("player_encounters", "UserId"),
 		("player_equipped_cosmetic", "PlayerId"),

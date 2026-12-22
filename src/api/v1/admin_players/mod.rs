@@ -1,8 +1,10 @@
 mod activity;
 mod deletion_requests;
 mod erase;
+mod devices;
 mod inventory;
 mod links;
+mod list;
 mod orders;
 mod social;
 mod subscriptions;
@@ -39,6 +41,8 @@ use crate::api::{
 	admin_error_response,
 	permissions::{Require, perm},
 };
+
+pub(in crate::api) use devices::spawn_device_sweeper;
 
 type ViewPlayers = Require<{ perm::VIEW_PLAYERS }>;
 type ManagePlayers = Require<{ perm::MANAGE_PLAYERS }>;
@@ -83,6 +87,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/deletion-requests/{id}/reject",
 			post_with(deletion_requests::reject, deletion_requests::reject_doc),
 		)
+		.api_route("/admin/players", get_with(list::endpoint, list::doc))
 		.api_route("/admin/players/{uuid}", get_with(summary::endpoint, summary::doc))
 		.api_route(
 			"/admin/players/{uuid}/inventory",
@@ -121,6 +126,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/players/{uuid}/activity",
 			get_with(activity::endpoint, activity::doc),
+		)
+		.api_route(
+			"/admin/players/{uuid}/devices",
+			get_with(devices::endpoint, devices::doc),
 		)
 }
 
