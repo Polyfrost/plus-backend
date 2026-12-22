@@ -23,6 +23,7 @@ use crate::api::v0::{
 	websocket::{
 		SharedEmoteRequests,
 		colors::SlotColors,
+		heights::Heights,
 		outbound::{PacketSender, Subscriptions},
 		structs::{EmoteAnchor, PetPlay, SharedEmote},
 	},
@@ -361,6 +362,7 @@ pub struct PlayerRuntimeState {
 	pub particle_color: Option<i32>,
 	pub colors: HashMap<i32, SlotColors>,
 	pub aura_defaults: HashSet<i32>,
+	pub heights: Heights,
 	/// The status the player picked, `None` meaning derive it from their connection.
 	pub status_override: Option<PlayerStatus>,
 	pub custom_status: Option<CustomStatus>,

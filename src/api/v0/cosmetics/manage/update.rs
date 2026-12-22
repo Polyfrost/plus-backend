@@ -16,7 +16,7 @@ use crate::{
 	api::{
 		ApiState,
 		permissions::{Require, perm},
-		v0::cosmetics::grant::backfill_link_unlocks,
+		v0::cosmetics::{HeightRange, grant::backfill_link_unlocks},
 	},
 	paynow::{PayNowError, catalog, models::UpsertProduct},
 	store::{
@@ -30,6 +30,8 @@ use crate::{
 pub enum UpdateError {
 	#[error("The requested cosmetic does not exist")]
 	MissingCosmetic,
+	#[error("The height range needs min <= 0 <= max, and min below max")]
+	InvalidHeightRange,
 	#[error("The cosmetic has no storefront product to price")]
 	MissingProduct,
 	#[error(transparent)]
@@ -44,7 +46,7 @@ impl IntoResponse for UpdateError {
 	fn into_response(self) -> axum::response::Response {
 		crate::api::admin_error_response(
 			match self {
-				Self::Description(_) => StatusCode::BAD_REQUEST,
+				Self::Description(_) | Self::InvalidHeightRange => StatusCode::BAD_REQUEST,
 				Self::MissingCosmetic => StatusCode::NOT_FOUND,
 				Self::MissingProduct => StatusCode::BAD_REQUEST,
 				Self::PayNow(_) => StatusCode::BAD_GATEWAY,
@@ -85,6 +87,11 @@ struct UpdateRequest {
 	/// When set, whether linking any account unlocks every variant for free.
 	/// Turning it on grants it to everyone with a linked account.
 	unlock_any_link: Option<bool>,
+	/// How far players may move this up or down, in 1/64ths of a block. `min` is
+	/// at most 0 and `max` at least 0. Null clears it.
+	/// On a group it covers every variant without its own range.
+	#[serde(default, deserialize_with = "serde_with::rust::double_option::deserialize")]
+	height_range: Option<Option<HeightRange>>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -95,7 +102,7 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 description) and its list price on PayNow, provisioning the product \
 			 first when the cosmetic was uploaded without a price. Discounts are \
 			 not set here: run a sale or a coupon from `/v1/admin/discounts`. \
-			 For a grouped cosmetic, name/enabled apply to \
+			 For a grouped cosmetic, name/enabled/height_range apply to \
 			 the group and price changes propagate to every variant. \
 			 `unlock_link` makes it free to anyone who links that account and \
 			 `unlock_any_link` to anyone who links any account, granted to \
@@ -129,6 +136,10 @@ async fn endpoint(
 	crate::paynow::catalog::check_description(
 		body.description.as_ref().and_then(Option::as_deref),
 	)?;
+
+	if body.height_range.flatten().is_some_and(|range| !range.is_valid()) {
+		return Err(UpdateError::InvalidHeightRange);
+	}
 
 	let Some(cosmetic) = Cosmetic::find_by_id(body.cosmetic_id)
 		.one(&state.database)
@@ -208,7 +219,7 @@ async fn endpoint(
 	// Grouped cosmetics carry name/enabled on the group; ungrouped ones on the
 	// row itself (handled below with the other row-level columns).
 	if let Some(group_id) = cosmetic.group_id
-		&& (body.name.is_some() || body.enabled.is_some())
+		&& (body.name.is_some() || body.enabled.is_some() || body.height_range.is_some())
 		&& let Some(group) = CosmeticGroup::find_by_id(group_id).one(&txn).await?
 	{
 		let mut active: cosmetic_group::ActiveModel = group.into();
@@ -217,6 +228,10 @@ async fn endpoint(
 		}
 		if let Some(enabled) = body.enabled {
 			active.enabled = Set(enabled);
+		}
+		if let Some(range) = body.height_range {
+			active.height_min = Set(range.map(|range| range.min));
+			active.height_max = Set(range.map(|range| range.max));
 		}
 		active.update(&txn).await?;
 	}
@@ -266,6 +281,11 @@ async fn endpoint(
 			}
 			if let Some(enabled) = body.enabled {
 				active.enabled = Set(enabled);
+				changed = true;
+			}
+			if let Some(range) = body.height_range {
+				active.height_min = Set(range.map(|range| range.min));
+				active.height_max = Set(range.map(|range| range.max));
 				changed = true;
 			}
 		}

@@ -97,6 +97,7 @@ pub mod player_address;
 pub mod player_client_daily;
 pub mod player_client_info;
 pub mod player_cosmetic_colors;
+pub mod player_cosmetic_height;
 pub mod player_custom_status;
 pub mod player_device;
 pub mod player_encounters;

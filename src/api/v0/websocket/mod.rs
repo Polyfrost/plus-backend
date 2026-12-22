@@ -4,6 +4,7 @@ use crate::api::ApiState;
 
 pub mod colors;
 mod endpoint;
+pub mod heights;
 mod inbox;
 pub mod outbound;
 mod pet_preferences;

@@ -59,7 +59,7 @@ use crate::{
 		v0::{
 			account::{AuthenticatedPlayer, ClientKind, Impersonated, TokenAccess},
 			bonuses::{self, refresh_bonuses},
-			cosmetics::{EmoteInfo, may_wear},
+			cosmetics::{Catalog, EmoteInfo, may_wear},
 			outfits::mirror_active_outfit_particle_color,
 			social::{
 				self, activity, custom_status,
@@ -67,6 +67,7 @@ use crate::{
 			},
 			websocket::{
 				colors::{self, ColorChange, ParticleChange, SlotColors, StoredColors},
+				heights::{self, Heights},
 				inbox::{self, Inbox, Incoming},
 				outbound::{Broadcast, Subscriptions, packet_channel},
 				pet_preferences::{self, Friendships},
@@ -201,6 +202,8 @@ fn empty_snapshot(
 		colors: HashMap::new(),
 		saved_colors: None,
 		saved_colors_active: None,
+		heights: HashMap::new(),
+		saved_heights: None,
 		bonuses: HashMap::new(),
 		pet_interactions_off: Vec::new(),
 		pet_interactions_friends: HashMap::new(),
@@ -667,6 +670,13 @@ async fn load_runtime(
 			StoredColors::default()
 		}
 	};
+	let stored_heights = match heights::load_heights(&state.database, vec![player.id]).await {
+		Ok(mut heights) => heights.remove(&player.id).unwrap_or_default(),
+		Err(error) => {
+			warn!("Unable to load cosmetic heights: {error}");
+			Heights::default()
+		}
+	};
 
 	Ok(PlayerRuntimeState {
 		equipped,
@@ -685,6 +695,7 @@ async fn load_runtime(
 		bonuses: Vec::new(),
 		pet_play: pet_preferences::play_of(pet_interactions.unwrap_or(true), pet_play),
 		aura_defaults: stored_colors.aura_defaults,
+		heights: stored_heights,
 		live: true,
 	})
 }
@@ -1412,6 +1423,8 @@ async fn snapshot_of(
 	}
 	let mut loaded_colors =
 		colors::load_colors_for_players(&state.database, &known).await?;
+	let mut loaded_heights =
+		heights::load_heights(&state.database, known.keys().copied().collect()).await?;
 	let loaded_pet_plays =
 		pet_preferences::load_players_play(&state.database, &known).await?;
 	let wants_saved = sends_saved_colors(requester.minecraft_uuid, players);
@@ -1462,6 +1475,7 @@ async fn snapshot_of(
 					bonuses,
 					pet_play,
 					aura_defaults: stored.aura_defaults,
+					heights: loaded_heights.remove(&profile.id).unwrap_or_default(),
 					live: false,
 				}),
 			));
@@ -1485,6 +1499,33 @@ async fn snapshot_of(
 				(!runtime.bonuses.is_empty()).then(|| (*player, runtime.bonuses.clone()))
 			})
 			.collect()
+	};
+	let height_catalog = Catalog::of(state).await.map_err(heights::catalog_error)?;
+	let worn_heights = {
+		let player_runtime = state.realtime.player_runtime.read().await;
+		players
+			.iter()
+			.filter_map(|player| {
+				let runtime = player_runtime.get(player)?;
+				let worn = heights::resolve(
+					runtime.equipped.values().copied(),
+					&runtime.heights,
+					|id| height_catalog.height_unit(id),
+				);
+				(!worn.is_empty()).then_some((*player, worn))
+			})
+			.collect()
+	};
+	let saved_heights = if wants_saved {
+		let own = heights::load_heights(&state.database, vec![requester.id])
+			.await?
+			.remove(&requester.id)
+			.unwrap_or_default();
+		Some(heights::resolve(height_catalog.ids(), &own, |id| {
+			height_catalog.height_unit(id)
+		}))
+	} else {
+		None
 	};
 	equipped.extend(loaded_equipped);
 	equipped.extend(unknown.iter().map(|player| (*player, HashMap::new())));
@@ -1550,6 +1591,8 @@ async fn snapshot_of(
 		colors,
 		saved_colors,
 		saved_colors_active,
+		heights: worn_heights,
+		saved_heights,
 		bonuses,
 		pet_interactions_off,
 		pet_interactions_friends,
@@ -1990,6 +2033,9 @@ pub(crate) async fn announce_equipment_change(
 	let worn = runtime_worn_colors(state, player, &slot, cosmetic_id).await;
 	if worn.is_some() || slot == BodySlot::Aura {
 		announce_cosmetic_colors(state, player, cosmetic_id, worn, notify_owner).await;
+	}
+	if let Err(error) = heights::announce_equipped(state, player, cosmetic_id).await {
+		warn!("Unable to announce the height of cosmetic {cosmetic_id}: {error}");
 	}
 }
 
@@ -2726,6 +2772,21 @@ async fn handle_packet(
 				Box::pin(set_cosmetic_colors(state, player, cosmetic_id, colors, active))
 					.await?;
 			return Ok(cosmetic_colors_saved_reply(request_id, cosmetic_id, change));
+		}
+		ServerBoundPacket::SetCosmeticHeight {
+			cosmetic_id,
+			height,
+			request_id,
+		} => {
+			if state.color_limit.check(player.id).await.is_some() {
+				return Err(WebsocketError::RateLimited);
+			}
+			Box::pin(heights::set_cosmetic_height(state, player, cosmetic_id, height)).await?;
+			return Ok(request_id.map(|request_id| ClientBoundPacket::CosmeticHeightSaved {
+				request_id,
+				cosmetic_id,
+				height,
+			}));
 		}
 		ServerBoundPacket::SetPetPreferences { interactions } => {
 			if state.pet_preference_limit.check(player.id).await.is_some() {

@@ -46,6 +46,7 @@ use crate::{
 		ApiState, permissions::perm, state::RealtimeState,
 		v0::websocket::structs::ClientBoundPacket,
 	},
+	store::product_settings::Key,
 	utils::debounce::Debouncer,
 };
 
@@ -98,6 +99,10 @@ pub(in crate::api) struct CosmeticInfo {
 	/// for example, may allow one or both hands; the client must equip into one
 	/// of these.
 	allowed_slots: Vec<BodySlot>,
+	/// The height range every variant shares, unless a variant has its own. The
+	/// player's height applies to all of them.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	height_range: Option<HeightRange>,
 	/// The selectable variants of this cosmetic. Always contains at least one
 	/// entry. Equip/ownership/websocket operations use the variant's `id`.
 	variants: Vec<VariantInfo>,
@@ -129,8 +134,43 @@ pub(super) struct VariantInfo {
 	cover_url: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	variant_key: Option<String>,
+	/// This variant's own height range, used instead of the cosmetic's. The
+	/// player's height then applies to this variant alone.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	height_range: Option<HeightRange>,
 	#[serde(flatten)]
 	cached_info: CachedAssetInfo,
+}
+
+/// How far a cosmetic may be moved from its designed height, in 1/64ths of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub(in crate::api) struct HeightRange {
+	pub(in crate::api) min: i16,
+	pub(in crate::api) max: i16,
+}
+
+impl HeightRange {
+	pub(in crate::api) fn of(min: Option<i16>, max: Option<i16>) -> Option<Self> {
+		Some(Self { min: min?, max: max? })
+	}
+
+	fn is_valid(self) -> bool {
+		self.min <= 0 && self.max >= 0 && self.min < self.max
+	}
+}
+
+/// Whose height setting a cosmetic follows: its own range wins over its group's.
+fn height_unit(
+	cosmetic: &cosmetic::Model,
+	group: Option<&cosmetic_group::Model>,
+) -> Option<(Key, HeightRange)> {
+	HeightRange::of(cosmetic.height_min, cosmetic.height_max)
+		.map(|range| (Key::Cosmetic(cosmetic.id), range))
+		.or_else(|| {
+			let group = group?;
+			let range = HeightRange::of(group.height_min, group.height_max)?;
+			Some((Key::Group(group.id), range))
+		})
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -180,6 +220,7 @@ impl VariantInfo {
 			url: CachedAssetInfo::asset_url(asset, public_url),
 			cover_url: CachedAssetInfo::asset_url(cover_asset, public_url),
 			variant_key: value.variant_key.clone(),
+			height_range: HeightRange::of(value.height_min, value.height_max),
 			cached_info,
 		})
 	}
@@ -409,7 +450,7 @@ pub(in crate::api) struct Catalog {
 }
 
 impl Catalog {
-	async fn of(state: &ApiState) -> Result<Arc<Self>, Arc<DbErr>> {
+	pub(in crate::api) async fn of(state: &ApiState) -> Result<Arc<Self>, Arc<DbErr>> {
 		state
 			.cosmetics_catalog
 			.try_get_with(
@@ -420,7 +461,7 @@ impl Catalog {
 	}
 
 	/// The catalog once it has all of `ids`, which must exist.
-	async fn with(state: &ApiState, ids: &[i32]) -> Result<Arc<Self>, Arc<DbErr>> {
+	pub(in crate::api) async fn with(state: &ApiState, ids: &[i32]) -> Result<Arc<Self>, Arc<DbErr>> {
 		let catalog = Self::of(state).await?;
 		if ids.iter().all(|id| catalog.rows.contains_key(id)) {
 			return Ok(catalog);
@@ -446,6 +487,16 @@ impl Catalog {
 			rows,
 			groups: load_groups(db).await?,
 		}))
+	}
+
+	pub(in crate::api) fn height_unit(&self, cosmetic_id: i32) -> Option<(Key, HeightRange)> {
+		let (cosmetic, ..) = self.rows.get(&cosmetic_id)?;
+		let group = cosmetic.group_id.and_then(|id| self.groups.get(&id));
+		height_unit(cosmetic, group.map(|(group, _)| group))
+	}
+
+	pub(in crate::api) fn ids(&self) -> impl Iterator<Item = i32> + '_ {
+		self.rows.keys().copied()
 	}
 
 	fn rows(&self, ids: &[i32]) -> Vec<CosmeticRow> {
@@ -523,6 +574,7 @@ fn bucket_variants(
 				r#type: group.r#type.clone(),
 				name: group.name.clone(),
 				allowed_slots: group_slots.clone(),
+				height_range: HeightRange::of(group.height_min, group.height_max),
 				variants: Vec::new(),
 			},
 			None => CosmeticInfo {
@@ -534,6 +586,7 @@ fn bucket_variants(
 					.clone()
 					.unwrap_or_else(|| format!("Cosmetic {}", cosmetic.id)),
 				allowed_slots,
+				height_range: None,
 				variants: Vec::new(),
 			},
 		};
@@ -676,10 +729,10 @@ pub(crate) mod tests {
 	use sea_orm::{DbBackend, EntityTrait, QueryFilter, QueryTrait};
 
 	use super::{
-		BucketKey, CachedAssetInfo, Groups, PartialEquippedCosmetics, VariantInfo,
-		bucket_variants, may_wear,
+		BucketKey, CachedAssetInfo, Groups, HeightRange, PartialEquippedCosmetics,
+		VariantInfo, bucket_variants, height_unit, may_wear,
 	};
-	use crate::utils::hash::sha256_hex;
+	use crate::{store::product_settings::Key, utils::hash::sha256_hex};
 
 	#[test]
 	fn unowned_cosmetics_need_the_role_toggle() {
@@ -712,13 +765,15 @@ pub(crate) mod tests {
 			variant_key: None,
 			unlock_link: None,
 			unlock_any_link: false,
+			height_min: None,
+			height_max: None,
 		}
 	}
 
 	fn row(id: i32, r#type: CosmeticType, group_id: Option<i32>, slot: BodySlot) -> (cosmetic::Model, Vec<BodySlot>, VariantInfo) {
 		let cached_info = CachedAssetInfo { hash: CachedAssetInfo::DEFAULT_HASH.to_string() };
 		let (name, allowed_slots) = (format!("Variant {id}"), vec![slot.clone()]);
-		let variant = VariantInfo { id, name, model: None, allowed_slots, url: None, cover_url: None, variant_key: None, cached_info };
+		let variant = VariantInfo { id, name, model: None, allowed_slots, url: None, cover_url: None, variant_key: None, height_range: None, cached_info };
 		(cosmetic::Model { group_id, ..cosmetic(id, r#type) }, vec![slot], variant)
 	}
 
@@ -731,6 +786,8 @@ pub(crate) mod tests {
 			enabled: true,
 			created_at: Default::default(),
 			updated_at: Default::default(),
+			height_min: Some(-8),
+			height_max: Some(16),
 		};
 		let groups: Groups = [(20, (cape_group, vec![BodySlot::Cape]))].into();
 		let rows = vec![
@@ -748,8 +805,19 @@ pub(crate) mod tests {
 			(20, true, CosmeticType::Cape, "Group 20", vec![31, 32]),
 		]);
 		assert_ne!(infos[0].key(), infos[1].key());
+		assert_eq!(infos[1].height_range, Some(HeightRange { min: -8, max: 16 }));
 		let json = serde_json::to_value(&infos).unwrap();
 		assert_eq!((&json[0]["grouped"], &json[1]["grouped"]), (&false.into(), &true.into()));
+
+		let group = groups.get(&20).map(|(group, _)| group);
+		let follows = cosmetic::Model { group_id: Some(20), ..cosmetic(31, CosmeticType::Cape) };
+		let own = cosmetic::Model { height_min: Some(0), height_max: Some(4), ..follows.clone() };
+		assert_eq!(height_unit(&follows, group), Some((Key::Group(20), HeightRange { min: -8, max: 16 })));
+		assert_eq!(height_unit(&own, group), Some((Key::Cosmetic(31), HeightRange { min: 0, max: 4 })));
+		assert_eq!(height_unit(&follows, None), None);
+		for (min, max, valid) in [(-4, 0, true), (0, 4, true), (0, 0, false), (1, 4, false), (-4, -1, false)] {
+			assert_eq!(HeightRange { min, max }.is_valid(), valid);
+		}
 
 		let unknown_group = cosmetic::Model { group_id: Some(99), ..cosmetic(5, CosmeticType::Pet) };
 		assert_eq!(BucketKey::of(&unknown_group, &groups), BucketKey { id: 5, grouped: false });

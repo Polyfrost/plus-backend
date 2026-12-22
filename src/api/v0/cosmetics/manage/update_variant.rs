@@ -22,7 +22,7 @@ use crate::api::{
 	permissions::{Require, perm},
 	v0::{
 		bonuses::sets_changed,
-		cosmetics::effect::{EffectSlotError, check_slots},
+		cosmetics::{HeightRange, effect::{EffectSlotError, check_slots}},
 		websocket::change_allowed_slots,
 	},
 };
@@ -37,6 +37,8 @@ pub enum UpdateVariantError {
 	InvalidNameplateSlots,
 	#[error("Another variant in this group already uses the variant key {0:?}")]
 	DuplicateVariantKey(String),
+	#[error("The height range needs min <= 0 <= max, and min below max")]
+	InvalidHeightRange,
 	#[error(transparent)]
 	EffectSlots(#[from] EffectSlotError),
 	#[error("Database error: {0}")]
@@ -67,6 +69,7 @@ impl IntoResponse for UpdateVariantError {
 				Self::DuplicateVariantKey(_) => StatusCode::CONFLICT,
 				Self::MissingSlots
 				| Self::InvalidNameplateSlots
+				| Self::InvalidHeightRange
 				| Self::EffectSlots(_)
 				| Self::Nameplate(_) => StatusCode::BAD_REQUEST,
 				Self::Database(_) | Self::S3(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -102,14 +105,19 @@ struct UpdateVariantRequest {
 	/// When set, replaces the body slots this variant may be equipped in.
 	/// Players equipping it in a removed slot are unequipped.
 	slots: Option<Vec<BodySlot>>,
+	/// How far players may move this up or down, in 1/64ths of a block. `min` is
+	/// at most 0 and `max` at least 0. Null clears it.
+	/// Set here it overrides the group's range.
+	#[serde(default, deserialize_with = "serde_with::rust::double_option::deserialize")]
+	height_range: Option<Option<HeightRange>>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 	op.id("updateCosmeticVariant")
 		.summary("Update a cosmetic variant")
 		.description(
-			"Updates a single variant's label, skin model, order, and allowed body \
-			 slots without touching its siblings. Group-wide fields (name, price, \
+			"Updates a single variant's label, skin model, order, height range, and \
+			 allowed body slots without touching its siblings. Group-wide fields (name, price, \
 			 description) are set from `/update`. Upload a new cover with \
 			 `/set-cover` after changing the skin model. Requires `MANAGE_COSMETICS`.",
 		)
@@ -138,6 +146,9 @@ async fn endpoint(
 	_auth: Require<{ perm::MANAGE_COSMETICS }>,
 	Json(body): Json<UpdateVariantRequest>,
 ) -> Result<StatusCode, UpdateVariantError> {
+	if body.height_range.flatten().is_some_and(|range| !range.is_valid()) {
+		return Err(UpdateVariantError::InvalidHeightRange);
+	}
 	let cosmetic_id = body.cosmetic_id;
 	let rematch_sets = match body.slots.clone() {
 		Some(slots) => {
@@ -290,6 +301,10 @@ async fn update(
 	if let Some(variant_key) = body.variant_key {
 		active.variant_key = Set(variant_key);
 	}
+	if let Some(range) = body.height_range {
+		active.height_min = Set(range.map(|range| range.min));
+		active.height_max = Set(range.map(|range| range.max));
+	}
 	if active.is_changed() {
 		active.update(&txn).await?;
 	}
@@ -322,6 +337,7 @@ mod tests {
 			variant_order: Some(2),
 			variant_key: key.map(|key| key.map(str::to_owned)),
 			slots: None,
+			height_range: None,
 		};
 		assert!(changes_set_matching(Some(4), &request(Some(Some("red")))));
 		assert!(changes_set_matching(Some(4), &request(Some(None))));

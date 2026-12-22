@@ -861,6 +861,8 @@ mod tests {
 			variant_key: None,
 			unlock_link: None,
 			unlock_any_link: false,
+			height_min: None,
+			height_max: None,
 		}
 	}
 

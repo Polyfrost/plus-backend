@@ -46,7 +46,7 @@ use crate::{
 		ApiState,
 		permissions::{Require, RequireAny, perm},
 		v0::{
-			cosmetics::CachedAssetInfo,
+			cosmetics::{CachedAssetInfo, HeightRange},
 			players::lookup::resolve_username,
 			websocket::colors::allowed_slots
 		}
@@ -143,7 +143,8 @@ struct CatalogCosmetic {
 	unlock_any_link: bool,
 	asset_id: Option<i32>,
 	slots: Vec<BodySlot>,
-	color_slots: Vec<CatalogColorSlot>
+	color_slots: Vec<CatalogColorSlot>,
+	height_range: Option<HeightRange>
 }
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
@@ -163,7 +164,8 @@ struct CatalogGroup {
 	id: i32,
 	name: String,
 	r#type: CosmeticType,
-	enabled: bool
+	enabled: bool,
+	height_range: Option<HeightRange>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -260,6 +262,7 @@ async fn catalog(
 						.and_then(|id| declared.get(&id).cloned())
 						.unwrap_or_default()
 				),
+				height_range: HeightRange::of(c.height_min, c.height_max),
 				variant_key: c.variant_key,
 				unlock_link: c.unlock_link,
 				unlock_any_link: c.unlock_any_link,
@@ -286,7 +289,8 @@ async fn catalog(
 				id: g.id,
 				name: g.name,
 				r#type: g.r#type,
-				enabled: g.enabled
+				enabled: g.enabled,
+				height_range: HeightRange::of(g.height_min, g.height_max)
 			})
 			.collect(),
 		bundles: bundles
@@ -719,7 +723,8 @@ mod tests {
 			unlock_any_link: false,
 			asset_id: Some(40),
 			slots: vec![BodySlot::Nameplate],
-			color_slots: color_slots(&CosmeticType::Nameplate, vec!["ink".to_owned()])
+			color_slots: color_slots(&CosmeticType::Nameplate, vec!["ink".to_owned()]),
+			height_range: None
 		};
 		let body = serde_json::to_value(row).unwrap();
 		assert_eq!((&body["variant_key"], &body["asset_id"], &body["enabled"]), (&json!("rainbow"), &json!(40), &json!(false)));
