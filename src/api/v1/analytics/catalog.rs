@@ -48,7 +48,7 @@ pub(super) struct CatalogQuery {
 	period: AnalyticsPeriod,
 	#[serde(default)]
 	sort: CatalogSort,
-	/// Defaults to 50.
+	/// Omit for every item.
 	limit: Option<u64>,
 	/// Only the item holding this cosmetic, any variant of a group.
 	cosmetic_id: Option<i32>,
@@ -145,8 +145,9 @@ pub(super) fn catalog_doc(op: TransformOperation) -> TransformOperation {
 			 returned order lines on the day they were returned, with their share of \
 			 the returned amount. Without `VIEW_REVENUE` all of these are null.\n\n\
 			 `owners`, `equipped` and the per-variant figures come from the latest \
-			 weekly snapshot on or before `end`.\n\n`cosmetic_id` narrows the list to \
-			 the item holding that cosmetic.",
+			 weekly snapshot on or before `end`.\n\nWithout `limit` every item is \
+			 listed, including ones with no views or acquisitions. `cosmetic_id` narrows \
+			 the list to the item holding that cosmetic.",
 		)
 		.tag("analytics")
 }
@@ -160,8 +161,6 @@ pub(super) async fn catalog_endpoint(
 	let show_revenue = permissions::has(granted, perm::VIEW_REVENUE);
 	let (start, end) =
 		resolve_series_bounds(query.period.validate()?, Utc::now().date_naive())?;
-	let limit = usize::try_from(query.limit.unwrap_or(50).clamp(1, MAX_PAGE_SIZE))
-		.unwrap_or(50);
 
 	let sum = |column: analytics_item_daily::Column| {
 		Expr::col(column).sum().cast_as(Alias::new("bigint"))
@@ -369,7 +368,10 @@ pub(super) async fn catalog_endpoint(
 				.total_cmp(&a.conversion.unwrap_or_default())
 		}),
 	}
-	items.truncate(limit);
+	if let Some(limit) = query.limit {
+		let limit = usize::try_from(limit.clamp(1, MAX_PAGE_SIZE)).unwrap_or(usize::MAX);
+		items.truncate(limit);
+	}
 
 	Ok(Json(CatalogResponse { start, end, items }))
 }
