@@ -41,27 +41,25 @@ const UPDATE: &str = "update";
 
 const METRICS: [(&str, f64); 3] = [("median_fps", 0.95), ("low1_fps", 0.92), ("low01_fps", 0.90)];
 
-pub(super) fn spawn_perf_regression(database: DatabaseConnection, webhook: Option<String>) {
-	tokio::spawn(async move {
-		let http = reqwest::Client::new();
-		let mut diffs = Diffs::new();
-		let mut controls = ControlCache::new();
-		let mut pruned_on = None;
-		tokio::time::sleep(FIRST_RUN_DELAY).await;
-		loop {
-			let now = Utc::now();
-			if QUIET_HOURS.contains(&now.hour()) && pruned_on != Some(now.date_naive()) {
-				match prune_packs(&database).await {
-					Ok(()) => pruned_on = Some(now.date_naive()),
-					Err(error) => warn!("Unable to prune mod packs: {error}"),
-				}
+pub(super) async fn regression_loop(database: DatabaseConnection, webhook: Option<String>) {
+	let http = reqwest::Client::new();
+	let mut diffs = Diffs::new();
+	let mut controls = ControlCache::new();
+	let mut pruned_on = None;
+	tokio::time::sleep(FIRST_RUN_DELAY).await;
+	loop {
+		let now = Utc::now();
+		if QUIET_HOURS.contains(&now.hour()) && pruned_on != Some(now.date_naive()) {
+			match prune_packs(&database).await {
+				Ok(()) => pruned_on = Some(now.date_naive()),
+				Err(error) => warn!("Unable to prune mod packs: {error}"),
 			}
-			if let Err(error) = run(&database, &http, webhook.as_deref(), &mut diffs, &mut controls).await {
-				warn!("Unable to check for performance regressions: {error}");
-			}
-			tokio::time::sleep(RUN_INTERVAL).await;
 		}
-	});
+		if let Err(error) = run(&database, &http, webhook.as_deref(), &mut diffs, &mut controls).await {
+			warn!("Unable to check for performance regressions: {error}");
+		}
+		tokio::time::sleep(RUN_INTERVAL).await;
+	}
 }
 
 pub(super) fn spawn_profile_prune(database: DatabaseConnection, storage: SyncStorage) {

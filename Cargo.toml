@@ -126,4 +126,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["taskdump"] }
 jemalloc_pprof = { version = "0.9", features = ["symbolize"] }
+rustix = { version = "1.1.6", features = ["process"] }
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }
