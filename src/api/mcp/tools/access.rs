@@ -70,14 +70,21 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 	ToolSpec {
 		op: "listApiTokens",
 		confirm: None,
-		untrusted: &[("label", Source::Staff)],
+		untrusted: &[("label", Source::Staff), ("name", Source::Staff)],
 		upload: None,
 		chat: None
 	},
 	ToolSpec {
 		op: "createApiToken",
 		confirm: None,
-		untrusted: &[("label", Source::Staff)],
+		untrusted: &[("label", Source::Staff), ("name", Source::Staff)],
+		upload: None,
+		chat: None
+	},
+	ToolSpec {
+		op: "setApiTokenRole",
+		confirm: None,
+		untrusted: &[("label", Source::Staff), ("name", Source::Staff)],
 		upload: None,
 		chat: None
 	},
@@ -131,6 +138,7 @@ mod tests {
 				"unassign_role",
 				"list_api_tokens",
 				"create_api_token",
+				"set_api_token_role",
 				"revoke_api_token"
 			]
 		);

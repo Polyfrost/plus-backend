@@ -1,13 +1,13 @@
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use entities::{api_token, prelude::*};
+use entities::{api_token, prelude::*, role};
 use moka::future::Cache;
 use rand::RngCore as _;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 
 use crate::{
-	api::{lockouts::LockoutLog, permissions::perm, rate_limit::RateLimiter},
+	api::{lockouts::LockoutLog, permissions::{KEY_FORBIDDEN, flags, perm}, rate_limit::RateLimiter},
 	utils::hash::sha256_hex,
 };
 
@@ -29,11 +29,16 @@ pub(in crate::api) struct ResolvedToken {
 	pub(in crate::api) id: i32,
 	pub(in crate::api) label: String,
 	pub(in crate::api) exempt_prefixes: Vec<String>,
-	pub(in crate::api) permissions: u64,
+	/// Holding only the flags the token may use, whatever the role itself has.
+	pub(in crate::api) role: Option<role::Model>,
 	pub(in crate::api) scopes: Vec<String>,
 }
 
 impl ResolvedToken {
+	pub(in crate::api) fn permissions(&self) -> u64 {
+		self.role.as_ref().map_or(0, flags)
+	}
+
 	pub(in crate::api) fn has_scope(&self, scope: &str) -> bool {
 		self.scopes.iter().any(|held| held == scope)
 	}
@@ -111,25 +116,23 @@ impl ApiTokens {
 		}
 
 		let found = ApiToken::find()
+			.find_also_related(Role)
 			.filter(api_token::Column::TokenHash.eq(&hash))
 			.filter(api_token::Column::RevokedAt.is_null())
 			.one(&self.database)
 			.await;
 
 		match found {
-			Ok(Some(token)) => {
-				let permissions = token.permissions as u64;
-				let permissions =
-					if token.scopes.iter().any(|scope| scope == SCOPE_SUPPORT_AGENT) {
-						permissions & AGENT_TOKEN_BITS
-					} else {
-						permissions
-					};
+			Ok(Some((token, role))) => {
+				let role = role.map(|role| role::Model {
+					permissions: usable_flags(&token, &role) as i64,
+					..role
+				});
 				let resolved = Arc::new(ResolvedToken {
 					id: token.id,
 					label: token.label,
 					exempt_prefixes: token.exempt_prefixes,
-					permissions,
+					role,
 					scopes: token.scopes,
 				});
 				self.resolved.insert(hash, resolved.clone()).await;
@@ -145,6 +148,17 @@ impl ApiTokens {
 			}
 		}
 	}
+}
+
+/// The flags `token` gets from `role`. Masked here because a role can gain a
+/// forbidden flag after the token was given it.
+pub(in crate::api) fn usable_flags(token: &api_token::Model, role: &role::Model) -> u64 {
+	let allowed = if token.scopes.iter().any(|scope| scope == SCOPE_SUPPORT_AGENT) {
+		AGENT_TOKEN_BITS
+	} else {
+		!KEY_FORBIDDEN
+	};
+	flags(role) & allowed
 }
 
 pub(in crate::api) fn generate_token() -> GeneratedToken {
@@ -183,7 +197,7 @@ mod tests {
 					id: 1,
 					label: "busy".to_owned(),
 					exempt_prefixes: vec!["/asset/".to_owned()],
-					permissions: 0,
+					role: None,
 					scopes: Vec::new(),
 				}),
 			)

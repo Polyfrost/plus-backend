@@ -10,6 +10,7 @@ mod requests;
 pub(crate) mod settings;
 
 pub(crate) use referral::invite_count;
+pub(crate) use requests::make_friends;
 pub(crate) use settings::SocialSettingsView;
 
 use std::{
@@ -360,7 +361,7 @@ pub(crate) async fn friend_ids(
 		.collect())
 }
 
-pub(super) async fn check_friend_caps(
+pub(crate) async fn check_friend_caps(
 	state: &ApiState,
 	db: &impl ConnectionTrait,
 	own_id: i32,
@@ -376,7 +377,7 @@ pub(super) async fn check_friend_caps(
 	Ok(())
 }
 
-pub(super) async fn lock_friend_lists(
+pub(crate) async fn lock_friend_lists(
 	db: &impl ConnectionTrait,
 	a: i32,
 	b: i32,

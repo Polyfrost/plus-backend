@@ -1,6 +1,8 @@
 //! Role based access: every role carries u64 permission flags, and a player
 //! holds the union of their roles' flags.
 
+use std::collections::HashMap;
+
 use aide::OperationInput;
 use axum::{
 	extract::FromRequestParts,
@@ -123,6 +125,34 @@ pub(crate) fn may_manage_member(actor: &[role::Model], target: &[role::Model]) -
 	union(target) & perm::ADMINISTRATOR == 0 && top(target) < top(actor)
 }
 
+pub(crate) const OUTRANKED: &str = "You can only edit players ranked below you";
+
+/// Whether `caller` may edit every one of these players: themselves, or
+/// anyone ranked below them.
+pub(crate) async fn outranks_all(
+	db: &impl ConnectionTrait,
+	caller: &Caller,
+	player_ids: &[i32],
+) -> Result<bool, DbErr> {
+	let (own_id, own_roles) = match caller {
+		Caller::Player(actor) => (Some(actor.id), roles_of(db, actor.id).await?),
+		Caller::Key { role, .. } => (None, Vec::from_iter(role.clone())),
+	};
+	let mut roles: HashMap<i32, Vec<role::Model>> = HashMap::new();
+	for (held, role) in UserRole::find()
+		.filter(user_role::Column::UserId.is_in(player_ids.iter().copied()))
+		.find_also_related(Role)
+		.all(db)
+		.await?
+	{
+		roles.entry(held.user_id).or_default().extend(role);
+	}
+	Ok(player_ids
+		.iter()
+		.filter(|id| Some(**id) != own_id)
+		.all(|id| may_manage_member(&own_roles, roles.get(id).map_or(&[], Vec::as_slice))))
+}
+
 /// Flags an API token may never hold: each would let a service grant itself
 /// more, and role management is for people in the hierarchy.
 pub(crate) const KEY_FORBIDDEN: u64 =
@@ -134,14 +164,18 @@ pub enum Caller {
 	/// A player signed in to the dashboard.
 	Player(user::Model),
 	/// An external service, by its API token.
-	Key { id: i32, label: String },
+	Key {
+		id: i32,
+		label: String,
+		role: Option<role::Model>,
+	},
 }
 
 impl std::fmt::Display for Caller {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			Self::Player(player) => write!(f, "player {}", player.minecraft_uuid),
-			Self::Key { id, label } => write!(f, "api token {id} ({label})"),
+			Self::Key { id, label, .. } => write!(f, "api token {id} ({label})"),
 		}
 	}
 }
@@ -192,7 +226,7 @@ impl<const P: u64> FromRequestParts<ApiState> for Require<P> {
 /// A dashboard player, or a service's API token, holding any flag in `P`: for
 /// reads several otherwise unrelated permissions depend on.
 #[derive(Debug)]
-pub struct RequireAny<const P: u64>;
+pub struct RequireAny<const P: u64>(pub Caller);
 
 impl<const P: u64> OperationInput for RequireAny<P> {
 	fn operation_input(
@@ -218,7 +252,7 @@ impl<const P: u64> FromRequestParts<ApiState> for RequireAny<P> {
 		if !has(granted, perm::ADMINISTRATOR) && granted & P == 0 {
 			return Err(denied(&caller));
 		}
-		Ok(Self)
+		Ok(Self(caller))
 	}
 }
 
@@ -280,14 +314,13 @@ async fn key_caller(
 		return Err(forbidden("API token does not have permission"));
 	}
 
-	// Masked even though creation refuses them, so a hand-edited row cannot
-	// smuggle in ADMINISTRATOR's bypass.
 	Ok((
 		Caller::Key {
 			id: resolved.id,
 			label: resolved.label.clone(),
+			role: resolved.role.clone(),
 		},
-		resolved.permissions & !KEY_FORBIDDEN,
+		resolved.permissions(),
 	))
 }
 

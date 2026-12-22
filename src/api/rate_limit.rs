@@ -456,7 +456,7 @@ mod tests {
 					id: 1,
 					label: "asset-reader".to_owned(),
 					exempt_prefixes: vec!["/asset/".to_owned()],
-					permissions: 0,
+					role: None,
 					scopes: Vec::new(),
 				}),
 			)

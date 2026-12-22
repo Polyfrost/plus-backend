@@ -162,8 +162,8 @@ pub(crate) fn describe(data: &Value) -> String {
 			)
 		}
 		Some(API_TOKEN) => match text("label") {
-			Some(label) => format!("{who} created an API token with wide permissions: {label}."),
-			None => format!("{who} created an API token with wide permissions.")
+			Some(label) => format!("{who} gave an API token wide permissions: {label}."),
+			None => format!("{who} gave an API token wide permissions.")
 		},
 		Some(SETTINGS) => format!("{who} changed server settings."),
 		Some(BULK_REVOKE) => format!(

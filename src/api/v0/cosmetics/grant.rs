@@ -31,7 +31,7 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState, error_response,
-		permissions::{Require, perm},
+		permissions::{Caller, OUTRANKED, Require, outranks_all, perm},
 		v0::websocket::{send_to_owner_connections, structs::ClientBoundPacket, unequip_revoked},
 	},
 	database::{DatabaseUserExt, record_ownership_events},
@@ -47,6 +47,8 @@ pub enum GrantError {
 	MissingCosmetic,
 	#[error("At most {MAX_PLAYERS} players and {MAX_COSMETICS} cosmetics per request")]
 	TooMany,
+	#[error("{OUTRANKED}")]
+	Outranked,
 	#[error("Unable to query database: {0}")]
 	Database(#[from] DbErr),
 }
@@ -57,6 +59,7 @@ impl IntoResponse for GrantError {
 			match self {
 				Self::MissingCosmetic => StatusCode::NOT_FOUND,
 				Self::TooMany => StatusCode::BAD_REQUEST,
+				Self::Outranked => StatusCode::FORBIDDEN,
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
@@ -67,7 +70,7 @@ impl IntoResponse for GrantError {
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 	op.id("grantCosmetic")
 		.summary("Grant a cosmetic to a player")
-		.description("Grants cosmetic ownership to a player. Admin role required.")
+		.description("Grants cosmetic ownership to a player ranked below the caller. Requires `MANAGE_PLAYERS`.")
 		.tag("cosmetics")
 }
 
@@ -81,21 +84,23 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 	ApiRouter::new().api_route("/grant", post_with(self::endpoint, self::endpoint_doc))
 }
 
-#[tracing::instrument(level = "debug", skip(state))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 async fn endpoint(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_PLAYERS }>,
+	Require(caller, _): Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<GrantRequest>,
 ) -> Result<StatusCode, GrantError> {
-	grant_cosmetics(&state, &[body.player], &[body.cosmetic_id]).await?;
+	grant_cosmetics(&state, &caller, &[body.player], &[body.cosmetic_id]).await?;
 
 	Ok(StatusCode::NO_CONTENT)
 }
 
 /// Grants every cosmetic to every player and tells any connected client.
-/// Returns the granted ids, each group expanded to all its variants.
+/// Returns the granted ids, each group expanded to all its variants. Nothing
+/// is granted unless the caller outranks every player.
 pub(in crate::api) async fn grant_cosmetics(
 	state: &ApiState,
+	caller: &Caller,
 	players: &[Uuid],
 	cosmetic_ids: &[i32],
 ) -> Result<Vec<i32>, GrantError> {
@@ -113,6 +118,7 @@ pub(in crate::api) async fn grant_cosmetics(
 			player_ids.push(User::get_or_create(&txn, player_uuid).await?.id);
 		}
 		player_ids.sort_unstable();
+		check_rank(&txn, caller, &player_ids).await?;
 		ownership::lock_players(&txn, player_ids.iter().copied()).await?;
 		for player_id in player_ids {
 			record_grant(
@@ -140,9 +146,11 @@ pub(in crate::api) async fn grant_cosmetics(
 
 /// Takes the cosmetics away from each player, whatever granted them, paid
 /// grants included. Returns what each player lost; players who never logged
-/// in or owned none of it are left out.
+/// in or owned none of it are left out. Nothing is taken unless the caller
+/// outranks every player.
 pub(in crate::api) async fn revoke_cosmetics(
 	state: &ApiState,
+	caller: &Caller,
 	players: &[Uuid],
 	cosmetic_ids: &[i32],
 ) -> Result<HashMap<Uuid, Vec<i32>>, GrantError> {
@@ -165,7 +173,9 @@ pub(in crate::api) async fn revoke_cosmetics(
 			.await?
 	};
 
-	ownership::lock_players(&txn, found.iter().map(|player| player.id)).await?;
+	let found_ids: Vec<i32> = found.iter().map(|player| player.id).collect();
+	check_rank(&txn, caller, &found_ids).await?;
+	ownership::lock_players(&txn, found_ids).await?;
 	let mut removed = HashMap::new();
 	for player in found {
 		OwnershipGrant::update_many()
@@ -285,6 +295,18 @@ fn check_size(players: &[Uuid], cosmetic_ids: &[i32]) -> Result<(), GrantError> 
 		return Err(GrantError::TooMany);
 	}
 	Ok(())
+}
+
+async fn check_rank(
+	db: &impl ConnectionTrait,
+	caller: &Caller,
+	player_ids: &[i32],
+) -> Result<(), GrantError> {
+	if outranks_all(db, caller, player_ids).await? {
+		Ok(())
+	} else {
+		Err(GrantError::Outranked)
+	}
 }
 
 /// The cosmetics behind these ids, each grouped one bringing its whole group.

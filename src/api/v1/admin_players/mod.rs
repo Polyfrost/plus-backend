@@ -7,6 +7,7 @@ mod links;
 mod list;
 mod orders;
 mod social;
+mod social_edits;
 mod subscriptions;
 mod summary;
 
@@ -39,7 +40,8 @@ pub(in crate::api) use erase::spawn_erasure_sweeper;
 use crate::api::{
 	ApiState,
 	admin_error_response,
-	permissions::{Require, perm},
+	permissions::{Caller, OUTRANKED, Require, outranks_all, perm},
+	support::SupportError,
 };
 
 pub(in crate::api) use devices::spawn_device_sweeper;
@@ -57,6 +59,10 @@ pub enum AdminPlayerError {
 	Invalid(&'static str),
 	#[error("{0}")]
 	Conflict(&'static str),
+	#[error("{0}")]
+	Forbidden(&'static str),
+	#[error(transparent)]
+	Support(#[from] SupportError),
 	#[error(transparent)]
 	Period(#[from] AnalyticsError),
 	#[error("Database error: {0}")]
@@ -65,11 +71,16 @@ pub enum AdminPlayerError {
 
 impl IntoResponse for AdminPlayerError {
 	fn into_response(self) -> Response {
+		if let Self::Support(error) = self {
+			return error.into_response();
+		}
 		admin_error_response(
-			match self {
+			match &self {
 				Self::UnknownPlayer | Self::Missing(_) => StatusCode::NOT_FOUND,
 				Self::Period(_) | Self::Invalid(_) => StatusCode::BAD_REQUEST,
 				Self::Conflict(_) => StatusCode::CONFLICT,
+				Self::Forbidden(_) => StatusCode::FORBIDDEN,
+				Self::Support(error) => error.status(),
 				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
@@ -98,15 +109,35 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/admin/players/{uuid}/groups", get_with(social::groups, social::groups_doc))
 		.api_route(
 			"/admin/players/{uuid}/groups/{group_id}",
-			delete_with(social::leave_group, social::leave_group_doc),
+			put_with(social_edits::join_group, social_edits::join_group_doc)
+				.delete_with(social::leave_group, social::leave_group_doc),
+		)
+		.api_route(
+			"/admin/players/{uuid}/groups/{group_id}/owner",
+			put_with(social_edits::own_group, social_edits::own_group_doc),
 		)
 		.api_route(
 			"/admin/players/{uuid}/friends/{other}",
-			delete_with(social::unfriend, social::unfriend_doc),
+			put_with(social_edits::befriend, social_edits::befriend_doc)
+				.delete_with(social::unfriend, social::unfriend_doc),
 		)
 		.api_route(
 			"/admin/players/{uuid}/blocks/{other}",
 			delete_with(social::unblock, social::unblock_doc),
+		)
+		.api_route(
+			"/admin/players/{uuid}/friend-requests",
+			post_with(social_edits::request, social_edits::request_doc),
+		)
+		.api_route(
+			"/admin/players/{uuid}/referrer",
+			put_with(social_edits::set_referrer, social_edits::set_referrer_doc)
+				.delete_with(social_edits::clear_referrer, social_edits::clear_referrer_doc),
+		)
+		.api_route(
+			"/admin/players/{uuid}/orders/{transaction_id}/creator-code",
+			put_with(social_edits::set_creator_code, social_edits::set_creator_code_doc)
+				.delete_with(social_edits::clear_creator_code, social_edits::clear_creator_code_doc),
 		)
 		.api_route(
 			"/admin/players/{uuid}/friend-requests/{id}",
@@ -140,6 +171,44 @@ async fn find_player(db: &impl ConnectionTrait, uuid: Uuid) -> Result<user::Mode
 		.one(db)
 		.await?
 		.ok_or(AdminPlayerError::UnknownPlayer)
+}
+
+async fn find_managed(
+	db: &impl ConnectionTrait,
+	caller: &Caller,
+	uuid: Uuid,
+) -> Result<user::Model, AdminPlayerError> {
+	let player = find_player(db, uuid).await?;
+	check_rank(db, caller, &[player.id]).await?;
+	Ok(player)
+}
+
+/// For edits that change both players, so neither can be reached through the other.
+async fn find_managed_pair(
+	db: &impl ConnectionTrait,
+	caller: &Caller,
+	uuid: Uuid,
+	other: Uuid,
+) -> Result<(user::Model, user::Model), AdminPlayerError> {
+	if uuid == other {
+		return Err(AdminPlayerError::Invalid("Pick a different player"));
+	}
+	let player = find_player(db, uuid).await?;
+	let other = find_player(db, other).await?;
+	check_rank(db, caller, &[player.id, other.id]).await?;
+	Ok((player, other))
+}
+
+async fn check_rank(
+	db: &impl ConnectionTrait,
+	caller: &Caller,
+	player_ids: &[i32],
+) -> Result<(), AdminPlayerError> {
+	if outranks_all(db, caller, player_ids).await? {
+		Ok(())
+	} else {
+		Err(AdminPlayerError::Forbidden(OUTRANKED))
+	}
 }
 
 /// Purchases the player received or paid for.

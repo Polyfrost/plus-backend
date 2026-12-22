@@ -15,7 +15,7 @@ use axum::{
 	http::StatusCode,
 	response::IntoResponse,
 };
-use entities::{cosmetic, prelude::*, role, user, user_role};
+use entities::{api_token, cosmetic, prelude::*, role, user, user_role};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
@@ -31,7 +31,7 @@ use crate::{
 		ApiState,
 		admin_alerts::{self, POWERFUL},
 		admin_audit::{self, HighRisk},
-		permissions::{self, Require, RequirePlayer, perm},
+		permissions::{self, KEY_FORBIDDEN, Require, RequireAny, RequirePlayer, perm},
 		v0::{
 			account::AuthenticatedPlayer,
 			collections::{StoreAssetError, store_asset},
@@ -286,6 +286,42 @@ async fn refresh_wardrobe(state: &ApiState, player: &user::Model) -> Result<(), 
 	Ok(())
 }
 
+async fn note_wider_tokens(
+	state: &ApiState,
+	role: &role::Model,
+	gained: u64,
+) -> Result<(), RoleError> {
+	if gained & !KEY_FORBIDDEN == 0
+		|| !admin_alerts::wide_token(
+			&state.settings.get().admin.alerts,
+			permissions::flags(role) & !KEY_FORBIDDEN,
+		) {
+		return Ok(());
+	}
+	let labels: Vec<String> = ApiToken::find()
+		.filter(api_token::Column::RoleId.eq(role.id))
+		.filter(api_token::Column::RevokedAt.is_null())
+		.order_by_asc(api_token::Column::Id)
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|token| token.label)
+		.collect();
+	if !labels.is_empty() {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::API_TOKEN,
+			object: format!("role:{}", role.id),
+			details: json!({
+				"role_id": role.id,
+				"role": role.name,
+				"label": labels.join(", "),
+				"permissions": permissions::flags(role).to_string(),
+			}),
+		});
+	}
+	Ok(())
+}
+
 async fn find_role(state: &ApiState, id: i32) -> Result<role::Model, RoleError> {
 	Role::find_by_id(id)
 		.one(&state.database)
@@ -318,7 +354,7 @@ async fn me(
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn list(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_ROLES }>,
+	_auth: RequireAny<{ perm::MANAGE_ROLES | perm::MANAGE_API_TOKENS }>,
 ) -> Result<Json<Vec<RoleInfo>>, RoleError> {
 	Ok(Json(
 		Role::find()
@@ -372,7 +408,8 @@ async fn update(
 	guard(&state, &actor, body.position, flags).await?;
 
 	let toggled = equips_any(permissions::flags(&existing)) != equips_any(flags);
-	let added = flags & !permissions::flags(&existing) & POWERFUL;
+	let gained = flags & !permissions::flags(&existing);
+	let added = gained & POWERFUL;
 	let mut active: role::ActiveModel = existing.into();
 	active.name = Set(body.name);
 	active.color = Set(body.color);
@@ -381,6 +418,8 @@ async fn update(
 	let updated = active.update(&state.database).await.map_err(name_taken)?;
 
 	tracing::info!(id, name = %updated.name, by = %actor.minecraft_uuid, "Updated a role");
+	state.api_tokens.resolved.invalidate_all();
+	note_wider_tokens(&state, &updated, gained).await?;
 
 	if toggled || added != 0 {
 		let members = role_members(&state, id).await?;
@@ -419,6 +458,7 @@ async fn delete(
 		Vec::new()
 	};
 	Role::delete_by_id(id).exec(&state.database).await?;
+	state.api_tokens.resolved.invalidate_all();
 	refresh_wardrobes(&state, affected);
 	tracing::info!(id, name = %existing.name, by = %actor.minecraft_uuid, "Deleted a role");
 

@@ -214,7 +214,7 @@ impl AgentCaller {
 			.await
 			.ok_or(SupportError::Forbidden("Invalid or revoked API token"))?;
 		if !resolved.has_scope(SCOPE_SUPPORT_AGENT)
-			|| resolved.permissions & perm::SUPPORT_AGENT == 0
+			|| resolved.permissions() & perm::SUPPORT_AGENT == 0
 		{
 			return Err(SupportError::Forbidden(
 				"This token can't use the support agent API"

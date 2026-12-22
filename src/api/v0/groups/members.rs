@@ -11,12 +11,14 @@ use axum::{
 	http::StatusCode,
 };
 use entities::{
-	groups,
+	group_members, groups,
+	prelude::*,
 	sea_orm_active_enums::{GroupKind, GroupMemberRole},
+	user,
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, Set,
+	ActiveEnum, ActiveModelTrait, ActiveValue, ColumnTrait, EntityTrait, QueryFilter, Set,
 	TransactionTrait, sea_query::Expr,
 };
 use serde::Deserialize;
@@ -154,8 +156,6 @@ async fn add(
 	OwnPlayer(player): OwnPlayer,
 	Path((id, target)): Path<(i32, Uuid)>,
 ) -> Result<StatusCode, GroupError> {
-	use entities::{group_members, prelude::*};
-
 	let group = load_group(&state, id).await?;
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
@@ -204,8 +204,6 @@ async fn remove(
 	OwnPlayer(player): OwnPlayer,
 	Path((id, target)): Path<(i32, Uuid)>,
 ) -> Result<StatusCode, GroupError> {
-	use entities::{group_members, prelude::*};
-
 	let group = load_group(&state, id).await?;
 	if group.kind == GroupKind::Dm {
 		return Err(GroupError::DmImmutable);
@@ -249,8 +247,6 @@ async fn set_owner(
 	Path(id): Path<i32>,
 	Json(body): Json<OwnerRequest>,
 ) -> Result<StatusCode, GroupError> {
-	use entities::{group_members, prelude::*};
-
 	if state.group_change_limit.check(player.id).await.is_some() {
 		return Err(GroupError::TooManyChanges);
 	}
@@ -272,39 +268,55 @@ async fn set_owner(
 		return Err(GroupError::OwnerUnavailable);
 	}
 
+	hand_over(&state, id, Some(&player), &target).await?;
+
+	Ok(StatusCode::NO_CONTENT)
+}
+
+/// Fails with `NotOwner` when `previous` no longer owns the group.
+pub(crate) async fn hand_over(
+	state: &ApiState,
+	group_id: i32,
+	previous: Option<&user::Model>,
+	target: &user::Model,
+) -> Result<(), GroupError> {
 	let txn = state.database.begin().await?;
 	let changed = Groups::update_many()
 		.col_expr(groups::Column::OwnerId, Expr::value(target.id))
-		.filter(groups::Column::Id.eq(id))
-		.filter(groups::Column::OwnerId.eq(player.id))
+		.filter(groups::Column::Id.eq(group_id))
+		.filter(match previous {
+			Some(previous) => groups::Column::OwnerId.eq(previous.id),
+			None => groups::Column::OwnerId.is_null(),
+		})
 		.exec(&txn)
 		.await?;
 	if changed.rows_affected == 0 {
 		return Err(GroupError::NotOwner);
 	}
 	let promoted = GroupMembers::update_many()
-		.col_expr(group_members::Column::Role, Expr::cust("'owner'"))
-		.filter(group_members::Column::GroupId.eq(id))
+		.col_expr(group_members::Column::Role, GroupMemberRole::Owner.as_enum())
+		.filter(group_members::Column::GroupId.eq(group_id))
 		.filter(group_members::Column::UserId.eq(target.id))
 		.exec(&txn)
 		.await?;
 	if promoted.rows_affected == 0 {
 		return Err(GroupError::TargetNotMember);
 	}
-	GroupMembers::update_many()
-		.col_expr(group_members::Column::Role, Expr::cust("'member'"))
-		.filter(group_members::Column::GroupId.eq(id))
-		.filter(group_members::Column::UserId.eq(player.id))
-		.exec(&txn)
-		.await?;
+	if let Some(previous) = previous {
+		GroupMembers::update_many()
+			.col_expr(group_members::Column::Role, GroupMemberRole::Member.as_enum())
+			.filter(group_members::Column::GroupId.eq(group_id))
+			.filter(group_members::Column::UserId.eq(previous.id))
+			.exec(&txn)
+			.await?;
+	}
 	txn.commit().await?;
 
-	notify_members(&state, id, None, || ClientBoundPacket::GroupOwnerChanged {
-		group_id: id,
+	notify_members(state, group_id, None, || ClientBoundPacket::GroupOwnerChanged {
+		group_id,
 		owner: target.minecraft_uuid,
-		previous: Some(player.minecraft_uuid),
+		previous: previous.map(|previous| previous.minecraft_uuid),
 	})
 	.await?;
-
-	Ok(StatusCode::NO_CONTENT)
+	Ok(())
 }

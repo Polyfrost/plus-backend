@@ -68,6 +68,11 @@ const CHECKS: &[(&str, Gate)] = &[
 	("adminRemovePlayerBlock", Gate::All(perm::MANAGE_PLAYERS)),
 	("adminCancelFriendRequest", Gate::All(perm::MANAGE_PLAYERS)),
 	("adminUnlinkPlayerAccount", Gate::All(perm::MANAGE_PLAYERS)),
+	("adminRemovePlayerReferrer", Gate::All(perm::MANAGE_PLAYERS)),
+	(
+		"adminRemoveOrderCreatorCode",
+		Gate::All(perm::MANAGE_PLAYERS)
+	),
 	("deleteEvent", Gate::All(perm::MANAGE_EVENTS)),
 	("deleteGiftCode", Gate::All(perm::MANAGE_EVENTS)),
 	("revokeGiftCode", Gate::All(perm::MANAGE_EVENTS)),
@@ -955,6 +960,12 @@ async fn delete_role(
 			json!({ "permission": permission, "lose": lose, "keep": count - lose })
 		})
 		.collect();
+	let tokens = self::count(
+		db,
+		"SELECT count(*) FROM api_token WHERE role_id = $1 AND revoked_at IS NULL",
+		vec![id.into()]
+	)
+	.await?;
 	let role = name
 		.as_deref()
 		.map_or_else(|| "this role".to_owned(), |name| format!("the {name} role"));
@@ -993,11 +1004,20 @@ async fn delete_role(
 			format!("Delete {role}? {holders} it. {}", sentences.join(" "))
 		}
 	};
+	let prompt = if tokens > 0 {
+		format!(
+			"{prompt} {} left without permissions.",
+			plural(tokens, "API token is", "API tokens are")
+		)
+	} else {
+		prompt
+	};
 	Ok(found(
 		prompt,
 		json!({
 			"role": name,
 			"members": count,
+			"tokens": tokens,
 			"lost_permissions": names,
 			"per_permission": per_permission
 		})

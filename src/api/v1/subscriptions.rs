@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
 	api::{
 		ApiState, error_response,
-		permissions::{Require, RequireAny, perm},
+		permissions::{OUTRANKED, Require, RequireAny, outranks_all, perm},
 		v0::account::AuthenticatedPlayer,
 		v1::{
 			premium::spawn_refresh,
@@ -50,6 +50,8 @@ pub enum SubscriptionError {
 	UnknownPlayer,
 	#[error("The subscription is already canceled")]
 	AlreadyCanceled,
+	#[error("{OUTRANKED}")]
+	Outranked,
 	#[error("Staff granted this subscription, so there is nothing to manage")]
 	StaffGranted,
 	#[error("PayNow did not return a portal url")]
@@ -67,6 +69,7 @@ impl IntoResponse for SubscriptionError {
 		let status = match &self {
 			Self::NotFound | Self::UnknownPlayer => StatusCode::NOT_FOUND,
 			Self::AlreadyCanceled | Self::StaffGranted => StatusCode::CONFLICT,
+			Self::Outranked => StatusCode::FORBIDDEN,
 			// PayNow refusing, say a subscription it already ended.
 			Self::PayNow(error) | Self::Cancel(CancelError::PayNow(error))
 				if error.is_client_error() =>
@@ -377,7 +380,8 @@ fn cancel_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Cancels a subscription at PayNow, now or at the end of the paid period. \
 			 Canceled now, Premium perks stop at once; rewards already granted are \
-			 kept, except on a staff-granted one. Requires `MANAGE_STORE` or `MANAGE_PLAYERS`.",
+			 kept, except on a staff-granted one. The player must be ranked below the \
+			 caller. Requires `MANAGE_STORE` or `MANAGE_PLAYERS`.",
 		)
 		.tag("subscriptions")
 		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
@@ -388,10 +392,10 @@ fn cancel_doc(op: TransformOperation) -> TransformOperation {
 		})
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 async fn cancel(
 	State(state): State<ApiState>,
-	_auth: RequireAny<{ perm::MANAGE_STORE | perm::MANAGE_PLAYERS }>,
+	RequireAny(caller): RequireAny<{ perm::MANAGE_STORE | perm::MANAGE_PLAYERS }>,
 	Path(id): Path<i32>,
 	Json(request): Json<CancelRequest>,
 ) -> Result<Json<AdminSubscription>, SubscriptionError> {
@@ -400,6 +404,9 @@ async fn cancel(
 		.one(db)
 		.await?
 		.ok_or(SubscriptionError::NotFound)?;
+	if !outranks_all(db, &caller, &[row.player_id]).await? {
+		return Err(SubscriptionError::Outranked);
+	}
 	if row.status == CANCELED {
 		return Err(SubscriptionError::AlreadyCanceled);
 	}

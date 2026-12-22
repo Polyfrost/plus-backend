@@ -267,7 +267,7 @@ async fn load(
 	Ok(CursorPage { items, cursor })
 }
 
-pub(super) async fn make_friends(
+pub(crate) async fn make_friends(
 	db: &impl ConnectionTrait,
 	a: i32,
 	b: i32,
