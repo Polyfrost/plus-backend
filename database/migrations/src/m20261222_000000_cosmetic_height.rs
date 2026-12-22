@@ -35,7 +35,6 @@ enum PlayerCosmeticHeight {
 	CosmeticId,
 	CosmeticGroupId,
 	Height,
-	UpdatedAt,
 }
 
 #[async_trait::async_trait]
@@ -94,12 +93,6 @@ impl MigrationTrait for Migration {
 						ColumnDef::new(PlayerCosmeticHeight::Height)
 							.small_integer()
 							.not_null(),
-					)
-					.col(
-						ColumnDef::new(PlayerCosmeticHeight::UpdatedAt)
-							.timestamp_with_time_zone()
-							.not_null()
-							.default(Expr::current_timestamp()),
 					)
 					.check(
 						Expr::col(PlayerCosmeticHeight::CosmeticId)

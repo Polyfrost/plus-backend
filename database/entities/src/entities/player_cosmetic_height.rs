@@ -9,7 +9,6 @@ pub struct Model {
 	pub cosmetic_id: Option<i32>,
 	pub cosmetic_group_id: Option<i32>,
 	pub height: i16,
-	pub updated_at: DateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -1,9 +1,8 @@
 use std::{collections::HashMap, sync::Arc};
 
-use chrono::Utc;
 use entities::{player_cosmetic_height, prelude::*, user};
 use sea_orm::{
-	ColumnTrait as _, Condition, ConnectionTrait, DbErr, EntityTrait as _, QueryFilter as _,
+	ColumnTrait as _, ConnectionTrait, DbErr, EntityTrait as _, QueryFilter as _,
 	Set,
 	sea_query::{OnConflict, extension::postgres::PgFunc},
 };
@@ -33,31 +32,12 @@ pub(super) fn resolve(
 	heights: &Heights,
 	unit: impl Fn(i32) -> Option<(Key, HeightRange)>,
 ) -> HashMap<i32, i16> {
-	if heights.is_empty() {
-		return HashMap::new();
-	}
 	ids.into_iter()
 		.filter_map(|id| {
 			let (key, range) = unit(id)?;
 			Some((id, (*heights.get(&key)?).clamp(range.min, range.max)))
 		})
 		.collect()
-}
-
-fn group_rows(
-	rows: impl IntoIterator<Item = player_cosmetic_height::Model>,
-) -> HashMap<i32, Heights> {
-	let mut players: HashMap<i32, Heights> = HashMap::new();
-	for row in rows {
-		let key = row
-			.cosmetic_id
-			.map(Key::Cosmetic)
-			.or(row.cosmetic_group_id.map(Key::Group));
-		if let Some(key) = key {
-			players.entry(row.player_id).or_default().insert(key, row.height);
-		}
-	}
-	players
 }
 
 pub(super) async fn load_heights(
@@ -75,7 +55,17 @@ pub(super) async fn load_heights(
 		)
 		.all(db)
 		.await?;
-	Ok(group_rows(rows))
+	let mut players: HashMap<i32, Heights> = HashMap::new();
+	for row in rows {
+		let key = row
+			.cosmetic_id
+			.map(Key::Cosmetic)
+			.or(row.cosmetic_group_id.map(Key::Group));
+		if let Some(key) = key {
+			players.entry(row.player_id).or_default().insert(key, row.height);
+		}
+	}
+	Ok(players)
 }
 
 async fn store_height(
@@ -87,35 +77,30 @@ async fn store_height(
 	use player_cosmetic_height::Column;
 
 	let (cosmetic_id, cosmetic_group_id, ..) = key.columns();
-	let Some(height) = height else {
-		PlayerCosmeticHeight::delete_many()
-			.filter(Column::PlayerId.eq(player_id))
-			.filter(
-				Condition::all()
-					.add_option(cosmetic_id.map(|id| Column::CosmeticId.eq(id)))
-					.add_option(cosmetic_group_id.map(|id| Column::CosmeticGroupId.eq(id))),
-			)
-			.exec(db)
-			.await?;
-		return Ok(());
-	};
-
 	let target = if cosmetic_id.is_some() {
 		Column::CosmeticId
 	} else {
 		Column::CosmeticGroupId
 	};
+	let Some(height) = height else {
+		PlayerCosmeticHeight::delete_many()
+			.filter(Column::PlayerId.eq(player_id))
+			.filter(target.eq(cosmetic_id.or(cosmetic_group_id)))
+			.exec(db)
+			.await?;
+		return Ok(());
+	};
+
 	PlayerCosmeticHeight::insert(player_cosmetic_height::ActiveModel {
 		player_id: Set(player_id),
 		cosmetic_id: Set(cosmetic_id),
 		cosmetic_group_id: Set(cosmetic_group_id),
 		height: Set(height),
-		updated_at: Set(Utc::now().into()),
 		..Default::default()
 	})
 	.on_conflict(
 		OnConflict::columns([Column::PlayerId, target])
-			.update_columns([Column::Height, Column::UpdatedAt])
+			.update_column(Column::Height)
 			.to_owned(),
 	)
 	.exec_without_returning(db)
