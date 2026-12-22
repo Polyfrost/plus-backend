@@ -105,6 +105,8 @@ use crate::api::{
 pub(in crate::api) const PATH: &str = "/mcp";
 
 const CALLS_PER_WINDOW: u32 = 120;
+/// The support agent works many tickets at once through a single token.
+const AGENT_CALLS_PER_WINDOW: u32 = 1200;
 const CALL_WINDOW: Duration = Duration::from_secs(60);
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const ATTACHMENT_CONTENT_PATH: &str = "/v1/admin/support/attachments/{id}/content";
@@ -178,9 +180,35 @@ struct Shared {
 }
 
 #[derive(Clone)]
+struct CallLimits {
+	callers: RateLimiter<String>,
+	agent: RateLimiter<String>
+}
+
+impl CallLimits {
+	fn new() -> Self {
+		let limiter = |name, limit| {
+			RateLimiter::new(name, limit, CALL_WINDOW, LockoutLog::default())
+		};
+		Self {
+			callers: limiter("mcp_calls", CALLS_PER_WINDOW),
+			agent: limiter("mcp_agent_calls", AGENT_CALLS_PER_WINDOW)
+		}
+	}
+
+	async fn check(&self, kind: Kind, key: &str) -> Option<Duration> {
+		let limiter = match kind {
+			Kind::Agent => &self.agent,
+			_ => &self.callers
+		};
+		limiter.check(key.to_owned()).await
+	}
+}
+
+#[derive(Clone)]
 struct McpServer {
 	shared: Arc<Shared>,
-	limiter: RateLimiter<String>,
+	limits: CallLimits,
 	transport: StreamableHttpService<McpSession, LocalSessionManager>
 }
 
@@ -241,12 +269,7 @@ pub(in crate::api) fn router(state: ApiState, api: Router, docs: &[&OpenApi]) ->
 	);
 	let server = McpServer {
 		shared,
-		limiter: RateLimiter::new(
-			"mcp_calls",
-			CALLS_PER_WINDOW,
-			CALL_WINDOW,
-			LockoutLog::default()
-		),
+		limits: CallLimits::new(),
 		transport
 	};
 	Router::new()
@@ -382,7 +405,7 @@ async fn entry(State(server): State<McpServer>, request: Request) -> Response {
 		}
 		Err(response) => return response
 	};
-	if let Some(retry_after) = server.limiter.check(caller.limit_key.clone()).await {
+	if let Some(retry_after) = server.limits.check(caller.kind, &caller.limit_key).await {
 		return (
 			StatusCode::TOO_MANY_REQUESTS,
 			[(header::RETRY_AFTER, retry_after.as_secs().to_string())],
@@ -1296,8 +1319,11 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
+		CALLS_PER_WINDOW,
+		CallLimits,
 		DROPPED_HEADERS,
 		Entry,
+		Kind,
 		build_request,
 		collect_ticket_ids,
 		confirm_prompt,
@@ -1379,6 +1405,19 @@ mod tests {
 			.body(())
 			.map(|request| request.into_parts().0)
 			.expect("a valid request")
+	}
+
+	#[tokio::test]
+	async fn the_agent_gets_past_the_limit_other_callers_hit() {
+		let limits = CallLimits::new();
+		for _ in 0..CALLS_PER_WINDOW * 2 {
+			assert!(limits.check(Kind::Agent, "token:1").await.is_none());
+		}
+		let mut refused = false;
+		for _ in 0..CALLS_PER_WINDOW * 2 + 1 {
+			refused |= limits.check(Kind::Token, "token:2").await.is_some();
+		}
+		assert!(refused);
 	}
 
 	#[test]
