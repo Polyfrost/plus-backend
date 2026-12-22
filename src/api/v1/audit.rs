@@ -122,6 +122,7 @@ const LABELS: &[(&str, &str)] = &[
 	("assignRole", "Gave a player a role"),
 	("unassignRole", "Took a role from a player"),
 	("createApiToken", "Created an API token"),
+	("setApiTokenRole", "Changed an API token's role"),
 	("revokeApiToken", "Revoked an API token"),
 	("updateServerSettings", "Changed server settings"),
 	("bulkGiftCodes", "Changed gift codes in bulk"),

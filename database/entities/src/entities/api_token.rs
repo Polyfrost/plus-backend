@@ -14,11 +14,26 @@ pub struct Model {
 	pub exempt_prefixes: Vec<String>,
 	pub created_at: DateTimeWithTimeZone,
 	pub revoked_at: Option<DateTimeWithTimeZone>,
-	pub permissions: i64,
 	pub scopes: Vec<String>,
+	pub role_id: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+	#[sea_orm(
+		belongs_to = "super::role::Entity",
+		from = "Column::RoleId",
+		to = "super::role::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	Role,
+}
+
+impl Related<super::role::Entity> for Entity {
+	fn to() -> RelationDef {
+		Relation::Role.def()
+	}
+}
 
 impl ActiveModelBehavior for ActiveModel {}

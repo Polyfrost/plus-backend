@@ -134,14 +134,18 @@ pub enum Caller {
 	/// A player signed in to the dashboard.
 	Player(user::Model),
 	/// An external service, by its API token.
-	Key { id: i32, label: String },
+	Key {
+		id: i32,
+		label: String,
+		role: Option<role::Model>,
+	},
 }
 
 impl std::fmt::Display for Caller {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			Self::Player(player) => write!(f, "player {}", player.minecraft_uuid),
-			Self::Key { id, label } => write!(f, "api token {id} ({label})"),
+			Self::Key { id, label, .. } => write!(f, "api token {id} ({label})"),
 		}
 	}
 }
@@ -280,14 +284,13 @@ async fn key_caller(
 		return Err(forbidden("API token does not have permission"));
 	}
 
-	// Masked even though creation refuses them, so a hand-edited row cannot
-	// smuggle in ADMINISTRATOR's bypass.
 	Ok((
 		Caller::Key {
 			id: resolved.id,
 			label: resolved.label.clone(),
+			role: resolved.role.clone(),
 		},
-		resolved.permissions & !KEY_FORBIDDEN,
+		resolved.permissions(),
 	))
 }
 

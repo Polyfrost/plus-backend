@@ -96,7 +96,7 @@ use crate::api::{
 	api_tokens::{SCOPE_SUPPORT_AGENT, TOKEN_HEADER},
 	lockouts::LockoutLog,
 	oauth::{self, ACCESS_PREFIX, SCOPE},
-	permissions::{Caller, KEY_FORBIDDEN, authenticate, roles_of, union},
+	permissions::{Caller, authenticate, roles_of, union},
 	rate_limit::{ClientAddress, RateLimiter, address_key},
 	v0::account::{TokenAccess, mint_token},
 	v1::{Impact, assess}
@@ -553,7 +553,7 @@ async fn resolve_key(
 	};
 	Ok(McpCaller {
 		kind,
-		bits: resolved.permissions & !KEY_FORBIDDEN,
+		bits: resolved.permissions(),
 		user_id: None,
 		api_token_id: Some(resolved.id),
 		limit_key: format!("token:{}", resolved.id),

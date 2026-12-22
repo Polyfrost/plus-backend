@@ -43,7 +43,7 @@ MUST_BE_GUARDED = {
 	("get", "/v1/roles"), ("post", "/v1/roles"), ("put", "/v1/roles/{id}"),
 	("delete", "/v1/roles/{id}"), ("put", "/v1/players/{player}/roles/{id}"),
 	("delete", "/v1/players/{player}/roles/{id}"), ("get", "/v1/tokens"),
-	("post", "/v1/tokens"), ("get", "/v1/analytics/health"),
+	("post", "/v1/tokens"), ("put", "/v1/tokens/{id}/role"), ("get", "/v1/analytics/health"),
 	("post", "/v1/admin/special-chat/token"), ("get", "/v1/admin/special-chat/targets"),
 	("get", "/v1/admin/settings"), ("patch", "/v1/admin/settings"),
 	("post", "/cosmetics/grant"), ("get", "/links"), ("post", "/links"),
@@ -114,10 +114,10 @@ def assign(admin, player, role):
 	assert status == 204, f"assign: {status} {text}"
 
 
-def create_key(creator, permissions, prefixes=()):
-	status, text, _ = call("post", "/v1/tokens", creator, body={
-		"label": f"k-{uuid.uuid4().hex[:8]}", "exempt_prefixes": list(prefixes),
-		"permissions": str(permissions),
+def create_key(admin, permissions, creator=None):
+	"""A key whose role holds exactly `permissions`."""
+	status, text, _ = call("post", "/v1/tokens", creator or admin, body={
+		"label": f"k-{uuid.uuid4().hex[:8]}", "role_id": create_role(admin, permissions),
 	})
 	assert status == 201, f"create key: {status} {text}"
 	created = json.loads(text)
@@ -300,28 +300,33 @@ def test_login_rate_limit():
 
 def test_api_keys(admin):
 	print("API keys for external services")
-	_, manager, _ = player_with(admin, MANAGE_API_TOKENS | VIEW_ANALYTICS)
+	_, manager, _ = player_with(admin, MANAGE_API_TOKENS | VIEW_ANALYTICS, 5)
 
-	def make(creator, permissions, prefixes=()):
+	def make(creator, role=None, prefixes=()):
 		return call("post", "/v1/tokens", creator, body={
-			"label": "x", "exempt_prefixes": list(prefixes), "permissions": str(permissions),
+			"label": "x", "exempt_prefixes": list(prefixes), "role_id": role,
 		})[0]
-	check(make(manager, VIEW_ANALYTICS) == 201, "a manager issues a key with a flag it holds")
-	check(make(manager, 1 << 4) == 403, "but not with a flag it lacks")
+	check(make(manager, create_role(admin, VIEW_ANALYTICS)) == 201, "a manager issues a key with a role below its own")
+	check(make(manager, create_role(admin, 1 << 4)) == 403, "but not with a flag it lacks")
+	check(make(manager, create_role(admin, VIEW_ANALYTICS, 5)) == 403, "nor with a role as high as its own")
 	for name, flag in (("ADMINISTRATOR", ADMINISTRATOR), ("MANAGE_ROLES", MANAGE_ROLES), ("MANAGE_API_TOKENS", MANAGE_API_TOKENS)):
-		check(make(admin, flag) == 400, f"no key may hold {name}, even from an administrator")
-	check(make(admin, 0) == 400, "a key with neither prefixes nor permissions is refused")
-	check(make(admin, 0, ["asset/"]) == 400, "relative prefixes are refused")
-	check(call("post", "/v1/tokens", admin, body={"label": "x", "permissions": "-1"})[0] == 400, "negative permissions are refused")
-	check(make(admin, 0, ["/asset/"]) == 201, "a pure rate-limit key still works")
+		check(make(admin, create_role(admin, flag)) == 400, f"no key may have a role with {name}, even from an administrator")
+	check(make(admin, 999999999) == 404, "an unknown role is refused")
+	check(make(admin) == 400, "a key with neither prefixes nor a role is refused")
+	check(make(admin, prefixes=["asset/"]) == 400, "relative prefixes are refused")
+	check(make(admin, prefixes=["/asset/"]) == 201, "a pure rate-limit key still works")
+	check(call("get", "/v1/roles", manager)[0] == 200, "a token manager can list the roles to pick from")
 
-	key, key_id = create_key(manager, VIEW_ANALYTICS)
-	status, text, _ = call("get", "/v1/tokens", admin)
-	listed = next(t for t in json.loads(text) if t["id"] == key_id)
+	key, key_id = create_key(admin, VIEW_ANALYTICS, manager)
+	status, text, _ = call("get", "/v1/tokens?nb=100&search=k-", admin)
+	pages = json.loads(text)["total_pages"]
+	status, text, _ = call("get", f"/v1/tokens?nb=100&search=k-&page={pages}", admin)
+	listed = next(t for t in json.loads(text)["items"] if t["id"] == key_id)
+	role = listed["role"]
 	check(listed["permissions"] == str(VIEW_ANALYTICS) and key not in text, "listing shows its permissions, never the secret")
 	check(call("get", "/v1/analytics/overview", key=key)[0] == 200, "the key reads the analytics aggregations")
 	check(call("get", "/v1/roles", key=key)[0] == 403, "but nothing else it was not given")
-	check(call("post", "/v1/tokens", key=key, body={"label": "x", "permissions": "4"})[0] == 403, "keys cannot mint keys")
+	check(call("post", "/v1/tokens", key=key, body={"label": "x", "role_id": role["id"]})[0] == 403, "keys cannot mint keys")
 	check(call("get", "/v1/me", key=key)[0] == 401, "a key is not a player")
 	check(call("get", "/groups", key=key)[0] == 401, "nor reaches player endpoints")
 	check(call("get", "/v1/analytics/overview", key=key + "x")[0] == 401, "a wrong key is refused")
@@ -329,7 +334,27 @@ def test_api_keys(admin):
 	_, nobody, _ = player_with(admin, UNUSED_BIT)
 	check(call("get", "/v1/analytics/overview", nobody, key=key)[0] == 403, "with a player token too, the player is who counts")
 	check(call("get", "/v1/analytics/overview", "garbage", key=key)[0] == 401, "and a bad player token is not rescued by the key")
+
+	def set_role(role_id, creator=admin):
+		return call("put", f"/v1/tokens/{key_id}/role", creator, body={"role_id": role_id})[0]
+
+	def edit_role(permissions):
+		return call("put", f"/v1/roles/{role['id']}", admin, body={
+			"name": role["name"], "color": None, "position": 0, "permissions": str(permissions),
+		})[0]
+	def reads():
+		return call("get", "/v1/analytics/overview", key=key)[0]
+	check(edit_role(0) == 200 and reads() == 403, "a flag taken from its role is gone at once")
+	check(edit_role(ADMINISTRATOR | VIEW_ANALYTICS) == 200 and reads() == 200, "and one given to it works at once")
+	check(call("get", "/v1/roles", key=key)[0] == 403, "but a role made administrator doesn't make its key one")
+	check(set_role(None, manager) == 403, "a manager can't touch a key whose role is above it")
+	check(edit_role(VIEW_ANALYTICS) == 200 and set_role(None, manager) == 200 and reads() == 403, "a key without a role has no permissions")
+	check(set_role(create_role(admin, 1 << 4), manager) == 403, "changing the role checks the new one too")
+	check(set_role(role["id"], manager) == 200 and reads() == 200, "giving the role back keeps the secret")
+	check(call("delete", f"/v1/roles/{role['id']}", admin)[0] == 204 and reads() == 403, "deleting its role leaves the key without permissions")
+	check(set_role(create_role(admin, VIEW_ANALYTICS)) == 200 and reads() == 200, "until it gets another")
 	check(call("delete", f"/v1/tokens/{key_id}", admin)[0] == 200, "revoking")
+	check(set_role(None) == 404, "a revoked key can't get a role")
 	check(call("get", "/v1/analytics/overview", key=key)[0] == 401, "a revoked key stops working at once")
 
 
@@ -811,7 +836,7 @@ def test_admin_mcp(admin):
 			check("error" in answer, f"key {bits:#x} can't call {name}")
 
 	status, text, _ = call("post", "/v1/tokens", admin, body={
-		"label": f"agent-{uuid.uuid4().hex[:8]}", "exempt_prefixes": [], "permissions": str(key_bits),
+		"label": f"agent-{uuid.uuid4().hex[:8]}", "role_id": create_role(admin, key_bits),
 		"scopes": ["support_agent"],
 	})
 	check(status == 201, f"admin makes a support_agent key -> {status}")
