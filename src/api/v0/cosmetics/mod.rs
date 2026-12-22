@@ -316,10 +316,17 @@ pub(super) fn is_sold() -> Condition {
 		)
 }
 
+/// Matches cosmetics a player unlocks by linking an account, any or a given one.
+pub(super) fn is_link_unlock() -> Condition {
+	Condition::any()
+		.add(cosmetic::Column::UnlockLink.is_not_null())
+		.add(cosmetic::Column::UnlockAnyLink.eq(true))
+}
+
 /// Matches what the store lists: cosmetics on sale, plus those a player
 /// unlocks by linking an account.
 pub(super) fn is_listed() -> Condition {
-	Condition::any().add(is_sold()).add(cosmetic::Column::UnlockLink.is_not_null())
+	Condition::any().add(is_sold()).add(is_link_unlock())
 }
 
 pub(super) async fn load_groups<C: ConnectionTrait>(db: &C) -> Result<Groups, DbErr> {
@@ -704,6 +711,7 @@ pub(crate) mod tests {
 			preview_asset_id: None,
 			variant_key: None,
 			unlock_link: None,
+			unlock_any_link: false,
 		}
 	}
 

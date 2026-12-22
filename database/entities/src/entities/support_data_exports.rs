@@ -32,7 +32,23 @@ pub enum Relation {
 		on_update = "NoAction",
 		on_delete = "Cascade"
 	)]
-	SupportContacts
+	SupportContacts,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::RequestedBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User1,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::DownloadedBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User2
 }
 
 impl Related<super::support_contacts::Entity> for Entity {

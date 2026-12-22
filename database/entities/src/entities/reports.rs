@@ -22,6 +22,22 @@ pub struct Model {
 pub enum Relation {
 	#[sea_orm(has_many = "super::report_messages::Entity")]
 	ReportMessages,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::ReporterId",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User1,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::TargetId",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User2,
 }
 
 impl Related<super::report_messages::Entity> for Entity {

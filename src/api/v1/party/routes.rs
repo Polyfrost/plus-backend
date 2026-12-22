@@ -417,6 +417,7 @@ mod tests {
 			invite_code: None,
 			first_login_at: None,
 			invite_adjustment: 0,
+			erased_at: None,
 		}
 	}
 

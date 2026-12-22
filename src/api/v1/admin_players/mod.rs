@@ -1,4 +1,6 @@
 mod activity;
+mod deletion_requests;
+mod erase;
 mod inventory;
 mod links;
 mod orders;
@@ -10,7 +12,7 @@ use aide::{
 	OperationIo,
 	axum::{
 		ApiRouter,
-		routing::{delete_with, get_with, put_with},
+		routing::{delete_with, get_with, post_with, put_with},
 	},
 };
 use axum::{
@@ -30,6 +32,8 @@ use super::{
 	store::{PlayerRef, players_by_id},
 };
 use crate::database::PURCHASE_PROVIDERS;
+
+pub(in crate::api) use erase::spawn_erasure_sweeper;
 use crate::api::{
 	ApiState,
 	admin_error_response,
@@ -71,6 +75,14 @@ impl IntoResponse for AdminPlayerError {
 
 pub(super) fn router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
+		.api_route(
+			"/admin/deletion-requests",
+			get_with(deletion_requests::endpoint, deletion_requests::doc),
+		)
+		.api_route(
+			"/admin/deletion-requests/{id}/reject",
+			post_with(deletion_requests::reject, deletion_requests::reject_doc),
+		)
 		.api_route("/admin/players/{uuid}", get_with(summary::endpoint, summary::doc))
 		.api_route(
 			"/admin/players/{uuid}/inventory",
@@ -105,6 +117,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			get_with(subscriptions::endpoint, subscriptions::doc)
 				.post_with(subscriptions::create, subscriptions::create_doc),
 		)
+		.api_route("/admin/players/{uuid}/erase", post_with(erase::endpoint, erase::doc))
 		.api_route(
 			"/admin/players/{uuid}/activity",
 			get_with(activity::endpoint, activity::doc),
@@ -114,6 +127,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 async fn find_player(db: &impl ConnectionTrait, uuid: Uuid) -> Result<user::Model, AdminPlayerError> {
 	User::find()
 		.filter(user::Column::MinecraftUuid.eq(uuid))
+		.filter(user::Column::ErasedAt.is_null())
 		.one(db)
 		.await?
 		.ok_or(AdminPlayerError::UnknownPlayer)

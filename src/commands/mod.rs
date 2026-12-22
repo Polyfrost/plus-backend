@@ -26,8 +26,8 @@ pub(crate) enum Subcommand {
 	Serve(#[bpaf(external(serve_args))] ServeArgs),
 	#[bpaf(command("provision-paynow"))]
 	ProvisionPaynow(#[bpaf(external(provision_paynow_args))] ProvisionPaynowArgs),
-	/// Re-read every PayNow order to fill in billing, tax and timestamp details
-	/// recorded before they were stored.
+	/// Re-read every PayNow order to fill in billing, tax, timestamp and refund
+	/// details recorded before they were stored.
 	#[bpaf(command("backfill-orders"))]
 	BackfillOrders(#[bpaf(external(backfill_orders_args))] BackfillOrdersArgs),
 	#[bpaf(command("reencrypt"))]
