@@ -9,7 +9,7 @@ use axum::{
 	http::StatusCode,
 	response::{IntoResponse, Response}
 };
-use entities::prelude::Subscription;
+use entities::prelude::{Subscription, SubscriptionPlan};
 use schemars::JsonSchema;
 use sea_orm::{
 	ConnectionTrait,
@@ -750,12 +750,12 @@ async fn unlist_product(
 	input: &Map<String, Value>
 ) -> Result<Found, ImpactError> {
 	let input = object(input);
-	if text(&input, "kind")? != "bundles" {
+	if text(&input, "kind")? != "plans" {
 		return Ok(None);
 	}
 	let subscriptions = count(
 		db,
-		"SELECT COUNT(*) FROM subscription WHERE bundle_id = $1 AND status NOT IN \
+		"SELECT COUNT(*) FROM subscription WHERE plan_id = $1 AND status NOT IN \
 		 ('canceled', 'expired') AND (current_period_end IS NULL OR current_period_end > \
 		 now())",
 		vec![int(&input, "id")?.into()]
@@ -828,14 +828,11 @@ async fn cancel_subscription(
 	else {
 		return Ok(None);
 	};
-	let bundle = match subscription.bundle_id {
-		Some(id) => row(db, "SELECT name FROM bundles WHERE id = $1", vec![id.into()])
-			.await?
-			.map(|row| row.try_get_by_index::<String>(0))
-			.transpose()?,
+	let plan = match subscription.plan_id {
+		Some(id) => SubscriptionPlan::find_by_id(id).one(db).await?.map(|plan| plan.name),
 		None => None
 	};
-	let plan = bundle.unwrap_or_else(|| subscription.product_id.clone());
+	let plan = plan.unwrap_or_else(|| subscription.product_id.clone());
 	let at_period_end = flag(body, "at_period_end");
 	let renews = will_renew(&subscription);
 	let staff_grant = subscription.provider_subscription_id.is_none();

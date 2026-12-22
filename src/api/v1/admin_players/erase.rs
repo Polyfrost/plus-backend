@@ -15,9 +15,9 @@ use entities::{
 	player_address, player_client_daily, player_client_info, player_device, player_cosmetic_colors, player_custom_status,
 	player_encounters, player_equipped_cosmetic, player_geo, player_last_seen, player_mod,
 	player_outfit, player_owned_cosmetic, player_pet_preferences, player_profiles,
-	player_set_discovery, player_skin, prelude::*, relationship_requests, relationships,
+	player_set_discovery, player_skin, prelude::*, premium_reward_grant, relationship_requests, relationships,
 	sea_orm_active_enums::{DeletionRequestStatus, GroupKind, LinkProvider},
-	session_invites, social_settings, special_chat_cooldowns, subscription,
+	session_invites, social_settings, special_chat_cooldowns, subscription, subscription_trial,
 	support_push_subscriptions, support_read_state, support_staff_status, support_watchers,
 	transaction, user, user_role,
 };
@@ -395,6 +395,8 @@ async fn delete_rows(txn: &DatabaseTransaction, id: i32) -> Result<(), DbErr> {
 	purge::<LinkedAccount>(txn, linked_account::Column::UserId.eq(id)).await?;
 	purge::<OauthGrants>(txn, oauth_grants::Column::UserId.eq(id)).await?;
 	purge::<OauthRequests>(txn, oauth_requests::Column::UserId.eq(id)).await?;
+	purge::<PremiumRewardGrant>(txn, premium_reward_grant::Column::UserId.eq(id)).await?;
+	purge::<SubscriptionTrial>(txn, subscription_trial::Column::PlayerId.eq(id)).await?;
 	purge::<UserRole>(txn, user_role::Column::UserId.eq(id)).await?;
 	purge::<OneclientShareCollaborator>(txn, oneclient_share_collaborator::Column::PlayerId.eq(id)).await?;
 	purge::<OneclientSyncRecord>(txn, oneclient_sync_record::Column::PlayerId.eq(id)).await?;
@@ -522,6 +524,7 @@ mod tests {
 		("player_profiles", "UserId"),
 		("player_set_discovery", "PlayerId"),
 		("player_skin", "PlayerId"),
+		("premium_reward_grant", "UserId"),
 		("relationship_requests", "SenderId"),
 		("relationship_requests", "RecipientId"),
 		("relationships", "UserAId"),
@@ -529,6 +532,7 @@ mod tests {
 		("session_invites", "SenderId"),
 		("session_invites", "RecipientId"),
 		("social_settings", "UserId"),
+		("subscription_trial", "PlayerId"),
 		("support_push_subscriptions", "UserId"),
 		("support_read_state", "UserId"),
 		("support_staff_status", "UserId"),

@@ -47,6 +47,7 @@ use crate::{
 	api::{
 		ApiState,
 		admin_audit::{self, Actor, AuditEntry},
+		badges,
 		impersonation::{self, Impersonation},
 		state::{
 			ActiveEmote, ClientFeature, ConnectionId, EquipmentPersistence,
@@ -205,6 +206,7 @@ fn empty_snapshot(
 		pet_interactions_friends: HashMap::new(),
 		users: Vec::new(),
 		badges: Vec::new(),
+		role_badges: HashMap::new(),
 		rejected,
 		request_id,
 		server_received_time: received_at,
@@ -1513,6 +1515,7 @@ async fn snapshot_of(
 			}
 		}
 	}
+	let role_badges = badges::role_badges(state, players).await?;
 	let acquaintances = players
 		.iter()
 		.copied()
@@ -1552,6 +1555,7 @@ async fn snapshot_of(
 		pet_interactions_friends,
 		users,
 		badges,
+		role_badges,
 		rejected,
 		request_id,
 		server_received_time: received_at,

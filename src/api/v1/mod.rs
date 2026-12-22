@@ -14,6 +14,7 @@ mod oneclient;
 pub(super) mod party;
 mod paynow;
 mod player_cosmetics;
+mod premium;
 mod pricing;
 mod profiles;
 mod referrals;
@@ -35,6 +36,7 @@ pub(super) use admin_players::spawn_erasure_sweeper;
 pub(super) use audit::index_actions;
 pub(super) use impact::{Impact, assess};
 pub(super) use paynow::spawn_expiry_sweeper;
+pub(super) use premium::spawn_premium_sweeper;
 pub(crate) use profiles::ProfileSettings;
 
 use aide::axum::ApiRouter;
@@ -71,6 +73,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		.merge(subscriptions::router())
 		.merge(player_cosmetics::router())
 		.merge(pricing::router())
+		.merge(premium::router())
 		.merge(profiles::router())
 		.merge(admin_players::router())
 		.merge(impersonate::router())

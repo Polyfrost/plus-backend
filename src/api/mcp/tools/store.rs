@@ -46,7 +46,7 @@ const ORDERS: Fields = &[
 
 const SUBSCRIPTIONS: Fields = &[
 	("username", Source::Profile),
-	("bundle_name", Source::Catalog),
+	("plan_name", Source::Catalog),
 	("cancel_reason", Source::Billing)
 ];
 

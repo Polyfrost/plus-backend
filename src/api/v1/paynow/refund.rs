@@ -106,6 +106,7 @@ mod tests {
 
 	fn line(id: i64, total_minor: i64) -> transaction_line::Model {
 		transaction_line::Model {
+			plan_id: None,
 			id,
 			transaction_id: 1,
 			provider_line_id: format!("line-{id}"),

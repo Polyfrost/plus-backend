@@ -158,6 +158,7 @@ pub(crate) fn override_filter(key: Key) -> Condition {
 		Key::Cosmetic(id) => product_region_price::Column::CosmeticId.eq(id),
 		Key::Group(id) => product_region_price::Column::CosmeticGroupId.eq(id),
 		Key::Bundle(id) => product_region_price::Column::BundleId.eq(id),
+		Key::Plan(id) => product_region_price::Column::PlanId.eq(id),
 	})
 }
 
@@ -166,6 +167,7 @@ pub(crate) fn override_key(row: &product_region_price::Model) -> Option<Key> {
 		.map(Key::Cosmetic)
 		.or(row.cosmetic_group_id.map(Key::Group))
 		.or(row.bundle_id.map(Key::Bundle))
+		.or(row.plan_id.map(Key::Plan))
 }
 
 #[cfg(test)]

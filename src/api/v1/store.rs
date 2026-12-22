@@ -21,7 +21,6 @@ use entities::{
 	discount_redemption,
 	ownership_grant,
 	prelude::*,
-	product_settings,
 	sea_orm_active_enums::*,
 	transaction,
 	transaction_line,
@@ -178,8 +177,6 @@ struct CatalogBundle {
 	base_price: Option<f32>,
 	cover_url: Option<String>,
 	cosmetic_ids: Vec<i32>,
-	/// Set on subscription plans: the billing interval.
-	subscription_months: Option<i32>,
 	created_at: String
 }
 
@@ -192,14 +189,6 @@ async fn catalog(
 	let cosmetics = Cosmetic::find().all(db).await?;
 	let groups = CosmeticGroup::find().all(db).await?;
 	let bundles = Bundles::find().all(db).await?;
-	let mut plans: HashMap<i32, i32> = ProductSettings::find()
-		.filter(product_settings::Column::BundleId.is_not_null())
-		.filter(product_settings::Column::SubscriptionMonths.is_not_null())
-		.all(db)
-		.await?
-		.into_iter()
-		.filter_map(|row| Some((row.bundle_id?, row.subscription_months?)))
-		.collect();
 
 	let asset_ids = cosmetics
 		.iter()
@@ -305,7 +294,6 @@ async fn catalog(
 			.map(|b| CatalogBundle {
 				cover_url: url(b.asset_id),
 				cosmetic_ids: contents.remove(&b.id).unwrap_or_default(),
-				subscription_months: plans.remove(&b.id),
 				id: b.id,
 				name: b.name,
 				description: b.description,

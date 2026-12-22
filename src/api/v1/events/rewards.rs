@@ -44,7 +44,7 @@ const PUSH_WAIT: StdDuration = StdDuration::from_secs(5);
 /// What claiming a slot hands out. New kinds of reward are new variants.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum Reward {
+pub(in crate::api::v1) enum Reward {
 	/// Owned for good. A grouped cosmetic grants its whole group.
 	Cosmetic { cosmetic_id: i32 },
 	/// A single-use coupon generated for each player who claims it.
@@ -62,7 +62,7 @@ pub(super) enum Reward {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub(super) struct CouponReward {
+pub(in crate::api::v1) struct CouponReward {
 	/// Shown to the player and on the coupon list.
 	name: String,
 	/// Start of every generated code, e.g. `XMAS` for `XMAS-7KQ2M9TA`.
@@ -92,7 +92,7 @@ pub(super) struct CouponReward {
 /// What a player received from a claim, kept so they can see it again.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum Granted {
+pub(in crate::api::v1) enum Granted {
 	/// The whole group when the cosmetic belongs to one, emotes listed apart.
 	Cosmetic {
 		cosmetic_ids: Vec<i32>,
@@ -136,7 +136,7 @@ impl CouponReward {
 	}
 }
 
-pub(super) async fn validate(
+pub(in crate::api::v1) async fn validate(
 	db: &impl ConnectionTrait,
 	rewards: impl IntoIterator<Item = &Reward>,
 ) -> Result<(), EventError> {
@@ -182,7 +182,7 @@ pub(super) async fn validate(
 }
 
 /// Hands `reward` to `player` inside `txn`. Call [`deliver`] once it commits.
-pub(super) async fn grant(
+pub(in crate::api::v1) async fn grant(
 	txn: &DatabaseTransaction,
 	player: &user::Model,
 	reward: &Reward,
@@ -236,7 +236,7 @@ pub(super) async fn grant(
 
 /// What has to happen outside the database once a grant commits. Failures are
 /// logged rather than returned: the claim already stands.
-pub(super) async fn deliver(
+pub(in crate::api::v1) async fn deliver(
 	state: &ApiState,
 	player_uuid: Uuid,
 	reward: &Reward,

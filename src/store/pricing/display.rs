@@ -106,9 +106,6 @@ pub(crate) async fn bundle_sales(
 			collection: row.collection,
 			bundle_id: Some(row.id),
 			coupons_disabled: coupons_disabled(settings, Key::from(*row)),
-			discounts_disabled: settings
-				.get(&Key::from(*row))
-				.is_some_and(|info| info.subscription_months.is_some()),
 			..Default::default()
 		})
 		.collect();

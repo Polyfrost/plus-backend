@@ -3,6 +3,7 @@ mod expiry;
 mod grant;
 mod refund;
 mod resolve;
+mod trials;
 mod webhook;
 
 use aide::axum::{ApiRouter, routing::post_with};

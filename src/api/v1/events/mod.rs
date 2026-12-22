@@ -6,7 +6,7 @@ mod gift_code_revoke;
 mod gift_codes;
 mod kinds;
 mod requirements;
-mod rewards;
+pub(super) mod rewards;
 
 pub(in crate::api) use gift_code_export::SKIPPED_HEADER as GIFT_CODES_SKIPPED_HEADER;
 pub(in crate::api) use gift_code_groups::resume_gift_code_generation;

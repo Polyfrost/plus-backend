@@ -23,7 +23,10 @@ use tower_http::set_header::SetResponseHeaderLayer;
 pub(in crate::api) use self::{
 	payload::MAX_UNCOMPRESSED_BYTES, storage::SyncStorage, sweeper::spawn_sync_sweeper,
 };
-use crate::api::{ApiState, settings::ClusterSharing, v0::account::AuthenticatedPlayer};
+use crate::{
+	api::{ApiState, settings::ClusterSharing, v0::account::AuthenticatedPlayer},
+	store::subscriptions,
+};
 
 const MAX_NAME_CHARS: usize = 64;
 const MAX_DEVICE_CHARS: usize = 64;
@@ -42,8 +45,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/limits",
 			get_with(self::limits, |op| {
 				op.id("getSyncLimits")
-					.summary("Get the current sync and share limits")
-					.description("Staff can change these at any time.")
+					.summary("Get the caller's sync and share limits")
+					.description(
+						"Staff can change these at any time. Subscribers get higher \
+						 quotas while subscribed.",
+					)
 					.tag("oneclient")
 			}),
 		)
@@ -55,9 +61,14 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 
 async fn limits(
 	State(state): State<ApiState>,
-	_player: AuthenticatedPlayer,
-) -> Json<ClusterSharing> {
-	Json(state.settings.get().cluster_sharing.clone())
+	AuthenticatedPlayer(player): AuthenticatedPlayer,
+) -> Result<Json<ClusterSharing>, SyncError> {
+	Ok(Json(limits_of(&state, player.id).await?))
+}
+
+async fn limits_of(state: &ApiState, player_id: i32) -> Result<ClusterSharing, DbErr> {
+	let subscribed = subscriptions::is_subscriber(&state.database, player_id).await?;
+	Ok(state.settings.get().sharing_limits(subscribed))
 }
 
 #[derive(thiserror::Error, Debug, OperationIo)]

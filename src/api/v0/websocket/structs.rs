@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize, ser::SerializeStruct as _};
 use uuid::Uuid;
 
 use crate::api::{
+	badges::RoleBadge,
 	state::{Activity, ActivityKind, CustomStatus},
 	support::{
 		SupportPacketMessage, SupportPacketNotice, SupportPacketRequest, SupportPacketTestBuild,
@@ -482,6 +483,9 @@ pub enum ClientBoundPacket {
 		/// The subset of subscribed players to render a "uses PolyPlus" indicator for:
 		/// those running PolyPlus in game, plus those appearing offline whether connected or not.
 		badges: Vec<Uuid>,
+		/// The role icon beside each player's name, for those with one.
+		#[serde(default)]
+		role_badges: HashMap<Uuid, RoleBadge>,
 		rejected: Vec<Uuid>,
 		request_id: Option<u64>,
 		server_received_time: i64,
@@ -588,6 +592,13 @@ pub enum ClientBoundPacket {
 	},
 	CatalogUpdated {
 		version: i64,
+	},
+	/// The recipient's Premium membership changed: joined, renewed, started
+	/// a trial, or lost it to a refund. Lapsing at `until` is not announced.
+	PremiumUpdated {
+		member: bool,
+		/// When the perks end unless renewed; null when not a member.
+		until: Option<DateTime<Utc>>,
 	},
 	FriendRequestReceived {
 		request_id: i32,
@@ -847,6 +858,7 @@ impl ServerBoundPacket {
 mod tests {
 	use std::collections::{BTreeMap, HashMap};
 
+	use chrono::DateTime;
 	use entities::sea_orm_active_enums::{BodySlot, PlayerStatus};
 	use serde_json::{Value, json};
 	use uuid::Uuid;
@@ -912,6 +924,7 @@ mod tests {
 			pet_interactions_friends: HashMap::new(),
 			users: Vec::new(),
 			badges: Vec::new(),
+			role_badges: HashMap::new(),
 			rejected: Vec::new(),
 			request_id: None,
 			server_received_time: 1_700_000_000_100,
@@ -1242,6 +1255,13 @@ mod tests {
 			(
 				ClientBoundPacket::CatalogUpdated { version: 1_762_790_400_000 },
 				json!({ "type": "CatalogUpdated", "version": 1_762_790_400_000_i64 }),
+			),
+			(
+				ClientBoundPacket::PremiumUpdated {
+					member: true,
+					until: DateTime::from_timestamp(1_800_000_000, 0),
+				},
+				json!({ "type": "PremiumUpdated", "member": true, "until": "2027-01-15T08:00:00Z" }),
 			),
 			(
 				ClientBoundPacket::PlayerCosmeticEquipped {

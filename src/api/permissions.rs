@@ -326,6 +326,7 @@ mod tests {
 
 	fn role(position: i32, permissions: u64) -> entities::role::Model {
 		entities::role::Model {
+			badge_asset_id: None,
 			id: position,
 			name: format!("r{position}"),
 			color: None,
