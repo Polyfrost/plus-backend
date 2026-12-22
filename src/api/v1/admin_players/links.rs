@@ -98,7 +98,7 @@ pub(super) async fn link(
 		}
 		_ => error.into(),
 	})?;
-	grant_link_unlocks(&state, provider, &[player.id]).await?;
+	grant_link_unlocks(&state, Some(provider), &[player.id]).await?;
 
 	Ok(StatusCode::NO_CONTENT)
 }

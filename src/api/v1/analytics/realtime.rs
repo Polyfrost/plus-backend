@@ -10,7 +10,9 @@ pub(super) fn realtime_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Websocket connections held open right now, split into `game` (the token \
 			 was issued to a client that reported mod and platform details at login) \
-			 and `other`.\n\nThis is counted in memory per process, so it starts from \
+			 and `other`. `players` counts the players in game, each once, as \
+			 `peak_concurrent` does elsewhere.\n\nThis is counted in memory per \
+			 process, so it starts from \
 			 zero on restart and only covers the instance that answered the request.",
 		)
 		.tag("analytics")
