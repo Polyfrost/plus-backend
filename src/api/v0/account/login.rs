@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use aide::{
 	OperationIo,
@@ -22,11 +22,15 @@ use uuid::Uuid;
 
 use super::{AuthTime, AuthenticatedPlayer, TokenAccess, mint_token};
 use crate::{
-	api::{ApiState, buyer::ClientCountry},
+	api::{
+		ApiState,
+		buyer::ClientCountry,
+		rate_limit::{ClientAddress, address_hash},
+	},
 	database::{
 		ClientInfo, DatabaseUserExt, record_client_day, record_client_info,
 		record_daily_login, record_first_login, record_monthly_active_login,
-		record_player_geo,
+		record_player_address, record_player_geo,
 	},
 };
 
@@ -180,6 +184,7 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 async fn endpoint(
 	State(state): State<ApiState>,
 	ClientCountry(country): ClientCountry,
+	ClientAddress(address): ClientAddress,
 	Query(query): Query<LoginQuery>,
 ) -> Result<Json<LoginResponse>, LoginError> {
 	let checking = MOJANG_CHECKS.acquire().await;
@@ -223,7 +228,7 @@ async fn endpoint(
 			.await?;
 	}
 
-	let token = sign_in(&state, &player, query.client, country, Utc::now()).await?;
+	let token = sign_in(&state, &player, query.client, country, address, Utc::now()).await?;
 
 	#[cfg(debug_assertions)]
 	tracing::debug!(%token, %player.id, "authenticated player");
@@ -237,13 +242,14 @@ async fn refresh_endpoint(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 	AuthTime(authenticated_at): AuthTime,
 	ClientCountry(country): ClientCountry,
+	ClientAddress(address): ClientAddress,
 	Query(client): Query<ClientQuery>,
 ) -> Result<Json<LoginResponse>, LoginError> {
 	if Utc::now() - authenticated_at > REFRESH_WINDOW {
 		return Err(LoginError::RefreshExpired);
 	}
 
-	let token = sign_in(&state, &player, client, country, authenticated_at).await?;
+	let token = sign_in(&state, &player, client, country, address, authenticated_at).await?;
 
 	Ok(Json(LoginResponse { token }))
 }
@@ -254,6 +260,7 @@ async fn sign_in(
 	player: &user::Model,
 	client: ClientQuery,
 	country: Option<String>,
+	address: Option<IpAddr>,
 	authenticated_at: DateTime<Utc>,
 ) -> Result<String, LoginError> {
 	record_first_login(&state.database, player).await?;
@@ -277,7 +284,14 @@ async fn sign_in(
 		TokenAccess::Player,
 		Some(authenticated_at),
 	)?;
-	tokio::spawn(record_login(state.database.clone(), player.id, client_info, country));
+	let ip_hash = address.map(|ip| address_hash(&state.link_hash_salt, ip));
+	tokio::spawn(record_login(
+		state.database.clone(),
+		player.id,
+		client_info,
+		country,
+		ip_hash,
+	));
 
 	Ok(token)
 }
@@ -287,6 +301,7 @@ async fn record_login(
 	player_id: i32,
 	client: ClientInfo,
 	country: Option<String>,
+	ip_hash: Option<String>,
 ) {
 	let Ok(_permit) = LOGIN_WRITES.acquire().await else {
 		return;
@@ -297,6 +312,10 @@ async fn record_login(
 		record_daily_login(&db, player_id).await,
 		record_client_day(&db, player_id, &client, country.as_deref()).await,
 		record_client_info(&db, player_id, client).await,
+		match ip_hash {
+			Some(hash) => record_player_address(&db, player_id, hash).await,
+			None => Ok(()),
+		},
 		match country {
 			Some(country) => record_player_geo(&db, player_id, &country).await,
 			None => Ok(()),
