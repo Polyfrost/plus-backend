@@ -176,6 +176,7 @@ mod tests {
 				"status",
 				"joined_within_days",
 				"discord_linked",
+				"cosmetic_id",
 				"sort",
 				"page",
 				"nb"

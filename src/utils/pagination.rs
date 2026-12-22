@@ -181,6 +181,24 @@ where
 	})
 }
 
+/// [`fetch_page`] for a total that is cheaper to count another way.
+pub(crate) async fn fetch_counted_page<'db, C, S>(
+	select: S,
+	db: &'db C,
+	query: PageQuery,
+	total_items: u64,
+) -> Result<NumberedPage<<S::Selector as SelectorTrait>::Item>, DbErr>
+where
+	C: ConnectionTrait,
+	S: PaginatorTrait<'db, C>,
+{
+	Ok(NumberedPage {
+		items: select.paginate(db, query.size()).fetch_page(query.index()).await?,
+		total_items,
+		total_pages: total_items.div_ceil(query.size()),
+	})
+}
+
 /// One page of rows already in memory.
 pub(crate) fn page_of<T>(items: Vec<T>, query: PageQuery) -> NumberedPage<T> {
 	let size = query.size();
