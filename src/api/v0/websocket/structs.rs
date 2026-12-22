@@ -55,6 +55,8 @@ pub enum WebsocketError {
 	CustomColorsNotAllowed(i32),
 	#[error("Invalid colours: {0}")]
 	InvalidColors(&'static str),
+	#[error("Invalid height: {0}")]
+	InvalidHeight(&'static str),
 	#[error("Too many players in one request (max {limit})")]
 	TooManyPlayersInRequest { limit: usize },
 	#[error("Invalid party state: {0}")]
@@ -159,7 +161,8 @@ impl WebsocketError {
 			| Self::InvalidPlayTogether(_)
 			| Self::InvalidEmoteAnchor
 			| Self::InvalidSharedEmote(_)
-			| Self::InvalidColors(_) => Self::ERROR_CODES[2],
+			| Self::InvalidColors(_)
+			| Self::InvalidHeight(_) => Self::ERROR_CODES[2],
 			Self::UnownedCosmetic(_)
 			| Self::UnownedEmote(_)
 			| Self::CustomColorsNotAllowed(_) => Self::ERROR_CODES[3],
@@ -246,6 +249,13 @@ pub enum ServerBoundPacket {
 		colors: Option<SlotColors>,
 		#[serde(default = "active_by_default")]
 		active: bool,
+		#[serde(default)]
+		request_id: Option<u64>,
+	},
+	/// `height` is in 1/64ths of a block, null going back to the designed height.
+	SetCosmeticHeight {
+		cosmetic_id: i32,
+		height: Option<i16>,
 		#[serde(default)]
 		request_id: Option<u64>,
 	},
@@ -474,6 +484,11 @@ pub enum ClientBoundPacket {
 		saved_colors: Option<HashMap<i32, SlotColors>>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		saved_colors_active: Option<Vec<i32>>,
+		/// Worn cosmetics moved off their designed height, in 1/64ths of a block.
+		heights: HashMap<Uuid, HashMap<i32, i16>>,
+		/// The requester's own heights, worn or not.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		saved_heights: Option<HashMap<i32, i16>>,
 		bonuses: HashMap<Uuid, Vec<BonusRef>>,
 		#[serde(default)]
 		pet_interactions_off: Vec<Uuid>,
@@ -512,6 +527,17 @@ pub enum ClientBoundPacket {
 		player: Uuid,
 		cosmetic_id: i32,
 		colors: Option<SlotColors>,
+	},
+	/// The height now shared by all of `cosmetic_ids`.
+	PlayerHeightChanged {
+		player: Uuid,
+		cosmetic_ids: Vec<i32>,
+		height: Option<i16>,
+	},
+	CosmeticHeightSaved {
+		request_id: u64,
+		cosmetic_id: i32,
+		height: Option<i16>,
 	},
 	ParticleColorSaved {
 		request_id: u64,
@@ -848,6 +874,7 @@ impl ServerBoundPacket {
 			| Self::PlayEmote { request_id, .. }
 			| Self::SetParticleColor { request_id, .. }
 			| Self::SetCosmeticColors { request_id, .. }
+			| Self::SetCosmeticHeight { request_id, .. }
 			| Self::SharedEmoteRequest { request_id, .. } => *request_id,
 			_ => None,
 		}
@@ -919,6 +946,8 @@ mod tests {
 			colors: HashMap::new(),
 			saved_colors: None,
 			saved_colors_active: None,
+			heights: HashMap::new(),
+			saved_heights: None,
 			bonuses: HashMap::new(),
 			pet_interactions_off: Vec::new(),
 			pet_interactions_friends: HashMap::new(),
@@ -1190,6 +1219,9 @@ mod tests {
 		let saved = parse(r#"{"type":"SetCosmeticColors","cosmetic_id":5,"colors":{"fur":1},"active":false,"request_id":11}"#);
 		assert_eq!(saved.request_id(), Some(11));
 		assert!(matches!(saved, P::SetCosmeticColors { cosmetic_id: 5, ref colors, active: false, .. } if fur(colors) == Some(1)));
+		let height = parse(r#"{"type":"SetCosmeticHeight","cosmetic_id":5,"height":-12,"request_id":13}"#);
+		assert_eq!(height.request_id(), Some(13));
+		assert!(matches!(height, P::SetCosmeticHeight { cosmetic_id: 5, height: Some(-12), .. }));
 		let particle = parse(r#"{"type":"SetParticleColor","color":-48060}"#);
 		assert!(matches!(particle, P::SetParticleColor { color: Some(-48060), request_id: None }));
 		let particle = parse(r#"{"type":"SetParticleColor","color":null,"request_id":12}"#);
@@ -1284,6 +1316,10 @@ mod tests {
 				json!({ "type": "CosmeticColorsSaved", "request_id": 11, "cosmetic_id": 5, "colors": { "fur": 0x12_3456 }, "active": false }),
 			),
 			(
+				ClientBoundPacket::PlayerHeightChanged { player: a, cosmetic_ids: vec![7, 8], height: Some(-4) },
+				json!({ "type": "PlayerHeightChanged", "player": a_s, "cosmetic_ids": [7, 8], "height": -4 }),
+			),
+			(
 				ClientBoundPacket::ParticleColorSaved { request_id: 12, color: None },
 				json!({ "type": "ParticleColorSaved", "request_id": 12, "color": null }),
 			),
@@ -1374,6 +1410,7 @@ mod tests {
 	fn new_errors_have_known_codes() {
 		for (error, code) in [
 			(WebsocketError::InvalidColors("x"), "bad_request"),
+			(WebsocketError::InvalidHeight("x"), "bad_request"),
 			(WebsocketError::CustomColorsNotAllowed(1), "not_owned"),
 			(WebsocketError::InvalidEmoteAnchor, "bad_request"),
 			(WebsocketError::SharedEmotePending, "shared_emote_pending"),

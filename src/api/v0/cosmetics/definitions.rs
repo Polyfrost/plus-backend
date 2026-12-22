@@ -294,7 +294,7 @@ mod tests {
 		let group = |id, enabled| {
 			let name = format!("Group {id}");
 			let (created_at, updated_at) = (Default::default(), Default::default());
-			let model = cosmetic_group::Model { id, r#type: CosmeticType::Cape, name, enabled, created_at, updated_at };
+			let model = cosmetic_group::Model { id, r#type: CosmeticType::Cape, name, enabled, created_at, updated_at, height_min: None, height_max: None };
 			(id, (model, vec![BodySlot::Cape]))
 		};
 		HashMap::from([group(1, true), group(2, false)])

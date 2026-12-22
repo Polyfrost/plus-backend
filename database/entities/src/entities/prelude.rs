@@ -95,6 +95,7 @@ pub use super::player_address::Entity as PlayerAddress;
 pub use super::player_client_daily::Entity as PlayerClientDaily;
 pub use super::player_client_info::Entity as PlayerClientInfo;
 pub use super::player_cosmetic_colors::Entity as PlayerCosmeticColors;
+pub use super::player_cosmetic_height::Entity as PlayerCosmeticHeight;
 pub use super::player_custom_status::Entity as PlayerCustomStatus;
 pub use super::player_device::Entity as PlayerDevice;
 pub use super::player_encounters::Entity as PlayerEncounters;

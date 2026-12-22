@@ -1127,6 +1127,7 @@ mod tests {
 				r#type: CosmeticType::Nameplate,
 				name: "Pride".to_string(),
 				allowed_slots: vec![BodySlot::Nameplate],
+				height_range: None,
 				variants: Vec::new(),
 			};
 			serde_json::to_value(CreateResponse { cosmetic, warnings, analysis }).unwrap()

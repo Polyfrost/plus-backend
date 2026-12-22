@@ -12,7 +12,8 @@ use entities::{
 	oauth_grants, oauth_requests, oneclient_share_collaborator, oneclient_sync_garbage,
 	oneclient_sync_record, oneclient_sync_upload, ownership_grant, parties, party_invites,
 	party_members, perf_player_day, perf_profile, perf_report, play_session,
-	player_address, player_client_daily, player_client_info, player_device, player_cosmetic_colors, player_custom_status,
+	player_address, player_client_daily, player_client_info, player_device, player_cosmetic_colors, player_cosmetic_height,
+	player_custom_status,
 	player_encounters, player_equipped_cosmetic, player_geo, player_last_seen, player_mod,
 	player_outfit, player_owned_cosmetic, player_pet_preferences, player_profiles,
 	player_set_discovery, player_skin, prelude::*, premium_reward_grant, relationship_requests, relationships,
@@ -381,6 +382,7 @@ async fn delete_rows(txn: &DatabaseTransaction, id: i32) -> Result<(), DbErr> {
 	purge::<SpecialChatCooldowns>(txn, either(special_chat_cooldowns::Column::SenderId, special_chat_cooldowns::Column::TargetId, id)).await?;
 	purge::<PlayerEquippedCosmetic>(txn, player_equipped_cosmetic::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerCosmeticColors>(txn, player_cosmetic_colors::Column::PlayerId.eq(id)).await?;
+	purge::<PlayerCosmeticHeight>(txn, player_cosmetic_height::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerOutfit>(txn, player_outfit::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerSkin>(txn, player_skin::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerOwnedCosmetic>(txn, player_owned_cosmetic::Column::PlayerId.eq(id)).await?;
@@ -510,6 +512,7 @@ mod tests {
 		("player_client_daily", "PlayerId"),
 		("player_client_info", "PlayerId"),
 		("player_cosmetic_colors", "PlayerId"),
+		("player_cosmetic_height", "PlayerId"),
 		("player_custom_status", "UserId"),
 		("player_device", "PlayerId"),
 		("player_encounters", "OtherId"),
