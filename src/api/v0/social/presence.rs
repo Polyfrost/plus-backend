@@ -213,7 +213,7 @@ pub(crate) fn forget_friends(state: &ApiState, players: &[Uuid]) {
 }
 
 /// Friends without a block either way.
-async fn load_friends(
+pub(crate) async fn load_friends(
 	db: &impl ConnectionTrait,
 	player: Uuid,
 ) -> Result<HashSet<Uuid>, DbErr> {

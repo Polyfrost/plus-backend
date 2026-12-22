@@ -43,7 +43,7 @@ use crate::{
 					BundleLimitError, BundleLimits, CREATE_BODY_LIMIT, MAX_COVER_BYTES,
 					check_download, prepare_bundle_off_thread,
 				},
-				group_cosmetics,
+				group_cosmetics, is_link_unlock,
 				nameplate::{
 					EngineIssue, NameplateBundle, NameplateBundleError,
 					StoredBundleError, stored_bundle, validate_upload,
@@ -661,15 +661,16 @@ async fn endpoint(
 		None => None,
 	};
 
-	let unlock_link = match &group {
+	let unlocked_sibling = match &group {
 		Some(group) => Cosmetic::find()
 			.filter(cosmetic::Column::GroupId.eq(group.id))
-			.filter(cosmetic::Column::UnlockLink.is_not_null())
+			.filter(is_link_unlock())
 			.one(&state.database)
-			.await?
-			.and_then(|sibling| sibling.unlock_link),
+			.await?,
 		None => None,
 	};
+	let unlock_link = unlocked_sibling.as_ref().and_then(|sibling| sibling.unlock_link);
+	let unlock_any_link = unlocked_sibling.is_some_and(|sibling| sibling.unlock_any_link);
 
 	let (store_product_id, price_value) = match sibling {
 		Some(sibling) => (sibling.store_product_id, sibling.base_price),
@@ -702,6 +703,7 @@ async fn endpoint(
 		collection: Set(collection),
 		description: Set(description),
 		unlock_link: Set(unlock_link),
+		unlock_any_link: Set(unlock_any_link),
 		..Default::default()
 	}
 	.insert(&txn)
@@ -767,8 +769,9 @@ async fn endpoint(
 	}
 
 	// After the slots, so granted players can equip it right away.
-	if let Some(provider) = unlock_link
-		&& let Err(error) = backfill_link_unlocks(&state, provider).await
+	if (unlock_any_link || unlock_link.is_some())
+		&& let Err(error) =
+			backfill_link_unlocks(&state, unlock_link.filter(|_| !unlock_any_link)).await
 	{
 		tracing::warn!("Unable to grant new variant to linked players: {error}");
 	}

@@ -98,6 +98,13 @@ pub(in crate::api) use self::{
 		on_connection_opened
 	},
 	releases::spawn_release_checks,
+	staff::privacy::{
+		Deleted as SupportDeleted,
+		Removed as SupportRemoved,
+		Subject as SupportSubject,
+		finish as finish_support_erasure,
+		remove as remove_support_data
+	},
 	stream::{Ack as SupportBridgeAck, ServiceEvent as SupportBridgeEvent},
 	sweepers::spawn_support_sweepers,
 	test_builds::spawn_test_build_sender,

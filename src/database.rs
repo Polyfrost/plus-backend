@@ -20,6 +20,22 @@ use uuid::Uuid;
 
 use crate::{paynow::models::Order, utils::time::current_utc_month};
 
+/// Stands in for erased players as message authors; no Minecraft account has it.
+pub(crate) const DELETED_USER: Uuid = Uuid::nil();
+pub(crate) const DELETED_USER_NAME: &str = "Deleted User";
+
+/// The UUID to show as a message's author.
+pub(crate) fn author_uuid(user: &user::Model) -> Uuid {
+	shown_uuid(user.minecraft_uuid, user.erased_at)
+}
+
+pub(crate) fn shown_uuid(
+	minecraft_uuid: Uuid,
+	erased_at: Option<DateTimeWithTimeZone>,
+) -> Uuid {
+	if erased_at.is_some() { DELETED_USER } else { minecraft_uuid }
+}
+
 pub(crate) trait DatabaseUserExt {
 	/// Gets a [user::Model] given a specific Minecraft UUID, or else inserts a
 	/// new user into the database.

@@ -31,11 +31,23 @@ pub enum Relation {
 		on_update = "NoAction",
 		on_delete = "SetNull"
 	)]
-	SupportMacros
+	SupportMacros,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::UpdatedBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User
 }
 
 impl Related<super::support_macros::Entity> for Entity {
 	fn to() -> RelationDef { Relation::SupportMacros.def() }
+}
+
+impl Related<super::user::Entity> for Entity {
+	fn to() -> RelationDef { Relation::User.def() }
 }
 
 impl ActiveModelBehavior for ActiveModel {}

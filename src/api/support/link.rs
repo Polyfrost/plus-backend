@@ -537,7 +537,7 @@ pub(in crate::api) async fn link_discord(
 		attach_in_txn(&txn, &state.support_runtime, user, discord, source).await?;
 	txn.commit().await?;
 	// The link already stands, so a failed grant is only logged.
-	if let Err(error) = grant_link_unlocks(state, LinkProvider::Discord, &[user.id]).await {
+	if let Err(error) = grant_link_unlocks(state, Some(LinkProvider::Discord), &[user.id]).await {
 		tracing::warn!(%error, "couldn't grant cosmetics unlocked by linking Discord");
 	}
 	state.support_runtime.stream().wake();

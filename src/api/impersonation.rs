@@ -229,7 +229,11 @@ fn blocked(method: &Method, path: &str) -> bool {
 			is_write(method, path)
 		}
 		["account", "links", ..] => true,
-		["account", "refresh" | "link-puid" | "delete" | "deletion", ..]
+		[
+			"account",
+			"refresh" | "link-puid" | "delete" | "deletion" | "deletion-request",
+			..
+		]
 		| ["checkout", ..]
 		| ["gift-codes", "redeem"]
 		| ["subscriptions", _, "manage"]
@@ -258,6 +262,26 @@ pub(crate) fn refusal(mode: ImpersonationMode, method: &Method, path: &str) -> O
 		ImpersonationMode::Full => {
 			matches!(segments(path).as_slice(), ["account", "status" | "custom-status"])
 				.then_some(Refusal::Hidden)
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use axum::http::Method;
+	use entities::sea_orm_active_enums::ImpersonationMode;
+
+	use super::{Refusal, refusal};
+
+	#[test]
+	fn deletion_requests_are_blocked_in_every_mode() {
+		for mode in [ImpersonationMode::ReadOnly, ImpersonationMode::Full] {
+			for method in [Method::GET, Method::POST, Method::DELETE] {
+				assert!(matches!(
+					refusal(mode, &method, "/account/deletion-request"),
+					Some(Refusal::Blocked)
+				));
+			}
 		}
 	}
 }

@@ -21,9 +21,9 @@ use entities::{
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-	FromQueryResult, Order, QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement,
-	TransactionTrait,
+	ActiveModelTrait, ActiveValue, ColumnTrait, Condition, ConnectionTrait, DbErr,
+	EntityTrait, FromQueryResult, Order, QueryFilter, QueryOrder, QuerySelect, Select, Set,
+	Statement, TransactionTrait,
 	sea_query::{Expr, Func, SelectStatement, SimpleExpr, extension::postgres::PgFunc},
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,7 @@ use crate::{
 			social::{are_friends, group_adds_refused, is_blocked_either_way},
 		},
 	},
+	database::shown_uuid,
 	utils::pagination::{Cursor, CursorPage, CursorQuery, Page, split_page},
 };
 
@@ -75,8 +76,10 @@ pub struct CreatedGroup {
 	refused: Vec<RefusedAdd>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 struct GroupFilter {
+	/// Only Special Chat groups, or only everything else.
+	special: Option<bool>,
 	/// Only Special Chat groups that are (or aren't) awaiting a staff reply.
 	awaiting_reply: Option<bool>,
 }
@@ -214,6 +217,7 @@ struct Member {
 	muted_until: Option<DateTime<FixedOffset>>,
 	minecraft_uuid: Uuid,
 	blacklisted: bool,
+	erased_at: Option<DateTime<FixedOffset>>,
 }
 
 async fn members_of(
@@ -228,7 +232,11 @@ async fn members_of(
 			group_members::Column::AddedBy,
 			group_members::Column::MutedUntil,
 		])
-		.columns([user::Column::MinecraftUuid, user::Column::Blacklisted])
+		.columns([
+			user::Column::MinecraftUuid,
+			user::Column::Blacklisted,
+			user::Column::ErasedAt,
+		])
 		.inner_join(User)
 		.filter(group_members::Column::GroupId.into_expr().eq(PgFunc::any(group_ids)))
 		.order_by_asc(group_members::Column::UserId)
@@ -305,7 +313,9 @@ async fn summarize_all(
 	let mut uuids = members
 		.values()
 		.flatten()
-		.map(|member| (member.user_id, member.minecraft_uuid))
+		.map(|member| {
+			(member.user_id, shown_uuid(member.minecraft_uuid, member.erased_at))
+		})
 		.collect::<HashMap<_, _>>();
 	// Owners, adders and senders may have left the group since.
 	let gone = groups
@@ -325,11 +335,17 @@ async fn summarize_all(
 		uuids.extend(
 			User::find()
 				.select_only()
-				.columns([user::Column::Id, user::Column::MinecraftUuid])
+				.columns([
+					user::Column::Id,
+					user::Column::MinecraftUuid,
+					user::Column::ErasedAt,
+				])
 				.filter(user::Column::Id.into_expr().eq(PgFunc::any(gone)))
-				.into_tuple::<(i32, Uuid)>()
+				.into_tuple::<(i32, Uuid, Option<DateTime<FixedOffset>>)>()
 				.all(db)
-				.await?,
+				.await?
+				.into_iter()
+				.map(|(id, uuid, erased_at)| (id, shown_uuid(uuid, erased_at))),
 		);
 	}
 
@@ -370,7 +386,10 @@ async fn summarize_all(
 						.iter()
 						.filter(|member| member.user_id != viewer_id)
 						.all(|member| member.blacklisted),
-				members: members.iter().map(|member| member.minecraft_uuid).collect(),
+				members: members
+					.iter()
+					.map(|member| shown_uuid(member.minecraft_uuid, member.erased_at))
+					.collect(),
 				name: display_name(&group.kind, group.name),
 				kind: group.kind,
 				last_message,
@@ -636,7 +655,7 @@ async fn list(
 	ChatPlayer { player, .. }: ChatPlayer,
 ) -> Result<Json<Vec<GroupSummary>>, GroupError> {
 	Ok(Json(
-		load(&state, player.id, Page::first(V0_LIST_CAP), None)
+		load(&state, player.id, Page::first(V0_LIST_CAP), GroupFilter::default())
 			.await?
 			.items,
 	))
@@ -649,9 +668,7 @@ async fn list_paged(
 	Query(query): Query<CursorQuery>,
 	Query(filter): Query<GroupFilter>,
 ) -> Result<Json<CursorPage<GroupSummary>>, GroupError> {
-	Ok(Json(
-		load(&state, player.id, query.into(), filter.awaiting_reply).await?,
-	))
+	Ok(Json(load(&state, player.id, query.into(), filter).await?))
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -669,7 +686,7 @@ async fn load(
 	state: &ApiState,
 	player_id: i32,
 	page: Page,
-	awaiting_reply: Option<bool>,
+	filter: GroupFilter,
 ) -> Result<CursorPage<GroupSummary>, GroupError> {
 	let newest_message = SelectStatement::new()
 		.expr(Func::max(Expr::col((
@@ -699,7 +716,18 @@ async fn load(
 		.order_by(activity.clone(), Order::Desc)
 		.order_by(group_id.clone(), Order::Desc)
 		.limit(page.fetch_limit());
-	if let Some(awaiting_reply) = awaiting_reply {
+	let is_special = Condition::all()
+		.add(groups::Column::Kind.eq(GroupKind::Group))
+		.add(groups::Column::OwnerId.is_null())
+		.add(groups::Column::Name.is_null());
+	if let Some(special) = filter.special {
+		select = select.filter(if special {
+			is_special.clone()
+		} else {
+			is_special.clone().not()
+		});
+	}
+	if let Some(awaiting_reply) = filter.awaiting_reply {
 		let staff_ids = User::find()
 			.filter(user::Column::MinecraftUuid.is_in(state.special_chat_targets.clone()))
 			.all(&state.database)
@@ -728,9 +756,7 @@ async fn load(
 			Box::new(newest_sender.into_sub_query_statement()),
 		));
 		select = select
-			.filter(groups::Column::Kind.eq(GroupKind::Group))
-			.filter(groups::Column::OwnerId.is_null())
-			.filter(groups::Column::Name.is_null())
+			.filter(is_special)
 			.filter(newest_sender.clone().is_not_null())
 			.filter(if awaiting_reply {
 				newest_sender.is_not_in(staff_ids)

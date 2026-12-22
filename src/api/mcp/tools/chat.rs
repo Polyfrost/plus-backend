@@ -154,7 +154,7 @@ mod tests {
 		chat("listDelegations", &[], false, false, SELF),
 		chat(
 			"listGroupsPaged",
-			&["cursor", "limit", "awaiting_reply"],
+			&["cursor", "limit", "special", "awaiting_reply"],
 			false,
 			false,
 			BOTH

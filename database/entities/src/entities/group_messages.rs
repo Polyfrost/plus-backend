@@ -48,6 +48,14 @@ pub enum Relation {
 		on_delete = "SetNull"
 	)]
 	SessionInvites,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::SentById",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User2,
 }
 
 impl Related<super::groups::Entity> for Entity {

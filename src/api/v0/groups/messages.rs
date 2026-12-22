@@ -43,6 +43,7 @@ use crate::api::{
 	v0::social::{are_friends, is_blocked_either_way},
 	v0::websocket::{send_to_owner, structs::ClientBoundPacket},
 };
+use crate::database::author_uuid;
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SessionInviteInfo {
@@ -330,7 +331,7 @@ async fn load_history(
 		.all(&state.database)
 		.await?
 		.into_iter()
-		.map(|user| (user.id, user.minecraft_uuid))
+		.map(|user| (user.id, author_uuid(&user)))
 		.collect::<HashMap<_, _>>();
 
 	let staff_ids = rows
@@ -350,7 +351,7 @@ async fn load_history(
 				(
 					user.id,
 					SentBy {
-						id: user.minecraft_uuid,
+						id: author_uuid(&user),
 						username: user.username,
 					},
 				)

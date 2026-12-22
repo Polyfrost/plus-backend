@@ -30,6 +30,7 @@ pub(super) use oneclient::{MAX_UNCOMPRESSED_BYTES, SyncStorage, spawn_sync_sweep
 pub(super) use events::{
 	GIFT_CODES_SKIPPED_HEADER, resume_gift_code_generation, spawn_gift_code_revoke_sweeper,
 };
+pub(super) use admin_players::spawn_erasure_sweeper;
 pub(super) use audit::index_actions;
 pub(super) use impact::{Impact, assess};
 pub(super) use paynow::spawn_expiry_sweeper;
