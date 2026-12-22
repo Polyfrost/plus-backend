@@ -27,11 +27,25 @@ pub enum Relation {
 		on_delete = "Cascade"
 	)]
 	Reports,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::SenderId",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User,
 }
 
 impl Related<super::reports::Entity> for Entity {
 	fn to() -> RelationDef {
 		Relation::Reports.def()
+	}
+}
+
+impl Related<super::user::Entity> for Entity {
+	fn to() -> RelationDef {
+		Relation::User.def()
 	}
 }
 

@@ -2,7 +2,7 @@ use entities::{
 	prelude::*, sea_orm_active_enums::TransactionProvider, transaction, transaction_line,
 };
 use sea_orm::{
-	ActiveModelTrait as _, ColumnTrait as _, Database, DatabaseConnection, DbErr,
+	ActiveModelTrait as _, ColumnTrait as _, Condition, Database, DatabaseConnection, DbErr,
 	EntityTrait, QueryFilter as _, Set, TransactionTrait as _, sea_query::Expr,
 };
 use tracing::{info, warn};
@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use crate::{
 	commands::BackfillOrdersArgs,
 	database::OrderCharge,
-	paynow::{PayNowClient, PayNowError},
+	paynow::{PayNowClient, PayNowError, models::Refund},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -37,7 +37,16 @@ pub(crate) async fn run(args: BackfillOrdersArgs) {
 		.filter(transaction::Column::Provider.eq(TransactionProvider::Paynow))
 		.filter(transaction::Column::ProviderTransactionId.is_not_null());
 	if !args.all {
-		query = query.filter(transaction::Column::CompletedAt.is_null());
+		query = query.filter(
+			Condition::any()
+				.add(transaction::Column::CompletedAt.is_null())
+				// Refunds once recorded without their amount.
+				.add(
+					transaction::Column::RefundedAt
+						.is_not_null()
+						.and(transaction::Column::RefundedMinor.eq(0)),
+				),
+		);
 	}
 	let transactions = query.all(&database).await.expect("Unable to read orders");
 
@@ -88,11 +97,19 @@ async fn backfill(
 	transaction: transaction::Model,
 ) -> Result<(), BackfillError> {
 	let order = client.order(order_id).await?;
+	let mut refunds = client.order_refunds(order_id).await?;
+	refunds.retain(Refund::is_completed);
 
 	let txn = database.begin().await?;
 
 	let mut update: transaction::ActiveModel = transaction.into();
 	OrderCharge::from(&order).apply(&mut update);
+	if let Some(refunded_at) =
+		refunds.iter().filter_map(|refund| refund.completed_at).max()
+	{
+		update.refunded_minor = Set(refunds.iter().map(|refund| refund.amount).sum());
+		update.refunded_at = Set(Some(refunded_at.fixed_offset()));
+	}
 	update.update(&txn).await?;
 
 	for line in &order.lines {

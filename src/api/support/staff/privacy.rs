@@ -9,6 +9,7 @@ use entities::{
 	support_agent_turns,
 	support_contacts,
 	support_deliveries,
+	support_issue_edits,
 	support_issues,
 	support_link_approvals,
 	support_messages,
@@ -155,10 +156,25 @@ fn discord_id(raw: Option<String>) -> SupportResult<Option<String>> {
 	Ok(Some(id))
 }
 
+/// A deletion whose records are gone, with its stored files and GitHub edits left to do.
+pub(in crate::api) struct Removed {
+	report: Deleted,
+	keys: Vec<String>,
+	edits: Vec<support_issue_edits::Model>
+}
+
 pub(in crate::api) async fn run(
 	state: &ApiState,
 	subject: Subject
 ) -> SupportResult<Deleted> {
+	let removed = remove(state, subject).await?;
+	finish(state, removed).await
+}
+
+pub(in crate::api) async fn remove(
+	state: &ApiState,
+	subject: Subject
+) -> SupportResult<Removed> {
 	let cipher = state.support_runtime.cipher()?;
 	let db = &state.database;
 	let discord = discord_id(subject.discord_user_id)?;
@@ -524,7 +540,6 @@ pub(in crate::api) async fn run(
 	}
 	queue_purges(&txn, &keys).await?;
 	txn.commit().await?;
-	report.files_pending = purge(state, &keys).await?;
 	for (repo, number) in &unlinked {
 		issue_sync::tracker_attach(repo, *number);
 	}
@@ -542,7 +557,23 @@ pub(in crate::api) async fn run(
 			})
 		});
 	}
+	Ok(Removed {
+		report,
+		keys,
+		edits
+	})
+}
 
+pub(in crate::api) async fn finish(
+	state: &ApiState,
+	removed: Removed
+) -> SupportResult<Deleted> {
+	let Removed {
+		mut report,
+		keys,
+		edits
+	} = removed;
+	report.files_pending = purge(state, &keys).await?;
 	for edit in edits {
 		let issue_id = edit.issue_id;
 		if issue_edits::attempt(state, edit).await? {

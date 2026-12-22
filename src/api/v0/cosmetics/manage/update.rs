@@ -82,6 +82,9 @@ struct UpdateRequest {
 	/// every variant for free. Setting it grants it to everyone already linked.
 	#[serde(default, deserialize_with = "serde_with::rust::double_option::deserialize")]
 	unlock_link: Option<Option<LinkProvider>>,
+	/// When set, whether linking any account unlocks every variant for free.
+	/// Turning it on grants it to everyone with a linked account.
+	unlock_any_link: Option<bool>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
@@ -94,8 +97,9 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 not set here: run a sale or a coupon from `/v1/admin/discounts`. \
 			 For a grouped cosmetic, name/enabled apply to \
 			 the group and price changes propagate to every variant. \
-			 `unlock_link` makes it free to anyone who links that account, \
-			 granted to already linked players right away. Admin password \
+			 `unlock_link` makes it free to anyone who links that account and \
+			 `unlock_any_link` to anyone who links any account, granted to \
+			 already linked players right away. Admin password \
 			 required.",
 		)
 		.tag("cosmetics")
@@ -246,6 +250,10 @@ async fn endpoint(
 			active.unlock_link = Set(unlock_link);
 			changed = true;
 		}
+		if let Some(unlock_any_link) = body.unlock_any_link {
+			active.unlock_any_link = Set(unlock_any_link);
+			changed = true;
+		}
 		if let Some(price) = &price_update {
 			active.store_product_id = Set(Some(price.store_product_id.clone()));
 			active.base_price = Set(Some(price.base_price));
@@ -322,8 +330,13 @@ async fn endpoint(
 		None if body.enabled == Some(true) => cosmetic.unlock_link,
 		None => None,
 	};
-	if let Some(provider) = unlock_link {
-		backfill_link_unlocks(&state, provider).await?;
+	let unlock_any_link = body
+		.unlock_any_link
+		.unwrap_or(body.enabled == Some(true) && cosmetic.unlock_any_link);
+	if unlock_any_link {
+		backfill_link_unlocks(&state, None).await?;
+	} else if unlock_link.is_some() {
+		backfill_link_unlocks(&state, unlock_link).await?;
 	}
 
 	Ok(StatusCode::NO_CONTENT)
