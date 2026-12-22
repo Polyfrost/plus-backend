@@ -34,6 +34,7 @@ pub struct Model {
 	#[sea_orm(column_type = "Text", nullable)]
 	pub variant_key: Option<String>,
 	pub unlock_link: Option<LinkProvider>,
+	pub unlock_any_link: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
