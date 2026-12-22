@@ -11,8 +11,6 @@ mod social_edits;
 mod subscriptions;
 mod summary;
 
-use std::collections::HashMap;
-
 use aide::{
 	OperationIo,
 	axum::{
@@ -26,10 +24,8 @@ use axum::{
 };
 use entities::{
 	prelude::*,
-	role,
 	transaction,
 	user,
-	user_role,
 };
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use uuid::Uuid;
@@ -44,7 +40,7 @@ pub(in crate::api) use erase::spawn_erasure_sweeper;
 use crate::api::{
 	ApiState,
 	admin_error_response,
-	permissions::{Caller, Require, may_manage_member, perm, roles_of},
+	permissions::{Caller, OUTRANKED, Require, outranks_all, perm},
 	support::SupportError,
 };
 
@@ -208,33 +204,11 @@ async fn check_rank(
 	caller: &Caller,
 	player_ids: &[i32],
 ) -> Result<(), AdminPlayerError> {
-	let (own_id, own_roles) = match caller {
-		Caller::Player(actor) => (Some(actor.id), Some(roles_of(db, actor.id).await?)),
-		Caller::Key { .. } => (None, None),
-	};
-	let mut roles: HashMap<i32, Vec<role::Model>> = HashMap::new();
-	for (held, role) in UserRole::find()
-		.filter(user_role::Column::UserId.is_in(player_ids.iter().copied()))
-		.find_also_related(Role)
-		.all(db)
-		.await?
-	{
-		roles.entry(held.user_id).or_default().extend(role);
-	}
-	let allowed = player_ids
-		.iter()
-		.filter(|id| Some(**id) != own_id)
-		.all(|id| outranks(own_roles.as_deref(), roles.get(id).map_or(&[], Vec::as_slice)));
-	if allowed {
+	if outranks_all(db, caller, player_ids).await? {
 		Ok(())
 	} else {
-		Err(AdminPlayerError::Forbidden("You can only edit players ranked below you"))
+		Err(AdminPlayerError::Forbidden(OUTRANKED))
 	}
-}
-
-/// API tokens (`None`) have no rank, so they only reach players without roles.
-fn outranks(actor: Option<&[role::Model]>, target: &[role::Model]) -> bool {
-	actor.map_or(target.is_empty(), |actor| may_manage_member(actor, target))
 }
 
 /// Purchases the player received or paid for.
@@ -246,36 +220,4 @@ fn purchases_of(player_id: i32) -> Condition {
 				.add(transaction::Column::PlayerId.eq(player_id))
 				.add(transaction::Column::Buyer.eq(player_id)),
 		)
-}
-
-#[cfg(test)]
-mod tests {
-	use chrono::Utc;
-	use entities::role;
-
-	use super::outranks;
-	use crate::api::permissions::perm;
-
-	fn role(position: i32, permissions: u64) -> role::Model {
-		role::Model {
-			id: position,
-			name: format!("r{position}"),
-			color: None,
-			position,
-			permissions: permissions.cast_signed(),
-			badge_asset_id: None,
-			created_at: Utc::now().fixed_offset(),
-		}
-	}
-
-	#[test]
-	fn edits_only_reach_players_ranked_below() {
-		let staff = [role(5, perm::MANAGE_PLAYERS)];
-		assert!(outranks(Some(&staff), &[]));
-		assert!(outranks(Some(&staff), &[role(4, 0)]));
-		assert!(!outranks(Some(&staff), &[role(5, 0)]));
-		assert!(!outranks(Some(&staff), &[role(1, perm::ADMINISTRATOR)]));
-		assert!(outranks(None, &[]));
-		assert!(!outranks(None, &[role(0, 0)]));
-	}
 }
