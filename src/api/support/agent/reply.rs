@@ -62,6 +62,7 @@ use crate::{
 			kb::{article_for_link, cutoff, is_fresh},
 			macros::{MacroActions, fill_player},
 			messages::{self, NewMessage},
+			persona,
 			player::announce_messages,
 			requests as ticket_requests,
 			settings::SupportAgentSettings,
@@ -509,6 +510,7 @@ pub(super) async fn reply(
 				&asked_files
 			)
 			.await?;
+			let split_lines = persona::splits_lines(agent, persona::name(&ticket));
 			let mut sent = send_reply(&txn, cipher, ticket, Reply {
 				author_kind: SupportAuthorKind::Agent,
 				author_user_id: None,
@@ -519,7 +521,8 @@ pub(super) async fn reply(
 				agent_run_id: Some(caller.run_id),
 				keep_status: false,
 				offers_fix: body.offers_fix,
-				files_ask
+				files_ask,
+				split_lines
 			})
 			.await?;
 			let lines = match resolve.clone() {

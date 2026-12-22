@@ -103,7 +103,10 @@ pub(in crate::api) struct Reply<'a> {
 	pub(in crate::api) offers_fix: bool,
 	/// How to send the files asked for with this reply, shown under it on
 	/// Discord.
-	pub(in crate::api) files_ask: Option<String>
+	pub(in crate::api) files_ask: Option<String>,
+	/// An agent reply goes out on Discord one message per line. See
+	/// [`persona::splits_lines`].
+	pub(in crate::api) split_lines: bool
 }
 
 pub(in crate::api) struct SentReply {
@@ -240,7 +243,7 @@ async fn deliver_reply(
 		None => Card::system()
 	};
 	let card = Card {
-		lines: agent,
+		lines: agent && reply.split_lines,
 		files_ask: reply.files_ask.clone(),
 		..card
 	};
@@ -571,7 +574,8 @@ pub(super) async fn post_message(
 		agent_run_id: None,
 		keep_status: false,
 		offers_fix: body.offers_fix,
-		files_ask: None
+		files_ask: None,
+		split_lines: false
 	};
 	let message = insert_reply(&txn, cipher, &ticket, &reply).await?;
 	let added =
@@ -1095,7 +1099,8 @@ mod tests {
 			agent_run_id: None,
 			keep_status: false,
 			offers_fix: true,
-			files_ask: None
+			files_ask: None,
+			split_lines: true
 		}
 	}
 
