@@ -18,6 +18,7 @@ use entities::{
 	asset,
 	asset_color_slot,
 	cosmetic_allowed_slot,
+	discount_redemption,
 	ownership_grant,
 	prelude::*,
 	product_settings,
@@ -433,7 +434,17 @@ struct Order {
 	referral_code: Option<String>,
 	ordered_at: Option<String>,
 	completed_at: Option<String>,
-	lines: Vec<OrderLine>
+	lines: Vec<OrderLine>,
+	/// Every sale and coupon redeemed on it.
+	discounts: Vec<OrderDiscount>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct OrderDiscount {
+	id: i32,
+	name: String,
+	/// Null for a sale.
+	code: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -548,6 +559,24 @@ async fn orders(
 			.filter_map(|grant| Some((grant.transaction_id?, grant.cosmetic_id)))
 	);
 
+	let mut discounts = group(
+		DiscountRedemption::find()
+			.filter(discount_redemption::Column::TransactionId.is_in(rows.iter().map(|t| t.id)))
+			.find_also_related(Discount)
+			.order_by_asc(discount_redemption::Column::Id)
+			.all(db)
+			.await?
+			.into_iter()
+			.filter_map(|(redemption, discount)| {
+				let discount = discount?;
+				Some((redemption.transaction_id?, OrderDiscount {
+					id: discount.id,
+					name: discount.name,
+					code: discount.code
+				}))
+			})
+	);
+
 	let user_ids = rows
 		.iter()
 		.flat_map(|t| [Some(t.player_id), t.buyer])
@@ -591,6 +620,7 @@ async fn orders(
 					})
 					.collect()
 			},
+			discounts: discounts.remove(&t.id).unwrap_or_default(),
 			id: t.id,
 			provider: t.provider,
 			provider_transaction_id: t.provider_transaction_id,
