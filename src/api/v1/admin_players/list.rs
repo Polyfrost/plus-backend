@@ -6,13 +6,15 @@ use axum::{
 };
 use chrono::{TimeDelta, Utc};
 use entities::{
-	linked_account, player_client_info, player_geo, player_last_seen, prelude::*,
+	cosmetic, linked_account, player_client_info, player_geo, player_last_seen,
+	player_owned_cosmetic, prelude::*,
 	sea_orm_active_enums::LinkProvider, user,
 };
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait, EntityTrait, FromQueryResult, IntoSimpleExpr, JoinType, Order, QueryFilter,
 	QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select,
+	SelectGetableTuple, Selector,
 	prelude::DateTimeWithTimeZone,
 	sea_query::{
 		Expr, Func, NullOrdering, SimpleExpr,
@@ -25,7 +27,8 @@ use uuid::Uuid;
 use super::{AdminPlayerError, ViewPlayers};
 use crate::{
 	api::{ApiState, v1::discounts::escape_like},
-	utils::pagination::{NumberedPage, PageQuery, fetch_page},
+	database::owned_cosmetic_key,
+	utils::pagination::{NumberedPage, PageQuery, fetch_counted_page, fetch_page},
 };
 
 pub(super) fn doc(op: TransformOperation) -> TransformOperation {
@@ -53,8 +56,27 @@ pub(super) struct ListFilter {
 	joined_within_days: Option<u16>,
 	/// Whether they linked a Discord account.
 	discord_linked: Option<bool>,
+	/// Owns this cosmetic, or any variant of its group.
+	cosmetic_id: Option<i32>,
 	#[serde(default)]
 	sort: Sort,
+}
+
+impl ListFilter {
+	/// The cosmetic, when nothing else narrows the list.
+	fn only_cosmetic(&self) -> Option<i32> {
+		match self {
+			Self {
+				search,
+				status: None,
+				joined_within_days: None,
+				discord_linked: None,
+				cosmetic_id,
+				sort: _,
+			} if search.as_deref().is_none_or(|text| text.trim().is_empty()) => *cosmetic_id,
+			_ => None,
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -120,7 +142,15 @@ pub(super) async fn endpoint(
 			.collect::<Vec<_>>();
 		query = query.filter(user::Column::MinecraftUuid.into_expr().eq(PgFunc::any(online)));
 	}
-	let rows = fetch_page(query.into_model::<Row>(), &state.database, page).await?;
+	let query = query.into_model::<Row>();
+	let rows = match filter.only_cosmetic() {
+		Some(id) => {
+			let total = owner_count(id).one(&state.database).await?.unwrap_or_default();
+			let total = total.try_into().unwrap_or_default();
+			fetch_counted_page(query, &state.database, page, total).await?
+		}
+		None => fetch_page(query, &state.database, page).await?,
+	};
 
 	let runtimes = state.realtime.player_runtime.read().await;
 	Ok(Json(rows.map(|row| ListedPlayer {
@@ -132,6 +162,29 @@ pub(super) async fn endpoint(
 		blacklisted: row.blacklisted,
 		country: row.country,
 	})))
+}
+
+/// The owned rows of a cosmetic and every variant of its group.
+fn owned_rows(cosmetic_id: i32) -> Select<PlayerOwnedCosmetic> {
+	let item = Cosmetic::find()
+		.select_only()
+		.column_as(owned_cosmetic_key(), "key")
+		.filter(cosmetic::Column::Id.eq(cosmetic_id))
+		.into_query();
+	PlayerOwnedCosmetic::find()
+		.inner_join(Cosmetic)
+		.select_only()
+		.filter(Expr::expr(owned_cosmetic_key()).in_subquery(item))
+}
+
+/// Skips the user table, as erasing a player deletes what they own.
+fn owner_count(cosmetic_id: i32) -> Selector<SelectGetableTuple<i64>> {
+	owned_rows(cosmetic_id)
+		.expr(Func::count_distinct(Expr::col((
+			PlayerOwnedCosmetic,
+			player_owned_cosmetic::Column::PlayerId,
+		))))
+		.into_tuple()
 }
 
 /// Everything but `Status::Online`, which only the realtime state knows.
@@ -191,6 +244,12 @@ fn filtered(filter: &ListFilter, now: DateTimeWithTimeZone) -> Select<User> {
 			user::Column::Id.not_in_subquery(discord)
 		});
 	}
+	if let Some(id) = filter.cosmetic_id {
+		let owners = owned_rows(id)
+			.column(player_owned_cosmetic::Column::PlayerId)
+			.into_query();
+		query = query.filter(user::Column::Id.in_subquery(owners));
+	}
 
 	let (by, order) = match filter.sort {
 		Sort::Newest => (user::Column::FirstLoginAt.into_simple_expr(), Order::Desc),
@@ -249,5 +308,33 @@ mod tests {
 		assert!(sql.contains(r#""user"."first_login_at" >= "#), "{sql}");
 		assert!(sql.contains(r#""user"."id" NOT IN (SELECT"#), "{sql}");
 		assert!(sql.contains("ORDER BY GREATEST("), "{sql}");
+	}
+
+	#[test]
+	fn only_a_lone_cosmetic_filter_is_counted_from_owned_rows() {
+		let only = |query: &str| {
+			let uri: Uri = format!("/admin/players?{query}").parse().expect("the uri is valid");
+			let Query(filter) = Query::<ListFilter>::try_from_uri(&uri).expect("the filter is valid");
+			filter.only_cosmetic()
+		};
+		assert_eq!(only("cosmetic_id=12&sort=username&search=%20"), Some(12));
+		assert_eq!(only("sort=username"), None);
+		for narrowed in ["search=a", "status=online", "joined_within_days=7", "discord_linked=true"] {
+			assert_eq!(only(&format!("cosmetic_id=12&{narrowed}")), None, "{narrowed}");
+		}
+	}
+
+	#[test]
+	fn owners_of_any_variant_match() {
+		let sql = sql("cosmetic_id=12");
+		assert!(
+			sql.contains(r#""user"."id" IN (SELECT "player_owned_cosmetic"."player_id""#),
+			"{sql}"
+		);
+		assert!(
+			sql.contains(r#"COALESCE("cosmetic"."group_id", "cosmetic"."id" * -1) IN (SELECT"#),
+			"{sql}"
+		);
+		assert!(sql.contains(r#"WHERE "cosmetic"."id" = 12"#), "{sql}");
 	}
 }
