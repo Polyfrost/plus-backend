@@ -53,6 +53,24 @@ pub(super) struct ModrinthVersion {
 	pub(super) loaders: Vec<String>
 }
 
+impl ModrinthVersion {
+	/// The number without the `+{mc}-{loader}` that tells a release's files apart.
+	pub(super) fn release(&self) -> &str {
+		let number = self.version_number.trim();
+		number
+			.rsplit_once('+')
+			.filter(|(_, file)| {
+				// other mods put their own version after the `+`, so only cut what
+				// Modrinth lists for this file.
+				file.rsplit_once('-').is_some_and(|(minecraft, loader)| {
+					self.game_versions.iter().any(|known| known == minecraft)
+						&& self.loaders.iter().any(|known| known == loader)
+				})
+			})
+			.map_or(number, |(release, _)| release)
+	}
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct Facts {
 	pub(super) minecraft: Option<String>,

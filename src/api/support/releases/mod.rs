@@ -214,7 +214,7 @@ fn latest_of(availability: &Availability) -> Option<String> {
 				.iter()
 				.fold(None, |best: Option<&str>, version| match best {
 					Some(best) if !at_least(&version.version_number, best) => Some(best),
-					_ => Some(version.version_number.as_str())
+					_ => Some(version.release())
 				}),
 		Availability::GitHub(tags) =>
 			tags.iter()
@@ -246,7 +246,7 @@ pub(in crate::api) async fn published(
 				.await
 				.map_err(|error| error.to_string())?
 				.into_iter()
-				.map(|version| (version.version_number, version.date_published))
+				.map(|version| (version.release().to_owned(), version.date_published))
 				.collect(),
 			SOURCE_GITHUB => sources
 				.github_dated(
@@ -1583,7 +1583,25 @@ pub(in crate::api) async fn issue_shipped(
 
 #[cfg(test)]
 mod tests {
-	use super::shipped_match;
+	use serde_json::{from_value, json};
+
+	use super::{Availability, latest_of, shipped_match};
+
+	#[test]
+	fn the_latest_modrinth_version_is_the_release() {
+		let versions = json!([
+			{
+				"version_number": "1.3.9+1.8.9-ornithe",
+				"game_versions": ["1.8.9"],
+				"loaders": ["ornithe"]
+			},
+			{ "version_number": "v1.3.8" }
+		]);
+		assert_eq!(
+			latest_of(&Availability::Modrinth(from_value(versions).unwrap())).as_deref(),
+			Some("1.3.9")
+		);
+	}
 
 	#[test]
 	fn shipped_versions_cover_older_targets_and_bundles_need_the_mod() {
