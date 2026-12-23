@@ -839,7 +839,7 @@ pub(super) async fn write_opening(
 		}
 		None => ticket
 	};
-	let plan = assign::plan_new(db, agent, &ticket).await?;
+	let plan = assign::plan_new(db, agent, &ticket, first.content).await?;
 	let shown = ticket.source != SupportChannel::Discord;
 	let (ticket, welcome) = write_welcome(db, cipher, settings, agent, ticket, Welcome {
 		mode: plan.welcome,

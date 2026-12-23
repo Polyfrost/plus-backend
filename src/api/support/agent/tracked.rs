@@ -1388,7 +1388,7 @@ mod tests {
 			macros::{self, Changes},
 			messages::{self, NewMessage},
 			releases,
-			settings::SupportSettings,
+			settings::{SupportAgentSettings, SupportSettings},
 			snooze::{self, SnoozeRelease},
 			solve_check::{self, By, Choice},
 			staff::{
@@ -2922,9 +2922,16 @@ mod tests {
 			)
 			.await;
 			let ticket = load(&db, id).await;
-			let stopped = apply_stop(&db, &cipher(), ticket, &contact, Stop::Paused)
-				.await
-				.expect("test step");
+			let stopped = apply_stop(
+				&db,
+				&cipher(),
+				&SupportAgentSettings::default(),
+				ticket,
+				&contact,
+				Stop::Paused
+			)
+			.await
+			.expect("test step");
 			let Stopped::Solved(solved) = stopped else {
 				panic!("the check was handed off");
 			};

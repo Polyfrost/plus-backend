@@ -289,6 +289,7 @@ async fn timeout_one(
 	lock: TimeDelta
 ) -> SupportResult<Option<Outcome>> {
 	let cipher = state.support_runtime.cipher()?;
+	let settings = state.settings.get();
 	let txn = state.database.begin().await?;
 	let ticket = lock_ticket(&txn, id).await?;
 	let now = Utc::now().fixed_offset();
@@ -344,7 +345,7 @@ async fn timeout_one(
 		active.failed = Set(true);
 		active.update(&txn).await?;
 	}
-	let outcome = hand_off(&txn, cipher, ticket, Handoff {
+	let outcome = hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
 		reason: "agent_timeout",
 		note: None,
 		run_id: None,

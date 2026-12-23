@@ -14,6 +14,7 @@ use entities::{
 		SupportResolution,
 		SupportTicketStatus
 	},
+	support_alerts,
 	support_events,
 	support_issues,
 	support_messages,
@@ -56,6 +57,7 @@ use crate::{
 				triage::covered_since,
 				turns::{category_stop, gathering_only, hold_turn}
 			},
+			alerts,
 			contacts,
 			copy,
 			discord,
@@ -537,7 +539,9 @@ async fn check_against(
 
 pub(super) struct Applied {
 	pub(super) ticket: support_tickets::Model,
-	pub(super) lines: Vec<support_messages::Model>
+	pub(super) lines: Vec<support_messages::Model>,
+	/// Staff hear about it once the caller has committed.
+	pub(super) alert: Option<Box<support_alerts::Model>>
 }
 
 pub(super) async fn release_target(
@@ -674,7 +678,7 @@ pub(super) async fn apply(
 		&& let Some(reason) =
 			category_stop(db, &settings.support_agent, &ticket, category_before.is_none()).await?
 	{
-		let outcome = hand_off(db, cipher, ticket, Handoff {
+		let outcome = hand_off(db, cipher, &settings.support_agent, ticket, Handoff {
 			reason,
 			note: None,
 			run_id,
@@ -683,13 +687,17 @@ pub(super) async fn apply(
 		})
 		.await?;
 		return Ok(match outcome {
-			Outcome::Handed { ticket, line, .. } => Applied {
+			Outcome::Handed {
+				ticket, line, alert, ..
+			} => Applied {
 				ticket,
-				lines: vec![*line]
+				lines: vec![*line],
+				alert
 			},
 			Outcome::Stopped(ticket) | Outcome::Skipped(ticket) => Applied {
 				ticket,
-				lines: Vec::new()
+				lines: Vec::new(),
+				alert: None
 			}
 		});
 	}
@@ -751,7 +759,11 @@ pub(super) async fn apply(
 		}
 		None => {}
 	}
-	Ok(Applied { ticket, lines })
+	Ok(Applied {
+		ticket,
+		lines,
+		alert: None
+	})
 }
 
 pub(super) async fn apply_queued(
@@ -766,7 +778,8 @@ pub(super) async fn apply_queued(
 	if kept == Fields::default() {
 		return Ok(Applied {
 			ticket,
-			lines: Vec::new()
+			lines: Vec::new(),
+			alert: None
 		});
 	}
 	apply(db, cipher, settings, ticket, kept, run_id).await
@@ -886,7 +899,8 @@ pub(super) async fn wait_with(
 	} else {
 		Applied {
 			ticket,
-			lines: Vec::new()
+			lines: Vec::new(),
+			alert: None
 		}
 	};
 	drafts::queue(db, message, json!({ "kind": ACTION, "fields": later })).await?;
@@ -1036,6 +1050,9 @@ pub(super) async fn put(
 	runtime
 		.staff_events()
 		.messages(&ticket, applied.lines.iter());
+	if let Some(alert) = &applied.alert {
+		alerts::announce(runtime, alert);
+	}
 	if !applied.lines.is_empty()
 		&& let Some(contact) = contacts::by_id(&state.database, ticket.contact_id).await?
 		&& let Some(user_id) = contact.user_id

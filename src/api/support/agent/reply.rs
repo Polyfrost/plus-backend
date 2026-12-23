@@ -55,6 +55,7 @@ use crate::{
 				turns::hold_turn,
 				update
 			},
+			alerts,
 			contacts,
 			events,
 			guardrails::{self, Target},
@@ -199,9 +200,11 @@ pub(super) fn guardrail_failed() -> SupportError {
 	)
 }
 
+#[expect(clippy::too_many_arguments, reason = "what the held reply is recorded with")]
 pub(super) async fn fail_guardrail(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
 	message_id: i64,
 	problem: &str,
@@ -216,7 +219,7 @@ pub(super) async fn fail_guardrail(
 		json!({ "problem": problem, "message_id": message_id, "turn_id": turn_id })
 	)
 	.await?;
-	hand_off(db, cipher, ticket, Handoff {
+	hand_off(db, cipher, agent, ticket, Handoff {
 		reason: GUARDRAIL,
 		note: None,
 		run_id,
@@ -452,6 +455,7 @@ pub(super) async fn reply(
 			let outcome = fail_guardrail(
 				&txn,
 				cipher,
+				&settings.support_agent,
 				ticket,
 				message.id,
 				problem,
@@ -525,7 +529,7 @@ pub(super) async fn reply(
 				split_lines
 			})
 			.await?;
-			let lines = match resolve.clone() {
+			let (lines, alert) = match resolve.clone() {
 				Some(fields) => {
 					let applied = update::apply(
 						&txn,
@@ -537,12 +541,15 @@ pub(super) async fn reply(
 					)
 					.await?;
 					sent.ticket = applied.ticket;
-					applied.lines
+					(applied.lines, applied.alert)
 				}
-				None => Vec::new()
+				None => (Vec::new(), None)
 			};
 			txn.commit().await?;
 			after_reply(&state, &sent).await;
+			if let Some(alert) = &alert {
+				alerts::announce(&state.support_runtime, alert);
+			}
 			if !lines.is_empty() {
 				state
 					.support_runtime

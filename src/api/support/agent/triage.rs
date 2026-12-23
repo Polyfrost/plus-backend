@@ -46,7 +46,13 @@ const RUN_WORDS: &[&str] = &[
 	"fixed", "fix", "still", "crash", "crashes", "crashed", "crashing", "error",
 	"errors", "broken", "broke", "again", "bug", "help"
 ];
-const ACK_WORDS: &[&str] = &[
+/// The part of [`ACK_WORDS`] that says thanks.
+pub(in crate::api) const THANKS_WORDS: &[&str] = &[
+	"thanks", "thank", "ty", "tysm", "thx", "tx", "danke", "dank", "merci", "gracias",
+	"obrigado", "obrigada", "dzięki", "dziękuję", "dzieki", "dziekuje", "teşekkürler",
+	"tesekkurler", "sağol", "sagol", "спасибо"
+];
+pub(in crate::api) const ACK_WORDS: &[&str] = &[
 	"thanks",
 	"thank",
 	"you",
@@ -71,6 +77,8 @@ const ACK_WORDS: &[&str] = &[
 	"it",
 	"sure",
 	"danke",
+	"vielen",
+	"dank",
 	"merci",
 	"gracias",
 	"obrigado",

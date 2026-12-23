@@ -4,11 +4,21 @@ use regex::Regex;
 use reqwest::Url;
 use uuid::Uuid;
 
-use crate::api::support::{copy, settings::SupportAgentSettings};
+use crate::api::support::{
+	alerts::SAFETY_THREAT,
+	copy,
+	settings::SupportAgentSettings
+};
 
 const PHRASE_CHARS: usize = 80;
 pub(super) const SELF_HARM: &str = "self_harm";
 pub(super) const HUMAN_ONLY: &str = "human_only";
+
+/// Hand-off reasons where someone may be in danger. The agent picks its own reason
+/// text, so anything starting with `self_harm` counts.
+pub(super) fn safety_reason(reason: &str) -> bool {
+	reason.starts_with(SELF_HARM) || reason == SAFETY_THREAT
+}
 
 static LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
 	Regex::new(
@@ -26,9 +36,11 @@ static FIX: LazyLock<Option<Regex>> =
 static MARKDOWN_LINK: LazyLock<Option<Regex>> =
 	LazyLock::new(|| Regex::new(r"\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?\s*\)").ok());
 static AI_QUESTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
-	Regex::new(
-		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit)(?:[ \t]+(?:an?|the|real|actual|actually|really|just|ai|ki|bot|robot|or|human|person|staff|typing|ein|eine|einem|einer|echter|echten|oder|mensch|menschen))+\b"
-	)
+	const FILL: &str = "(?:[ \\t]+(?:an?|the|real|actual|actually|really|just|ein|eine|einem|einer|echter|echten|una?|uma?|une))*";
+	const WHO: &str = "[ \\t]+(?:(?:ai|ki|ia)[ \\t]+bot|ai|ki|ia|bot|robot|(?:human[ \\t]+)?staff[ \\t]+member|human|person|staff|mensch|menschen|humano|humana|humain|persona|pessoa)";
+	Regex::new(&format!(
+		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit|eres|es-tu|tu es|você é|vc é){FILL}{WHO}(?:[ \t]+typing)?(?:,?[ \t]+(?:or|oder|o|ou){FILL}{WHO})*\b"
+	))
 	.ok()
 });
 const TRAILING: &[char] = &[
@@ -360,6 +372,10 @@ fn without_ai_question(text: &str) -> String {
 	)
 }
 
+pub(super) fn wants_person(text: &str, agent: &SupportAgentSettings) -> bool {
+	has_phrase(&without_ai_question(text), &agent.human_keywords)
+}
+
 pub(super) fn person_reason(
 	text: &str,
 	agent: &SupportAgentSettings
@@ -368,7 +384,7 @@ pub(super) fn person_reason(
 		Some(SELF_HARM)
 	} else if has_phrase(text, &agent.human_only_keywords) {
 		Some(HUMAN_ONLY)
-	} else if has_phrase(&without_ai_question(text), &agent.human_keywords) {
+	} else if wants_person(text, agent) {
 		Some("human")
 	} else {
 		None
@@ -457,6 +473,16 @@ mod tests {
 		without_link
 	};
 	use crate::api::support::settings::SupportAgentSettings;
+
+	#[test]
+	fn danger_reasons_get_the_crisis_line() {
+		for reason in ["self_harm", "self_harm_risk", "safety_threat"] {
+			assert!(super::safety_reason(reason), "{reason}");
+		}
+		for reason in ["human", "legal_threat", "screened"] {
+			assert!(!super::safety_reason(reason), "{reason}");
+		}
+	}
 
 	#[test]
 	fn links_are_found_in_markdown_and_bare_text() {
@@ -549,8 +575,13 @@ mod tests {
 		for text in [
 			"are you a real person or a bot? be honest",
 			"is this an ai or a human typing? my zoom key does nothing",
+			"is this a bot typing or a real person?",
+			"Is this a bot, or a real person?",
+			"Are you an AI bot or a human?",
+			"Is this a bot or a real human staff member?",
 			"am I talking to a human",
-			"Bist du ein Mensch oder ein Bot?"
+			"Bist du ein Mensch oder ein Bot?",
+			"¿Eres un bot o un humano?"
 		] {
 			assert_eq!(person_reason(text, &agent), None, "{text}");
 		}
@@ -560,7 +591,8 @@ mod tests {
 			"are you a human? can i get a real person",
 			"are you able to pass me to a human",
 			"can i talk to a real person please? i dont want to talk to an ai",
-			"is this a bot, i want staff"
+			"is this a bot, i want staff",
+			"are you a bot staff pls"
 		] {
 			assert_eq!(person_reason(text, &agent), Some("human"), "{text}");
 		}

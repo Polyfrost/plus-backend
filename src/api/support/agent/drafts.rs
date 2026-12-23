@@ -15,6 +15,7 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_agent_turns,
+	support_alerts,
 	support_attachments,
 	support_messages,
 	support_requests,
@@ -64,6 +65,7 @@ use crate::{
 				turns::{data_loss_after_delivery, live, lock_ticket},
 				update
 			},
+			alerts,
 			contacts,
 			escalation::{self, Escalated},
 			events,
@@ -232,6 +234,7 @@ pub(super) struct Delivered {
 	sent: SentReply,
 	ticket: support_tickets::Model,
 	lines: Vec<support_messages::Model>,
+	alert: Option<Box<support_alerts::Model>>,
 	requested: Vec<support_requests::Model>,
 	kicks: Vec<Uuid>,
 	fire: Vec<Uuid>,
@@ -304,6 +307,7 @@ pub(super) async fn deliver(
 	.await?;
 	let mut ticket = sent.ticket.clone();
 	let mut lines = Vec::new();
+	let mut alert = None;
 	let mut kicks = Vec::new();
 	let mut fire = Vec::new();
 	let mut joins = Vec::new();
@@ -330,6 +334,7 @@ pub(super) async fn deliver(
 				.await?;
 				ticket = applied.ticket;
 				lines.extend(applied.lines);
+				alert = alert.or(applied.alert);
 			}
 			Some(releases::WATCH_ADD) => kicks.extend(
 				releases::queued_watch(db, &ticket, action, draft.agent_run_id).await?
@@ -375,8 +380,14 @@ pub(super) async fn deliver(
 		json!({ "action": "sent", "message_id": draft.id, "actions": actions.len() })
 	)
 	.await?;
-	let handed =
-		data_loss_after_delivery(db, cipher, ticket.clone(), turn_of(&draft)).await?;
+	let handed = data_loss_after_delivery(
+		db,
+		cipher,
+		&settings.support_agent,
+		ticket.clone(),
+		turn_of(&draft)
+	)
+	.await?;
 	if let Some(outcome) = &handed {
 		ticket = outcome.ticket().clone();
 	}
@@ -386,6 +397,7 @@ pub(super) async fn deliver(
 		sent,
 		ticket,
 		lines,
+		alert,
 		requested,
 		kicks,
 		fire,
@@ -412,6 +424,7 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 		sent,
 		ticket,
 		lines,
+		alert,
 		requested,
 		kicks,
 		fire,
@@ -433,6 +446,9 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 		.support_runtime
 		.staff_events()
 		.messages(&ticket, lines.iter());
+	if let Some(alert) = &alert {
+		alerts::announce(&state.support_runtime, alert);
+	}
 	if !lines.is_empty()
 		&& let Some(user) = &sent.user
 	{
@@ -531,6 +547,7 @@ pub(super) async fn send(
 			let outcome = fail_guardrail(
 				&txn,
 				cipher,
+				&settings.support_agent,
 				ticket,
 				draft.id,
 				problem,

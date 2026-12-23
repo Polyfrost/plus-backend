@@ -2,6 +2,7 @@ use chrono::Utc;
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportAssignment, SupportAuthorKind, SupportTicketStatus},
+	support_alerts,
 	support_messages,
 	support_tickets,
 	user
@@ -24,16 +25,20 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			agent::turns::{asks_for_person, raise_priority},
+			alerts,
 			cards::Card,
 			contacts,
 			discord,
 			events,
+			guardrails::{self, SELF_HARM},
 			held,
 			localized,
 			messages::{self, NewMessage},
 			ownership::{self, Owner},
 			persona,
 			player::{announce_messages, announce_ticket},
+			settings::SupportAgentSettings,
 			tickets,
 			wait
 		}
@@ -64,6 +69,7 @@ pub(in crate::api) enum Outcome {
 		note: Option<Box<support_messages::Model>>,
 		line: Box<support_messages::Model>,
 		queued: bool,
+		alert: Option<Box<support_alerts::Model>>,
 		user: Option<Box<user::Model>>
 	},
 	Stopped(support_tickets::Model),
@@ -100,26 +106,51 @@ pub(super) async fn stop_gathering(
 	Ok(ticket)
 }
 
+/// An unanswered self-harm message replaces the caller's reason, so no path can hand a
+/// ticket over without the crisis help.
 pub(in crate::api) async fn hand_off(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
-	handoff: Handoff<'_>
+	mut handoff: Handoff<'_>
 ) -> SupportResult<Outcome> {
 	if ticket.status == SupportTicketStatus::Closed {
 		return Ok(Outcome::Skipped(ticket));
 	}
-	if ticket.assignment != Some(SupportAssignment::Agent) {
-		if ticket.info_gathering_since.is_some() {
-			let ticket =
-				stop_gathering(db, ticket, handoff.reason, handoff.extra).await?;
-			return Ok(Outcome::Stopped(ticket));
-		}
+	let agent_owned = ticket.assignment == Some(SupportAssignment::Agent);
+	if !agent_owned && ticket.info_gathering_since.is_none() {
 		return Ok(Outcome::Skipped(ticket));
+	}
+	if !guardrails::safety_reason(handoff.reason)
+		&& asks_for_person(db, cipher, agent, &ticket).await? == Some(SELF_HARM)
+	{
+		handoff.reason = SELF_HARM;
+	}
+	let safety = guardrails::safety_reason(handoff.reason);
+	let (ticket, alert) = if safety {
+		let ticket = raise_priority(db, ticket, handoff.reason).await?;
+		let alert = alerts::raise(
+			db,
+			alerts::SAFETY_THREAT,
+			json!({ "ticket_id": ticket.id, "number": ticket.number })
+		)
+		.await?;
+		(ticket, Some(Box::new(alert)))
+	} else {
+		(ticket, None)
+	};
+	if !agent_owned && !safety {
+		let ticket = stop_gathering(db, ticket, handoff.reason, handoff.extra).await?;
+		return Ok(Outcome::Stopped(ticket));
 	}
 	let contact = contacts::by_id(db, ticket.contact_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
+	let user = match contact.user_id {
+		Some(id) => User::find_by_id(id).one(db).await?,
+		None => None
+	};
 	let note = match handoff.note {
 		Some(content) => Some(
 			messages::insert(db, cipher, NewMessage {
@@ -134,6 +165,29 @@ pub(in crate::api) async fn hand_off(
 		),
 		None => None
 	};
+	if !agent_owned {
+		let ticket = stop_gathering(db, ticket, handoff.reason, handoff.extra).await?;
+		let text = localized::crisis(ticket.language.as_deref());
+		let line = messages::system_line(db, cipher, ticket.id, text).await?;
+		let queued = discord::line_as(
+			db,
+			cipher,
+			&contact,
+			&ticket,
+			text,
+			json!([]),
+			Card::system()
+		)
+		.await?;
+		return Ok(Outcome::Handed {
+			ticket,
+			note: note.map(Box::new),
+			line: Box::new(line),
+			queued: queued.is_some(),
+			alert,
+			user: user.map(Box::new)
+		});
+	}
 	let spoke = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket.id))
 		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
@@ -142,8 +196,18 @@ pub(in crate::api) async fn hand_off(
 		.await?
 		> 0;
 	let language = ticket.language.as_deref();
+	let handed = if spoke {
+		localized::handoff_agent(language)
+	} else {
+		localized::handoff_system(language)
+	};
+	let content = wait::with_wait(handed, language);
+	let content = if safety {
+		format!("{}\n\n{content}", localized::crisis(language))
+	} else {
+		content
+	};
 	let (text, line, card) = if spoke {
-		let content = wait::with_wait(localized::handoff_agent(language), language);
 		let line = messages::insert(db, cipher, NewMessage {
 			ticket_id: ticket.id,
 			author_kind: Some(SupportAuthorKind::Agent),
@@ -154,7 +218,6 @@ pub(in crate::api) async fn hand_off(
 		.await?;
 		(content, line, Card::agent(persona::name(&ticket), None))
 	} else {
-		let content = wait::with_wait(localized::handoff_system(language), language);
 		let line = messages::system_line(db, cipher, ticket.id, &content).await?;
 		(content, line, Card::system())
 	};
@@ -172,7 +235,9 @@ pub(in crate::api) async fn hand_off(
 	let ticket =
 		ownership::set_owner(db, ticket, Owner::UpForGrabs, None, "handoff", data)
 			.await?;
-	let ticket = if ticket.status == SupportTicketStatus::Pending {
+	let ticket = if ticket.status == SupportTicketStatus::Pending
+		|| (safety && ticket.status == SupportTicketStatus::Resolved)
+	{
 		tickets::reopen(db, ticket, None, "handoff", None)
 			.await?
 			.ticket
@@ -199,15 +264,12 @@ pub(in crate::api) async fn hand_off(
 		.await?;
 		ticket
 	};
-	let user = match contact.user_id {
-		Some(id) => User::find_by_id(id).one(db).await?,
-		None => None
-	};
 	Ok(Outcome::Handed {
 		ticket,
 		note: note.map(Box::new),
 		line: Box::new(line),
 		queued: queued.is_some(),
+		alert,
 		user: user.map(Box::new)
 	})
 }
@@ -220,6 +282,7 @@ pub(in crate::api) async fn after(state: &ApiState, outcome: &Outcome) {
 			note,
 			line,
 			queued,
+			alert,
 			user
 		} => {
 			if *queued {
@@ -233,6 +296,9 @@ pub(in crate::api) async fn after(state: &ApiState, outcome: &Outcome) {
 			if let Some(user) = user {
 				announce_messages(state, user, ticket, vec![(**line).clone()]).await;
 				announce_ticket(state, user, ticket).await;
+			}
+			if let Some(alert) = alert {
+				alerts::announce(runtime, alert);
 			}
 		}
 		Outcome::Stopped(ticket) => runtime.staff_events().ticket_updated(ticket),

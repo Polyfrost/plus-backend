@@ -98,6 +98,7 @@ const REOPEN_LIMIT: i64 = 2;
 const REPEAT_LIMIT: i64 = 3;
 const REPEAT_DAYS: i64 = 7;
 const HOURLY_RETRY: Duration = Duration::from_secs(60);
+const SELF_HARM_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const OWNERSHIP_EVENTS: [&str; 8] = [
 	"claim",
 	"release",
@@ -449,21 +450,121 @@ async fn uncovered_contact_texts(
 	}
 	let mut texts = Vec::new();
 	for row in select.all(db).await? {
-		texts.push(cipher.decrypt(&row.content)?);
+		// One unreadable message must not keep the ticket from reaching a person.
+		match cipher.decrypt(&row.content) {
+			Ok(text) => texts.push(text),
+			Err(error) => {
+				tracing::warn!(%error, message_id = row.id, "couldn't read a player message");
+			}
+		}
 	}
 	Ok(texts)
 }
 
-async fn asks_for_person(
+/// Hands a ticket with an unanswered self-harm message to a person. Runs before
+/// screening, the caps and the pause, so none of them can delay the crisis help.
+async fn stop_for_self_harm(
+	state: &ApiState,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	ticket_id: Uuid
+) -> SupportResult<bool> {
+	let txn = state.database.begin().await?;
+	let ticket = lock_ticket(&txn, ticket_id).await?;
+	require_on(settings, &ticket)?;
+	startable(&ticket, Utc::now().fixed_offset())?;
+	if ticket.assignment != Some(SupportAssignment::Agent)
+		&& ticket.info_gathering_since.is_none()
+	{
+		return Ok(false);
+	}
+	if asks_for_person(&txn, cipher, &settings.support_agent, &ticket).await?
+		!= Some(SELF_HARM)
+	{
+		return Ok(false);
+	}
+	let outcome = hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
+		reason: SELF_HARM,
+		note: None,
+		run_id: None,
+		turn_id: None,
+		extra: json!({ "by": "backend" })
+	})
+	.await?;
+	txn.commit().await?;
+	handoff::after(state, &outcome).await;
+	Ok(true)
+}
+
+/// Runs [`stop_for_self_harm`] on tickets with a recent player message, so the crisis
+/// help doesn't wait for an agent that is busy, out of budget or offline.
+async fn sweep_self_harm(state: &ApiState) -> SupportResult<()> {
+	let cipher = state.support_runtime.cipher()?;
+	let settings = state.settings.get();
+	let tickets = SupportTickets::find()
+		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
+		.filter(support_tickets::Column::GreetingHoldAt.is_null())
+		.filter(Expr::cust(
+			"(support_tickets.assignment = 'agent' OR support_tickets.info_gathering_since \
+			 IS NOT NULL)"
+		))
+		.filter(Expr::cust(
+			"EXISTS (SELECT 1 FROM support_messages m WHERE m.ticket_id = \
+			 support_tickets.id AND m.author_kind = 'contact' AND NOT m.internal AND NOT \
+			 m.awaiting_choice AND m.deleted_at IS NULL AND m.created_at > now() - \
+			 INTERVAL '10 minutes')"
+		))
+		.all(&state.database)
+		.await?;
+	for ticket in tickets {
+		// Looks before it locks, so a slow upload on one ticket can't hold up the others.
+		let agent = &settings.support_agent;
+		let checked = match asks_for_person(&state.database, cipher, agent, &ticket).await
+		{
+			Ok(Some(SELF_HARM)) =>
+				stop_for_self_harm(state, cipher, &settings, ticket.id).await,
+			Ok(_) => continue,
+			Err(error) => Err(error)
+		};
+		if let Err(error) = checked {
+			// Expected when the agent is off or paused on the ticket.
+			tracing::debug!(%error, ticket_id = %ticket.id, "skipped the self-harm check");
+		}
+	}
+	Ok(())
+}
+
+/// Has its own task, since the screening worker can be stuck on slow model calls.
+pub(in crate::api) fn spawn_self_harm_worker(state: ApiState) {
+	tokio::spawn(async move {
+		loop {
+			tokio::time::sleep(SELF_HARM_INTERVAL).await;
+			if state.support_runtime.cipher().is_err() {
+				continue;
+			}
+			if let Err(error) = sweep_self_harm(&state).await {
+				tracing::warn!(%error, "the self-harm sweep failed");
+			}
+		}
+	});
+}
+
+pub(in crate::api) async fn asks_for_person(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model
 ) -> SupportResult<Option<&'static str>> {
-	Ok(uncovered_contact_texts(db, cipher, ticket)
-		.await?
+	let texts = uncovered_contact_texts(db, cipher, ticket).await?;
+	let mut reasons = texts
 		.iter()
-		.find_map(|text| guardrails::person_reason(text, agent)))
+		.filter_map(|text| guardrails::person_reason(text, agent));
+	let first = reasons.next();
+	Ok(if reasons.any(|reason| reason == SELF_HARM) {
+		Some(SELF_HARM)
+	} else {
+		first
+	})
 }
 
 async fn over_caps(
@@ -780,6 +881,7 @@ pub(super) async fn turn_at(
 pub(super) async fn data_loss_after_delivery(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
 	turn_id: Option<Uuid>
 ) -> SupportResult<Option<Outcome>> {
@@ -801,7 +903,7 @@ pub(super) async fn data_loss_after_delivery(
 		return Ok(None);
 	}
 	Ok(Some(
-		hand_off(db, cipher, ticket, Handoff {
+		hand_off(db, cipher, agent, ticket, Handoff {
 			reason: DATA_LOSS,
 			note: None,
 			run_id: None,
@@ -812,7 +914,7 @@ pub(super) async fn data_loss_after_delivery(
 	))
 }
 
-async fn raise_priority(
+pub(super) async fn raise_priority(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	reason: &str
@@ -875,6 +977,7 @@ pub(super) enum Stopped {
 pub(super) async fn apply_stop(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
 	contact: &support_contacts::Model,
 	stop: Stop
@@ -900,12 +1003,7 @@ pub(super) async fn apply_stop(
 		};
 		return Ok(Stopped::Solved(Box::new((solved, user))));
 	}
-	let ticket = if stop == Stop::HandOff(SELF_HARM) {
-		raise_priority(db, ticket, SELF_HARM).await?
-	} else {
-		ticket
-	};
-	let outcome = hand_off(db, cipher, ticket, Handoff {
+	let outcome = hand_off(db, cipher, agent, ticket, Handoff {
 		reason: stop.reason(),
 		note: None,
 		run_id: None,
@@ -952,6 +1050,9 @@ pub(super) async fn start(
 		.ok_or(SupportError::NotFound)?;
 	require_on(&settings, &peek)?;
 	startable(&peek, Utc::now().fixed_offset())?;
+	if stop_for_self_harm(&state, cipher, &settings, path.id).await? {
+		return Err(handed_off(SELF_HARM));
+	}
 	let caught_up = screening::catch_up(&state, path.id).await?;
 	if caught_up.handed {
 		return Err(handed_off(SCREENED));
@@ -1002,21 +1103,9 @@ pub(super) async fn start(
 		stop = Some(Stop::HandOff("agent_error"));
 	}
 	if let Some(stop) = stop {
-		let number = ticket.number;
-		let ticket_id = ticket.id;
-		let stopped = apply_stop(&txn, cipher, ticket, &contact, stop).await?;
+		let stopped = apply_stop(&txn, cipher, agent, ticket, &contact, stop).await?;
 		txn.commit().await?;
 		after_stop(&state, &stopped).await;
-		if stop == Stop::HandOff(SELF_HARM)
-			&& let Err(error) = pacing::raise(
-				&state,
-				alerts::SAFETY_THREAT,
-				json!({ "ticket_id": ticket_id, "number": number })
-			)
-			.await
-		{
-			tracing::warn!(%error, "couldn't raise the safety alert");
-		}
 		if expired {
 			fanout::check_breaker(&state).await;
 		}
@@ -1315,7 +1404,7 @@ pub(super) async fn end(
 			&& data_loss_answered(&txn, ticket.id).await?
 		{
 			Some(
-				hand_off(&txn, cipher, ticket, Handoff {
+				hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
 					reason: DATA_LOSS,
 					note: None,
 					run_id: None,
@@ -1370,7 +1459,7 @@ pub(super) async fn end(
 		let handed =
 			if may_act(&ticket, now) && failed_twice(&txn, &ticket).await? {
 				Some(
-					hand_off(&txn, cipher, ticket, Handoff {
+					hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
 						reason: "agent_error",
 						note: None,
 						run_id: None,

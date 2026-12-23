@@ -651,6 +651,7 @@ impl Default for SupportAgentSettings {
 				"self harm",
 				"kill yourself",
 				"i will kill you",
+				"i'll kill you",
 				"i'm going to kill you",
 				"i will hurt you"
 			]),

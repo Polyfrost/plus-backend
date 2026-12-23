@@ -725,7 +725,7 @@ pub(super) async fn land_discord(
 
 	let mut held_ticket = None;
 	if let Some(ticket) = &current
-		&& intake::holds_for_choice(&txn, contact.id, ticket, content, message.attachments)
+		&& intake::holds_for_choice(&txn, &context, ticket, content, message.attachments)
 			.await?
 	{
 		held_ticket = Some(ticket.clone());
@@ -1247,7 +1247,7 @@ async fn interaction(
 			};
 			let handed = match stop {
 				Some(reason) => Some(
-					hand_off(&txn, cipher, ticket.clone(), Handoff {
+					hand_off(&txn, cipher, &all.support_agent, ticket.clone(), Handoff {
 						reason,
 						note: None,
 						run_id: None,

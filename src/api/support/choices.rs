@@ -230,7 +230,7 @@ pub(super) async fn decide_as_new(
 		idempotency_key: None
 	})
 	.await?;
-	let plan = assign::plan_new(db, context.agent, &ticket).await?;
+	let plan = assign::plan_new(db, context.agent, &ticket, &first_content).await?;
 	let (ticket, welcome) = tickets::write_welcome(
 		db,
 		context.cipher,

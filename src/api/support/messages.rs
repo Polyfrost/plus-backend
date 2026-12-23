@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::{
 	api::support::{
 		SupportResult,
+		agent::triage::{ACK_WORDS, THANKS_WORDS},
 		copy,
 		guardrails,
 		kb,
@@ -451,10 +452,22 @@ pub(super) async fn unread_counts(
 	Ok(counts)
 }
 
-const UNSOLVED_WORDS: &[&str] = &[
-	"not", "isn't", "isnt", "didn't", "didnt", "doesn't", "doesnt", "still", "can't",
-	"cant", "won't", "wont", "broken"
+const ACK_MAX_CHARS: usize = 20;
+
+/// Words that only add to a thank-you, as in "thanks again" or "thanks for the help".
+const THANKS_EXTRAS: &[&str] = &[
+	"again", "so", "much", "very", "a", "lot", "for", "your", "help", "man", "bro",
+	"fixing"
 ];
+const DONE_WORDS: &[&str] = &[
+	"works", "worked", "working", "now", "fine", "fixed", "solved", "resolved", "sorted",
+	"figured", "out", "all", "good", "nvm", "never", "mind", "will", "try", "i", "i'll",
+	"ill", "it's", "its", "that", "this", "the", "yes", "yep", "yeah", "lol", "bye"
+];
+/// Only count in a message that opens like a request to close ("you can close this"),
+/// since "it can close now" may be about the game.
+const CLOSE_WORDS: &[&str] = &["can", "close", "ticket", "please", "pls"];
+const CLOSE_OPENERS: &[&str] = &["you", "close", "nvm", "please", "pls"];
 
 fn words(content: &str) -> Vec<String> {
 	content
@@ -466,13 +479,28 @@ fn words(content: &str) -> Vec<String> {
 		.collect()
 }
 
+/// Every word has to be a known thanks or "it works" word, so a short report in any
+/// language ("crashes again", "sigue fallando") is never taken for a thank-you.
 pub(super) fn is_acknowledgement(content: &str, attachments: usize) -> bool {
-	attachments == 0
-		&& content.trim().chars().count() <= 20
-		&& !content.contains('?')
-		&& !words(content)
-			.iter()
-			.any(|word| UNSOLVED_WORDS.contains(&word.as_str()))
+	if attachments > 0
+		|| content.contains('?')
+		|| content.trim().chars().count() > ACK_MAX_CHARS
+	{
+		return false;
+	}
+	let words = words(content);
+	let listed = |list: &[&str], word: &String| list.contains(&word.as_str());
+	let thanks = words.iter().any(|word| listed(THANKS_WORDS, word));
+	let closing = words
+		.first()
+		.is_some_and(|word| listed(CLOSE_OPENERS, word))
+		&& words.iter().any(|word| word == "close");
+	words.iter().all(|word| {
+		listed(ACK_WORDS, word)
+			|| listed(DONE_WORDS, word)
+			|| (thanks && listed(THANKS_EXTRAS, word))
+			|| (closing && listed(CLOSE_WORDS, word))
+	})
 }
 
 const FIX_PHRASES: &[&[&str]] = &[
@@ -609,6 +637,33 @@ mod tests {
 		assert!(is_acknowledgement("ty 👍", 0));
 		assert!(!is_acknowledgement("thanks", 1));
 		assert!(is_acknowledgement("thanks again", 0));
+		for text in [
+			"",
+			"👍",
+			"works now",
+			"It worked!",
+			"Figured it out",
+			"thanks for the help",
+			"Thanks for fixing!",
+			"will try",
+			"nvm fixed",
+			"you can close this",
+			"nvm close the ticket",
+			"please close ticket"
+		] {
+			assert!(is_acknowledgement(text, 0), "{text}");
+		}
+		for text in [
+			"crashes again",
+			"sigue fallando",
+			"human pls",
+			"please",
+			"nvm I'll kill myself",
+			"fixed menu, broken",
+			"it can close now"
+		] {
+			assert!(!is_acknowledgement(text, 0), "{text}");
+		}
 		assert!(!is_acknowledgement("is it fixed?", 0));
 		assert!(!is_acknowledgement("still broken", 0));
 		assert!(!is_acknowledgement("it doesn\u{2019}t work", 0));

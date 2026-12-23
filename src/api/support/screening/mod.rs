@@ -613,7 +613,8 @@ async fn record_flags(
 ) -> SupportResult<bool> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let screening = &settings.support_agent.screening;
+	let agent = &settings.support_agent;
+	let screening = &agent.screening;
 	let now = Utc::now();
 	let txn = state.database.begin().await?;
 	let Some(peek) = SupportTickets::find_by_id(ticket_id).one(&txn).await? else {
@@ -720,7 +721,7 @@ async fn record_flags(
 	let mut outcomes = Vec::new();
 	if let Some(flag) = first {
 		outcomes.push(
-			hand_off(&txn, cipher, ticket.clone(), Handoff {
+			hand_off(&txn, cipher, agent, ticket.clone(), Handoff {
 				reason: SCREENED,
 				note: None,
 				run_id: None,
@@ -752,7 +753,7 @@ async fn record_flags(
 			.await?;
 		for other in others {
 			outcomes.push(
-				hand_off(&txn, cipher, other, Handoff {
+				hand_off(&txn, cipher, agent, other, Handoff {
 					reason: SCREENED,
 					note: None,
 					run_id: None,

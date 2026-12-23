@@ -21,6 +21,7 @@ use crate::api::support::{
 	agent::pacing,
 	contacts,
 	events,
+	guardrails,
 	settings::{AgentMode, SupportAgentSettings}
 };
 
@@ -59,7 +60,8 @@ fn welcome_mode(
 pub(in crate::api) async fn plan_new(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
-	ticket: &support_tickets::Model
+	ticket: &support_tickets::Model,
+	content: &str
 ) -> Result<Plan, DbErr> {
 	let leave = |welcome| Plan {
 		welcome,
@@ -75,7 +77,13 @@ pub(in crate::api) async fn plan_new(
 	if mode == AgentMode::Off {
 		return Ok(leave(AgentMode::Off));
 	}
-	Ok(match pause_reason(db, agent, ticket).await? {
+	// `sweep_self_harm` hands it to a person with crisis help, even with no agent running.
+	let paused = if guardrails::has_phrase(content, &agent.self_harm_keywords) {
+		None
+	} else {
+		pause_reason(db, agent, ticket).await?
+	};
+	Ok(match paused {
 		Some(reason) => Plan {
 			welcome: AgentMode::Off,
 			intake: Intake::Pause(reason)
