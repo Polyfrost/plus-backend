@@ -2,6 +2,7 @@ use chrono::Utc;
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportAssignment, SupportAuthorKind, SupportTicketStatus},
+	support_alerts,
 	support_messages,
 	support_tickets,
 	user
@@ -24,7 +25,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			agent::{pacing, turns::raise_priority},
+			agent::turns::raise_priority,
 			alerts,
 			cards::Card,
 			contacts,
@@ -67,7 +68,7 @@ pub(in crate::api) enum Outcome {
 		note: Option<Box<support_messages::Model>>,
 		line: Box<support_messages::Model>,
 		queued: bool,
-		safety: bool,
+		alert: Option<Box<support_alerts::Model>>,
 		user: Option<Box<user::Model>>
 	},
 	Stopped(support_tickets::Model),
@@ -113,23 +114,57 @@ pub(in crate::api) async fn hand_off(
 	if ticket.status == SupportTicketStatus::Closed {
 		return Ok(Outcome::Skipped(ticket));
 	}
-	if ticket.assignment != Some(SupportAssignment::Agent) {
-		if ticket.info_gathering_since.is_some() {
-			let ticket =
-				stop_gathering(db, ticket, handoff.reason, handoff.extra).await?;
-			return Ok(Outcome::Stopped(ticket));
-		}
+	let agent_owned = ticket.assignment == Some(SupportAssignment::Agent);
+	if !agent_owned && ticket.info_gathering_since.is_none() {
 		return Ok(Outcome::Skipped(ticket));
 	}
 	let safety = guardrails::safety_reason(handoff.reason);
-	let ticket = if safety {
-		raise_priority(db, ticket, handoff.reason).await?
+	let (ticket, alert) = if safety {
+		let ticket = raise_priority(db, ticket, handoff.reason).await?;
+		let alert = alerts::raise(
+			db,
+			alerts::SAFETY_THREAT,
+			json!({ "ticket_id": ticket.id, "number": ticket.number })
+		)
+		.await?;
+		(ticket, Some(Box::new(alert)))
 	} else {
-		ticket
+		(ticket, None)
 	};
+	if !agent_owned && !safety {
+		let ticket = stop_gathering(db, ticket, handoff.reason, handoff.extra).await?;
+		return Ok(Outcome::Stopped(ticket));
+	}
 	let contact = contacts::by_id(db, ticket.contact_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
+	let user = match contact.user_id {
+		Some(id) => User::find_by_id(id).one(db).await?,
+		None => None
+	};
+	if !agent_owned {
+		let ticket = stop_gathering(db, ticket, handoff.reason, handoff.extra).await?;
+		let text = localized::crisis(ticket.language.as_deref());
+		let line = messages::system_line(db, cipher, ticket.id, text).await?;
+		let queued = discord::line_as(
+			db,
+			cipher,
+			&contact,
+			&ticket,
+			text,
+			json!([]),
+			Card::system()
+		)
+		.await?;
+		return Ok(Outcome::Handed {
+			ticket,
+			note: None,
+			line: Box::new(line),
+			queued: queued.is_some(),
+			alert,
+			user: user.map(Box::new)
+		});
+	}
 	let note = match handoff.note {
 		Some(content) => Some(
 			messages::insert(db, cipher, NewMessage {
@@ -218,16 +253,12 @@ pub(in crate::api) async fn hand_off(
 		.await?;
 		ticket
 	};
-	let user = match contact.user_id {
-		Some(id) => User::find_by_id(id).one(db).await?,
-		None => None
-	};
 	Ok(Outcome::Handed {
 		ticket,
 		note: note.map(Box::new),
 		line: Box::new(line),
 		queued: queued.is_some(),
-		safety,
+		alert,
 		user: user.map(Box::new)
 	})
 }
@@ -240,7 +271,7 @@ pub(in crate::api) async fn after(state: &ApiState, outcome: &Outcome) {
 			note,
 			line,
 			queued,
-			safety,
+			alert,
 			user
 		} => {
 			if *queued {
@@ -255,15 +286,8 @@ pub(in crate::api) async fn after(state: &ApiState, outcome: &Outcome) {
 				announce_messages(state, user, ticket, vec![(**line).clone()]).await;
 				announce_ticket(state, user, ticket).await;
 			}
-			if *safety
-				&& let Err(error) = pacing::raise(
-					state,
-					alerts::SAFETY_THREAT,
-					json!({ "ticket_id": ticket.id, "number": ticket.number })
-				)
-				.await
-			{
-				tracing::warn!(%error, "couldn't raise the safety alert");
+			if let Some(alert) = alert {
+				alerts::announce(runtime, alert);
 			}
 		}
 		Outcome::Stopped(ticket) => runtime.staff_events().ticket_updated(ticket),

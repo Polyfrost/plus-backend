@@ -456,7 +456,12 @@ const ACK_MAX_CHARS: usize = 20;
 
 /// Words that only add to a thank-you, as in "thanks again" or "thanks for the help".
 const THANKS_EXTRAS: &[&str] = &[
-	"again", "so", "much", "very", "a", "lot", "for", "the", "your", "help", "man", "bro"
+	"again", "so", "much", "very", "a", "lot", "for", "your", "help", "man", "bro"
+];
+const DONE_WORDS: &[&str] = &[
+	"works", "working", "now", "fine", "fixed", "solved", "resolved", "sorted", "all",
+	"good", "nvm", "never", "mind", "will", "try", "i'll", "ill", "it's", "its", "that",
+	"this", "the", "yes", "yep", "yeah", "lol", "bye"
 ];
 
 fn words(content: &str) -> Vec<String> {
@@ -469,8 +474,8 @@ fn words(content: &str) -> Vec<String> {
 		.collect()
 }
 
-/// Only known thanks and "it works" phrases count, so a short report in any language
-/// ("crashes again", "sigue fallando") is never taken for a thank-you.
+/// Every word has to be a known thanks or "it works" word, so a short report in any
+/// language ("crashes again", "sigue fallando") is never taken for a thank-you.
 pub(super) fn is_acknowledgement(content: &str, attachments: usize) -> bool {
 	if attachments > 0
 		|| content.contains('?')
@@ -479,14 +484,13 @@ pub(super) fn is_acknowledgement(content: &str, attachments: usize) -> bool {
 		return false;
 	}
 	let words = words(content);
-	let known = |word: &String| ACK_WORDS.contains(&word.as_str());
-	let thanks = words
-		.iter()
-		.any(|word| THANKS_WORDS.contains(&word.as_str()));
-	reads_like_fix(content)
-		|| words.iter().all(|word| {
-			known(word) || (thanks && THANKS_EXTRAS.contains(&word.as_str()))
-		})
+	let listed = |list: &[&str], word: &String| list.contains(&word.as_str());
+	let thanks = words.iter().any(|word| listed(THANKS_WORDS, word));
+	words.iter().all(|word| {
+		listed(ACK_WORDS, word)
+			|| listed(DONE_WORDS, word)
+			|| (thanks && listed(THANKS_EXTRAS, word))
+	})
 }
 
 const FIX_PHRASES: &[&[&str]] = &[
@@ -623,10 +627,24 @@ mod tests {
 		assert!(is_acknowledgement("ty 👍", 0));
 		assert!(!is_acknowledgement("thanks", 1));
 		assert!(is_acknowledgement("thanks again", 0));
-		for text in ["", "👍", "works now", "thanks for the help", "vielen dank"] {
+		for text in [
+			"",
+			"👍",
+			"works now",
+			"thanks for the help",
+			"will try",
+			"nvm fixed"
+		] {
 			assert!(is_acknowledgement(text, 0), "{text}");
 		}
-		for text in ["crashes again", "sigue fallando", "human pls", "kill myself"] {
+		for text in [
+			"crashes again",
+			"sigue fallando",
+			"human pls",
+			"nvm I'll kill myself",
+			"fixed menu, broken",
+			"it can close now"
+		] {
 			assert!(!is_acknowledgement(text, 0), "{text}");
 		}
 		assert!(!is_acknowledgement("is it fixed?", 0));

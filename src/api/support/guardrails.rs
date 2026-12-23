@@ -13,6 +13,7 @@ use crate::api::support::{
 const PHRASE_CHARS: usize = 80;
 pub(super) const SELF_HARM: &str = "self_harm";
 pub(super) const HUMAN_ONLY: &str = "human_only";
+pub(super) const HUMAN: &str = "human";
 
 /// Hand-off reasons where someone may be in danger. The agent picks its own reason
 /// text, so anything starting with `self_harm` counts.
@@ -381,7 +382,7 @@ pub(super) fn person_reason(
 	} else if has_phrase(text, &agent.human_only_keywords) {
 		Some(HUMAN_ONLY)
 	} else if has_phrase(&without_ai_question(text), &agent.human_keywords) {
-		Some("human")
+		Some(HUMAN)
 	} else {
 		None
 	}

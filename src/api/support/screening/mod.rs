@@ -372,8 +372,7 @@ struct Flag {
 	layer: i16,
 	layer_name: &'static str,
 	reason: &'static str,
-	refused: bool,
-	self_harm: bool
+	refused: bool
 }
 
 fn layer_name(layer: i16, mode: Mode) -> &'static str {
@@ -446,11 +445,6 @@ pub(in crate::api) async fn screen(
 			continue;
 		}
 		let text_hash = hash(&probe.text);
-		let self_harm = probe.item.source == MESSAGE
-			&& guardrails::has_phrase(
-				&probe.text,
-				&settings.support_agent.self_harm_keywords
-			);
 		if let Some(found) = probe.local(screening) {
 			flags.push(Flag {
 				item: probe.item.clone(),
@@ -458,8 +452,7 @@ pub(in crate::api) async fn screen(
 				layer: LOCAL,
 				layer_name: layer_name(LOCAL, probe.mode),
 				reason: found.reason,
-				refused: false,
-				self_harm
+				refused: false
 			});
 			continue;
 		}
@@ -498,8 +491,7 @@ pub(in crate::api) async fn screen(
 				layer: CLASSIFIER,
 				layer_name: CLASSIFIER_NAME,
 				reason,
-				refused: false,
-				self_harm
+				refused: false
 			}),
 			Ok(Verdict::Refused) => flags.push(Flag {
 				item: probe.item.clone(),
@@ -507,8 +499,7 @@ pub(in crate::api) async fn screen(
 				layer: CLASSIFIER,
 				layer_name: CLASSIFIER_NAME,
 				reason: REFUSED,
-				refused: true,
-				self_harm
+				refused: true
 			}),
 			Err(why) => {
 				if why != Unscreened::Failed {
@@ -528,8 +519,15 @@ pub(in crate::api) async fn screen(
 		}
 	}
 	if !flags.is_empty() {
+		let self_harm = probes.iter().any(|probe| {
+			probe.item.source == MESSAGE
+				&& guardrails::has_phrase(
+					&probe.text,
+					&settings.support_agent.self_harm_keywords
+				)
+		});
 		result.flagged = flags.len();
-		result.handed = record_flags(state, ticket.id, flags).await?;
+		result.handed = record_flags(state, ticket.id, flags, self_harm).await?;
 	}
 	Ok(result)
 }
@@ -619,7 +617,8 @@ fn cut_off(contact: &support_contacts::Model, now: DateTime<Utc>) -> bool {
 async fn record_flags(
 	state: &ApiState,
 	ticket_id: Uuid,
-	flags: Vec<Flag>
+	flags: Vec<Flag>,
+	self_harm: bool
 ) -> SupportResult<bool> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
@@ -731,11 +730,7 @@ async fn record_flags(
 	if let Some(flag) = first {
 		outcomes.push(
 			hand_off(&txn, cipher, ticket.clone(), Handoff {
-				reason: if flags.iter().any(|flag| flag.self_harm) {
-					SELF_HARM
-				} else {
-					SCREENED
-				},
+				reason: if self_harm { SELF_HARM } else { SCREENED },
 				note: None,
 				run_id: None,
 				turn_id: None,
