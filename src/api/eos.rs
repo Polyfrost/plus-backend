@@ -127,7 +127,10 @@ impl EosClient {
 			.post(format!("{EPIC_API}/auth/v1/oauth/token"))
 			.timeout(EPIC_TIMEOUT)
 			.basic_auth(&self.client_id, Some(&self.client_secret))
-			.form(&[("grant_type", "client_credentials")])
+			.form(&[
+				("grant_type", "client_credentials"),
+				("deployment_id", self.deployment_id.as_str()),
+			])
 			.send()
 			.await?
 			.error_for_status()?
