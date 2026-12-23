@@ -489,6 +489,38 @@ async fn stop_for_self_harm(
 	Ok(true)
 }
 
+/// Runs [`stop_for_self_harm`] on tickets with a recent player message, so the crisis
+/// help doesn't wait for an agent that is busy, out of budget or offline.
+pub(in crate::api) async fn sweep_self_harm(state: &ApiState) -> SupportResult<()> {
+	let cipher = state.support_runtime.cipher()?;
+	let settings = state.settings.get();
+	let ids: Vec<Uuid> = SupportTickets::find()
+		.select_only()
+		.column(support_tickets::Column::Id)
+		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
+		.filter(support_tickets::Column::GreetingHoldAt.is_null())
+		.filter(Expr::cust(
+			"(support_tickets.assignment = 'agent' OR support_tickets.info_gathering_since \
+			 IS NOT NULL)"
+		))
+		.filter(Expr::cust(
+			"EXISTS (SELECT 1 FROM support_messages m WHERE m.ticket_id = \
+			 support_tickets.id AND m.author_kind = 'contact' AND NOT m.internal AND NOT \
+			 m.awaiting_choice AND m.deleted_at IS NULL AND m.created_at > now() - \
+			 INTERVAL '10 minutes')"
+		))
+		.into_tuple()
+		.all(&state.database)
+		.await?;
+	for id in ids {
+		if let Err(error) = stop_for_self_harm(state, cipher, &settings, id).await {
+			// Expected when the agent is off or paused on the ticket.
+			tracing::debug!(%error, ticket_id = %id, "skipped the self-harm check");
+		}
+	}
+	Ok(())
+}
+
 pub(in crate::api) async fn asks_for_person(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,

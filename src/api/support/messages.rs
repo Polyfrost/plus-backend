@@ -460,9 +460,9 @@ const THANKS_EXTRAS: &[&str] = &[
 	"fixing"
 ];
 const DONE_WORDS: &[&str] = &[
-	"works", "worked", "working", "now", "fine", "fixed", "solved", "resolved", "sorted", "all",
-	"good", "nvm", "never", "mind", "will", "try", "i'll", "ill", "it's", "its", "that",
-	"this", "the", "yes", "yep", "yeah", "lol", "bye"
+	"works", "worked", "working", "now", "fine", "fixed", "solved", "resolved", "sorted",
+	"figured", "out", "all", "good", "nvm", "never", "mind", "will", "try", "i", "i'll",
+	"ill", "it's", "its", "that", "this", "the", "yes", "yep", "yeah", "lol", "bye"
 ];
 /// Only count in a message that opens like a request to close ("you can close this"),
 /// since "it can close now" may be about the game.
@@ -642,6 +642,7 @@ mod tests {
 			"👍",
 			"works now",
 			"It worked!",
+			"Figured it out",
 			"thanks for the help",
 			"Thanks for fixing!",
 			"will try",

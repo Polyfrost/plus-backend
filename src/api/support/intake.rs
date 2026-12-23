@@ -109,7 +109,6 @@ pub(super) async fn holds_for_choice(
 ) -> Result<bool, DbErr> {
 	if ticket.status != SupportTicketStatus::Resolved
 		|| guardrails::has_phrase(content, &context.agent.self_harm_keywords)
-		|| guardrails::wants_person(content, context.agent)
 	{
 		return Ok(false);
 	}
@@ -117,7 +116,8 @@ pub(super) async fn holds_for_choice(
 	Ok(match choices::waiting_for(db, context.contact.id).await? {
 		Some(choice) => choice.ticket_id == ticket.id,
 		None =>
-			!messages::is_acknowledgement(content, attachments)
+			!guardrails::wants_person(content, context.agent)
+				&& !messages::is_acknowledgement(content, attachments)
 				&& !just_solved(ticket.resolved_at, Utc::now().fixed_offset()),
 	})
 }

@@ -77,7 +77,7 @@ pub(in crate::api) async fn plan_new(
 	if mode == AgentMode::Off {
 		return Ok(leave(AgentMode::Off));
 	}
-	// Starting its turn hands it to a person with crisis help, before any pause check or model call.
+	// `sweep_self_harm` hands it to a person with crisis help, even with no agent running.
 	let paused = if guardrails::has_phrase(content, &agent.self_harm_keywords) {
 		None
 	} else {
