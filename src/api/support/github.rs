@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use crate::commands::ServeArgs;
+use crate::{api::state::USER_AGENT, commands::ServeArgs};
 
 const API: &str = "https://api.github.com";
 const GRAPHQL: &str = "https://api.github.com/graphql";
@@ -280,6 +280,15 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 		.collect()
 }
 
+/// GitHub answers 403 to requests without a user agent.
+fn direct_client() -> Option<Client> {
+	Client::builder()
+		.redirect(Policy::none())
+		.user_agent(USER_AGENT)
+		.build()
+		.ok()
+}
+
 impl GitHubApp {
 	pub(in crate::api) fn from_args(args: &ServeArgs) -> Self {
 		let app_id = args.github_app_id.trim();
@@ -307,7 +316,7 @@ impl GitHubApp {
 			webhook_secret: (!secret.is_empty()).then(|| secret.as_bytes().to_vec()),
 			tokens: Cache::builder().time_to_live(TOKEN_TTL).build(),
 			bug_labels: Cache::builder().time_to_live(BUG_LABEL_TTL).build(),
-			direct: Client::builder().redirect(Policy::none()).build().ok(),
+			direct: direct_client(),
 			failures: AtomicU32::new(0),
 			health: Mutex::new(Health::default())
 		}
@@ -850,13 +859,17 @@ async fn read<T: for<'de> Deserialize<'de>>(
 
 #[cfg(test)]
 mod tests {
-	use std::sync::{Mutex, atomic::AtomicU32};
+	use std::{
+		sync::{Mutex, atomic::AtomicU32},
+		time::Duration
+	};
 
 	use chrono::{TimeDelta, Utc};
 	use hmac::{Hmac, Mac};
 	use moka::future::Cache;
 	use reqwest::StatusCode;
 	use sha2::Sha256;
+	use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
 	use super::{
 		FoundCode,
@@ -866,7 +879,9 @@ mod tests {
 		Health,
 		RepoInfo,
 		SearchPage,
+		USER_AGENT,
 		decode_hex,
+		direct_client,
 		reached,
 		repo_of_api_url,
 		signature_matches
@@ -961,6 +976,27 @@ mod tests {
 		assert!(health.ok(true, start + TimeDelta::minutes(45)));
 		assert!(!health.ok(true, start + TimeDelta::minutes(51)));
 		assert_eq!(health.last_success, Some(start + TimeDelta::minutes(11)));
+	}
+
+	#[tokio::test]
+	async fn direct_reads_name_a_user_agent() -> Result<(), Box<dyn std::error::Error>> {
+		// main installs the provider in production
+		let _ = rustls::crypto::ring::default_provider().install_default();
+		let listener = TcpListener::bind("127.0.0.1:0").await?;
+		let url = format!("http://{}/", listener.local_addr()?);
+		let client = direct_client().ok_or("no client")?;
+		let request = tokio::spawn(client.get(url).send());
+		let sent = timeout(Duration::from_secs(10), async {
+			let (mut stream, _) = listener.accept().await?;
+			let mut sent = Vec::new();
+			while !sent.ends_with(b"\r\n\r\n") && stream.read_buf(&mut sent).await? > 0 {}
+			Ok::<_, std::io::Error>(sent)
+		})
+		.await??;
+		let sent = String::from_utf8_lossy(&sent).to_lowercase();
+		request.abort();
+		assert!(sent.contains(&format!("user-agent: {}", USER_AGENT.to_lowercase())));
+		Ok(())
 	}
 
 	#[test]

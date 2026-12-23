@@ -159,7 +159,7 @@ const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_IDLE_PER_HOST: usize = 32;
 
-const USER_AGENT: &str = "PolyPlus Backend";
+pub(crate) const USER_AGENT: &str = "PolyPlus Backend";
 
 #[derive(Debug, Clone)]
 pub(super) struct ApiState(Arc<ApiStateInner>);
