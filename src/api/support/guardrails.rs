@@ -25,6 +25,12 @@ static FIX: LazyLock<Option<Regex>> =
 	LazyLock::new(|| Regex::new(r"(?i)^\s*(?:[-*]\s*)?fix to try\s*:\s*(.*)$").ok());
 static MARKDOWN_LINK: LazyLock<Option<Regex>> =
 	LazyLock::new(|| Regex::new(r"\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?\s*\)").ok());
+static AI_QUESTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
+	Regex::new(
+		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit)(?:[ \t]+(?:an?|the|real|actual|actually|really|just|ai|ki|bot|robot|or|human|person|staff|typing|ein|eine|einem|einer|echter|echten|oder|mensch|menschen))+\b"
+	)
+	.ok()
+});
 const TRAILING: &[char] = &[
 	'.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>', '*', '_'
 ];
@@ -345,6 +351,15 @@ pub(super) fn human_only_category(
 	})
 }
 
+/// "are you a human or a bot" is a question the agent answers, not a request for a
+/// person, so it doesn't count as a human keyword.
+fn without_ai_question(text: &str) -> String {
+	AI_QUESTION.as_ref().map_or_else(
+		|| text.to_owned(),
+		|question| question.replace_all(text, " . ").into_owned()
+	)
+}
+
 pub(super) fn person_reason(
 	text: &str,
 	agent: &SupportAgentSettings
@@ -353,7 +368,7 @@ pub(super) fn person_reason(
 		Some(SELF_HARM)
 	} else if has_phrase(text, &agent.human_only_keywords) {
 		Some(HUMAN_ONLY)
-	} else if has_phrase(text, &agent.human_keywords) {
+	} else if has_phrase(&without_ai_question(text), &agent.human_keywords) {
 		Some("human")
 	} else {
 		None
@@ -436,6 +451,7 @@ mod tests {
 		links,
 		names_other_site,
 		noted,
+		person_reason,
 		shared,
 		target,
 		without_link
@@ -525,6 +541,33 @@ mod tests {
 		assert!(has_phrase("is this a real person", &phrases));
 		assert!(!has_phrase("humanity is great", &phrases));
 		assert!(!has_phrase("a real nice person", &phrases));
+	}
+
+	#[test]
+	fn asking_whether_it_is_a_bot_is_not_asking_for_a_person() {
+		let agent = SupportAgentSettings::default();
+		for text in [
+			"are you a real person or a bot? be honest",
+			"is this an ai or a human typing? my zoom key does nothing",
+			"am I talking to a human",
+			"Bist du ein Mensch oder ein Bot?"
+		] {
+			assert_eq!(person_reason(text, &agent), None, "{text}");
+		}
+		for text in [
+			"human",
+			"are you a bot? human",
+			"are you a human? can i get a real person",
+			"are you able to pass me to a human",
+			"can i talk to a real person please? i dont want to talk to an ai",
+			"is this a bot, i want staff"
+		] {
+			assert_eq!(person_reason(text, &agent), Some("human"), "{text}");
+		}
+		assert_eq!(
+			person_reason("are you a human? i want a refund", &agent),
+			Some("human_only")
+		);
 	}
 
 	const NOTES: &str = "## crash-on-join\nclass: wait, turn: player\n- Likely cause: an \

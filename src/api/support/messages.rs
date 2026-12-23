@@ -451,8 +451,28 @@ pub(super) async fn unread_counts(
 	Ok(counts)
 }
 
+const UNSOLVED_WORDS: &[&str] = &[
+	"not", "isn't", "isnt", "didn't", "didnt", "doesn't", "doesnt", "still", "can't",
+	"cant", "won't", "wont", "broken"
+];
+
+fn words(content: &str) -> Vec<String> {
+	content
+		.to_lowercase()
+		.replace('\u{2019}', "'")
+		.split(|character: char| !(character.is_alphanumeric() || character == '\''))
+		.filter(|word| !word.is_empty())
+		.map(str::to_owned)
+		.collect()
+}
+
 pub(super) fn is_acknowledgement(content: &str, attachments: usize) -> bool {
-	attachments == 0 && content.trim().chars().count() <= 20 && !content.contains('?')
+	attachments == 0
+		&& content.trim().chars().count() <= 20
+		&& !content.contains('?')
+		&& !words(content)
+			.iter()
+			.any(|word| UNSOLVED_WORDS.contains(&word.as_str()))
 }
 
 const FIX_PHRASES: &[&[&str]] = &[
@@ -483,12 +503,8 @@ pub(super) fn reads_like_fix(content: &str) -> bool {
 	if content.contains('?') || content.chars().count() > FIX_MAX_CHARS {
 		return false;
 	}
-	let lower = content.to_lowercase().replace('\u{2019}', "'");
-	let words: Vec<&str> = lower
-		.split(|character: char| !(character.is_alphanumeric() || character == '\''))
-		.filter(|word| !word.is_empty())
-		.collect();
-	if words.iter().any(|word| FIX_DOUBTS.contains(word)) {
+	let words = words(content);
+	if words.iter().any(|word| FIX_DOUBTS.contains(&word.as_str())) {
 		return false;
 	}
 	FIX_PHRASES
@@ -592,7 +608,10 @@ mod tests {
 		assert!(is_acknowledgement("thanks", 0));
 		assert!(is_acknowledgement("ty 👍", 0));
 		assert!(!is_acknowledgement("thanks", 1));
+		assert!(is_acknowledgement("thanks again", 0));
 		assert!(!is_acknowledgement("is it fixed?", 0));
+		assert!(!is_acknowledgement("still broken", 0));
+		assert!(!is_acknowledgement("it doesn\u{2019}t work", 0));
 		assert!(!is_acknowledgement(
 			"it still crashes when I open the menu",
 			0
