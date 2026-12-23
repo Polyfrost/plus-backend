@@ -199,9 +199,11 @@ pub(super) fn guardrail_failed() -> SupportError {
 	)
 }
 
+#[expect(clippy::too_many_arguments, reason = "what the held reply is recorded with")]
 pub(super) async fn fail_guardrail(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
 	message_id: i64,
 	problem: &str,
@@ -216,7 +218,7 @@ pub(super) async fn fail_guardrail(
 		json!({ "problem": problem, "message_id": message_id, "turn_id": turn_id })
 	)
 	.await?;
-	hand_off(db, cipher, ticket, Handoff {
+	hand_off(db, cipher, agent, ticket, Handoff {
 		reason: GUARDRAIL,
 		note: None,
 		run_id,
@@ -452,6 +454,7 @@ pub(super) async fn reply(
 			let outcome = fail_guardrail(
 				&txn,
 				cipher,
+				&settings.support_agent,
 				ticket,
 				message.id,
 				problem,

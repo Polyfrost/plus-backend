@@ -39,7 +39,7 @@ static AI_QUESTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
 	const FILL: &str = "(?:[ \\t]+(?:an?|the|real|actual|actually|really|just|ein|eine|einem|einer|echter|echten|una?|uma?|une))*";
 	const WHO: &str = "[ \\t]+(?:ai|ki|ia|bot|robot|human|person|staff|mensch|menschen|humano|humana|humain|persona|pessoa)";
 	Regex::new(&format!(
-		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit|eres|es-tu|tu es|você é|vc é){FILL}{WHO}(?:[ \t]+(?:or|oder|o|ou){FILL}{WHO})*\b"
+		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit|eres|es-tu|tu es|você é|vc é){FILL}{WHO}(?:[ \t]+typing)?(?:[ \t]+(?:or|oder|o|ou){FILL}{WHO})*\b"
 	))
 	.ok()
 });
@@ -575,6 +575,7 @@ mod tests {
 		for text in [
 			"are you a real person or a bot? be honest",
 			"is this an ai or a human typing? my zoom key does nothing",
+			"is this a bot typing or a real person?",
 			"am I talking to a human",
 			"Bist du ein Mensch oder ein Bot?",
 			"¿Eres un bot o un humano?"

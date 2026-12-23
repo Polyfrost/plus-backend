@@ -236,7 +236,14 @@ async fn release(
 	}
 	let moved = ticket.category != sent.ticket.category
 		|| ticket.project_ids != sent.ticket.project_ids;
-	let handed = data_loss_after_delivery(db, cipher, ticket.clone(), turn_id).await?;
+	let handed = data_loss_after_delivery(
+		db,
+		cipher,
+		&settings.support_agent,
+		ticket.clone(),
+		turn_id
+	)
+	.await?;
 	if let Some(outcome) = &handed {
 		ticket = outcome.ticket().clone();
 	}

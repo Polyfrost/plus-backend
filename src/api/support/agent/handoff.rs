@@ -25,19 +25,20 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			agent::turns::raise_priority,
+			agent::turns::{asks_for_person, raise_priority},
 			alerts,
 			cards::Card,
 			contacts,
 			discord,
 			events,
-			guardrails,
+			guardrails::{self, SELF_HARM},
 			held,
 			localized,
 			messages::{self, NewMessage},
 			ownership::{self, Owner},
 			persona,
 			player::{announce_messages, announce_ticket},
+			settings::SupportAgentSettings,
 			tickets,
 			wait
 		}
@@ -105,11 +106,14 @@ pub(super) async fn stop_gathering(
 	Ok(ticket)
 }
 
+/// An unanswered self-harm message replaces the caller's reason, so no path can hand a
+/// ticket over without the crisis help.
 pub(in crate::api) async fn hand_off(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
-	handoff: Handoff<'_>
+	mut handoff: Handoff<'_>
 ) -> SupportResult<Outcome> {
 	if ticket.status == SupportTicketStatus::Closed {
 		return Ok(Outcome::Skipped(ticket));
@@ -117,6 +121,11 @@ pub(in crate::api) async fn hand_off(
 	let agent_owned = ticket.assignment == Some(SupportAssignment::Agent);
 	if !agent_owned && ticket.info_gathering_since.is_none() {
 		return Ok(Outcome::Skipped(ticket));
+	}
+	if !guardrails::safety_reason(handoff.reason)
+		&& asks_for_person(db, cipher, agent, &ticket).await? == Some(SELF_HARM)
+	{
+		handoff.reason = SELF_HARM;
 	}
 	let safety = guardrails::safety_reason(handoff.reason);
 	let (ticket, alert) = if safety {

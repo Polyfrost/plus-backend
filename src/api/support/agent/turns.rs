@@ -476,7 +476,7 @@ async fn stop_for_self_harm(
 	{
 		return Ok(false);
 	}
-	let outcome = hand_off(&txn, cipher, ticket, Handoff {
+	let outcome = hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
 		reason: SELF_HARM,
 		note: None,
 		run_id: None,
@@ -821,6 +821,7 @@ pub(super) async fn turn_at(
 pub(super) async fn data_loss_after_delivery(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
 	turn_id: Option<Uuid>
 ) -> SupportResult<Option<Outcome>> {
@@ -842,7 +843,7 @@ pub(super) async fn data_loss_after_delivery(
 		return Ok(None);
 	}
 	Ok(Some(
-		hand_off(db, cipher, ticket, Handoff {
+		hand_off(db, cipher, agent, ticket, Handoff {
 			reason: DATA_LOSS,
 			note: None,
 			run_id: None,
@@ -916,6 +917,7 @@ pub(super) enum Stopped {
 pub(super) async fn apply_stop(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
 	contact: &support_contacts::Model,
 	stop: Stop
@@ -941,7 +943,7 @@ pub(super) async fn apply_stop(
 		};
 		return Ok(Stopped::Solved(Box::new((solved, user))));
 	}
-	let outcome = hand_off(db, cipher, ticket, Handoff {
+	let outcome = hand_off(db, cipher, agent, ticket, Handoff {
 		reason: stop.reason(),
 		note: None,
 		run_id: None,
@@ -1041,7 +1043,7 @@ pub(super) async fn start(
 		stop = Some(Stop::HandOff("agent_error"));
 	}
 	if let Some(stop) = stop {
-		let stopped = apply_stop(&txn, cipher, ticket, &contact, stop).await?;
+		let stopped = apply_stop(&txn, cipher, agent, ticket, &contact, stop).await?;
 		txn.commit().await?;
 		after_stop(&state, &stopped).await;
 		if expired {
@@ -1342,7 +1344,7 @@ pub(super) async fn end(
 			&& data_loss_answered(&txn, ticket.id).await?
 		{
 			Some(
-				hand_off(&txn, cipher, ticket, Handoff {
+				hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
 					reason: DATA_LOSS,
 					note: None,
 					run_id: None,
@@ -1397,7 +1399,7 @@ pub(super) async fn end(
 		let handed =
 			if may_act(&ticket, now) && failed_twice(&txn, &ticket).await? {
 				Some(
-					hand_off(&txn, cipher, ticket, Handoff {
+					hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
 						reason: "agent_error",
 						note: None,
 						run_id: None,

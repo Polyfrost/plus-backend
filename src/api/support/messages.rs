@@ -465,8 +465,8 @@ const DONE_WORDS: &[&str] = &[
 ];
 /// Only count in a message that opens like a request to close ("you can close this"),
 /// since "it can close now" may be about the game.
-const CLOSE_WORDS: &[&str] = &["can", "close", "ticket"];
-const CLOSE_OPENERS: &[&str] = &["you", "close", "nvm"];
+const CLOSE_WORDS: &[&str] = &["can", "close", "ticket", "please", "pls"];
+const CLOSE_OPENERS: &[&str] = &["you", "close", "nvm", "please", "pls"];
 
 fn words(content: &str) -> Vec<String> {
 	content
@@ -492,7 +492,8 @@ pub(super) fn is_acknowledgement(content: &str, attachments: usize) -> bool {
 	let thanks = words.iter().any(|word| listed(THANKS_WORDS, word));
 	let closing = words
 		.first()
-		.is_some_and(|word| listed(CLOSE_OPENERS, word));
+		.is_some_and(|word| listed(CLOSE_OPENERS, word))
+		&& words.iter().any(|word| word == "close");
 	words.iter().all(|word| {
 		listed(ACK_WORDS, word)
 			|| listed(DONE_WORDS, word)
@@ -643,7 +644,8 @@ mod tests {
 			"will try",
 			"nvm fixed",
 			"you can close this",
-			"nvm close the ticket"
+			"nvm close the ticket",
+			"please close ticket"
 		] {
 			assert!(is_acknowledgement(text, 0), "{text}");
 		}
@@ -651,6 +653,7 @@ mod tests {
 			"crashes again",
 			"sigue fallando",
 			"human pls",
+			"please",
 			"nvm I'll kill myself",
 			"fixed menu, broken",
 			"it can close now"

@@ -674,7 +674,7 @@ pub(super) async fn apply(
 		&& let Some(reason) =
 			category_stop(db, &settings.support_agent, &ticket, category_before.is_none()).await?
 	{
-		let outcome = hand_off(db, cipher, ticket, Handoff {
+		let outcome = hand_off(db, cipher, &settings.support_agent, ticket, Handoff {
 			reason,
 			note: None,
 			run_id,

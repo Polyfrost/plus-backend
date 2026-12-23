@@ -980,7 +980,7 @@ pub(super) async fn handoff(
 			SupportError::conflict("not_agent_owned", "The agent doesn't own this ticket")
 		});
 	}
-	let outcome = hand_off(&txn, cipher, ticket, Handoff {
+	let outcome = hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
 		reason,
 		note: Some(summary),
 		run_id: Some(caller.run_id),

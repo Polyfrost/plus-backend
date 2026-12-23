@@ -1247,7 +1247,7 @@ async fn interaction(
 			};
 			let handed = match stop {
 				Some(reason) => Some(
-					hand_off(&txn, cipher, ticket.clone(), Handoff {
+					hand_off(&txn, cipher, &all.support_agent, ticket.clone(), Handoff {
 						reason,
 						note: None,
 						run_id: None,

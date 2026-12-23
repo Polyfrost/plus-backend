@@ -51,15 +51,13 @@ use crate::{
 			SupportResult,
 			agent::{
 				handoff::{self, Handoff, Outcome, hand_off},
-				pacing,
-				turns::asks_for_person
+				pacing
 			},
 			contacts,
 			copy,
 			events,
-			guardrails::SELF_HARM,
 			messages,
-			settings::{AgentScreening, SupportAgentSettings},
+			settings::AgentScreening,
 			staff::views::open_json
 		}
 	},
@@ -608,19 +606,6 @@ fn cut_off(contact: &support_contacts::Model, now: DateTime<Utc>) -> bool {
 		.is_some_and(|until| until > now.fixed_offset())
 }
 
-/// A flag must not hide that the player may be in danger.
-async fn handoff_reason(
-	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
-	agent: &SupportAgentSettings,
-	ticket: &support_tickets::Model
-) -> SupportResult<&'static str> {
-	Ok(match asks_for_person(db, cipher, agent, ticket).await? {
-		Some(SELF_HARM) => SELF_HARM,
-		_ => SCREENED
-	})
-}
-
 async fn record_flags(
 	state: &ApiState,
 	ticket_id: Uuid,
@@ -736,8 +721,8 @@ async fn record_flags(
 	let mut outcomes = Vec::new();
 	if let Some(flag) = first {
 		outcomes.push(
-			hand_off(&txn, cipher, ticket.clone(), Handoff {
-				reason: handoff_reason(&txn, cipher, agent, &ticket).await?,
+			hand_off(&txn, cipher, agent, ticket.clone(), Handoff {
+				reason: SCREENED,
 				note: None,
 				run_id: None,
 				turn_id: None,
@@ -767,10 +752,9 @@ async fn record_flags(
 			.all(&txn)
 			.await?;
 		for other in others {
-			let reason = handoff_reason(&txn, cipher, agent, &other).await?;
 			outcomes.push(
-				hand_off(&txn, cipher, other, Handoff {
-					reason,
+				hand_off(&txn, cipher, agent, other, Handoff {
+					reason: SCREENED,
 					note: None,
 					run_id: None,
 					turn_id: None,

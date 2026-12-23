@@ -375,8 +375,14 @@ pub(super) async fn deliver(
 		json!({ "action": "sent", "message_id": draft.id, "actions": actions.len() })
 	)
 	.await?;
-	let handed =
-		data_loss_after_delivery(db, cipher, ticket.clone(), turn_of(&draft)).await?;
+	let handed = data_loss_after_delivery(
+		db,
+		cipher,
+		&settings.support_agent,
+		ticket.clone(),
+		turn_of(&draft)
+	)
+	.await?;
 	if let Some(outcome) = &handed {
 		ticket = outcome.ticket().clone();
 	}
@@ -531,6 +537,7 @@ pub(super) async fn send(
 			let outcome = fail_guardrail(
 				&txn,
 				cipher,
+				&settings.support_agent,
 				ticket,
 				draft.id,
 				problem,
