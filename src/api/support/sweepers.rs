@@ -60,6 +60,7 @@ use crate::{
 				pacing,
 				quality,
 				regression,
+				turns,
 				watchdog
 			},
 			bridge::announce_settled,
@@ -144,6 +145,7 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 		state.clone(),
 		state.support_runtime.agent_events().screen_wake()
 	);
+	turns::spawn_self_harm_worker(state.clone());
 	audit::spawn_audit(state.clone());
 	org_usage::spawn_usage_pull(state.clone());
 	quality::spawn_quality_check(state.clone());

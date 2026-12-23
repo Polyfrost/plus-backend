@@ -51,8 +51,7 @@ use crate::{
 			SupportResult,
 			agent::{
 				handoff::{self, Handoff, Outcome, hand_off},
-				pacing,
-				turns::sweep_self_harm
+				pacing
 			},
 			contacts,
 			copy,
@@ -829,9 +828,6 @@ pub(in crate::api) fn spawn_screening_worker(state: ApiState, wake: Arc<Notify>)
 			let _ = timeout(WORKER_INTERVAL, wake.notified()).await;
 			if state.support_runtime.cipher().is_err() {
 				continue;
-			}
-			if let Err(error) = sweep_self_harm(&state).await {
-				tracing::warn!(%error, "the self-harm sweep failed");
 			}
 			if let Err(error) = sweep(&state).await {
 				tracing::warn!(%error, "the support screening sweep failed");

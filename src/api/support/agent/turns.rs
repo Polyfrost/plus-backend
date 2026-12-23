@@ -98,6 +98,7 @@ const REOPEN_LIMIT: i64 = 2;
 const REPEAT_LIMIT: i64 = 3;
 const REPEAT_DAYS: i64 = 7;
 const HOURLY_RETRY: Duration = Duration::from_secs(60);
+const SELF_HARM_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const OWNERSHIP_EVENTS: [&str; 8] = [
 	"claim",
 	"release",
@@ -491,12 +492,10 @@ async fn stop_for_self_harm(
 
 /// Runs [`stop_for_self_harm`] on tickets with a recent player message, so the crisis
 /// help doesn't wait for an agent that is busy, out of budget or offline.
-pub(in crate::api) async fn sweep_self_harm(state: &ApiState) -> SupportResult<()> {
+async fn sweep_self_harm(state: &ApiState) -> SupportResult<()> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let ids: Vec<Uuid> = SupportTickets::find()
-		.select_only()
-		.column(support_tickets::Column::Id)
+	let tickets = SupportTickets::find()
 		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
 		.filter(support_tickets::Column::GreetingHoldAt.is_null())
 		.filter(Expr::cust(
@@ -509,16 +508,39 @@ pub(in crate::api) async fn sweep_self_harm(state: &ApiState) -> SupportResult<(
 			 m.awaiting_choice AND m.deleted_at IS NULL AND m.created_at > now() - \
 			 INTERVAL '10 minutes')"
 		))
-		.into_tuple()
 		.all(&state.database)
 		.await?;
-	for id in ids {
-		if let Err(error) = stop_for_self_harm(state, cipher, &settings, id).await {
+	for ticket in tickets {
+		// Looks before it locks, so a slow upload on one ticket can't hold up the others.
+		let agent = &settings.support_agent;
+		let checked = match asks_for_person(&state.database, cipher, agent, &ticket).await
+		{
+			Ok(Some(SELF_HARM)) =>
+				stop_for_self_harm(state, cipher, &settings, ticket.id).await,
+			Ok(_) => continue,
+			Err(error) => Err(error)
+		};
+		if let Err(error) = checked {
 			// Expected when the agent is off or paused on the ticket.
-			tracing::debug!(%error, ticket_id = %id, "skipped the self-harm check");
+			tracing::debug!(%error, ticket_id = %ticket.id, "skipped the self-harm check");
 		}
 	}
 	Ok(())
+}
+
+/// Has its own task, since the screening worker can be stuck on slow model calls.
+pub(in crate::api) fn spawn_self_harm_worker(state: ApiState) {
+	tokio::spawn(async move {
+		loop {
+			tokio::time::sleep(SELF_HARM_INTERVAL).await;
+			if state.support_runtime.cipher().is_err() {
+				continue;
+			}
+			if let Err(error) = sweep_self_harm(&state).await {
+				tracing::warn!(%error, "the self-harm sweep failed");
+			}
+		}
+	});
 }
 
 pub(in crate::api) async fn asks_for_person(
