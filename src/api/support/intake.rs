@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	sea_orm_active_enums::{
 		SupportAssignment,
@@ -33,6 +33,9 @@ use crate::{
 	},
 	utils::encryption::{CipherError, MessageCipher}
 };
+
+/// How long after a ticket is solved a reply still counts as the same problem.
+const SAME_PROBLEM_WINDOW: TimeDelta = TimeDelta::hours(1);
 
 pub(super) struct ContactMessage<'a> {
 	pub(super) content: &'a str,
@@ -89,6 +92,13 @@ fn new_message<'a>(ticket_id: Uuid, message: &ContactMessage<'a>) -> NewMessage<
 	}
 }
 
+fn just_solved(
+	resolved_at: Option<DateTime<FixedOffset>>,
+	now: DateTime<FixedOffset>
+) -> bool {
+	resolved_at.is_some_and(|at| now - at < SAME_PROBLEM_WINDOW)
+}
+
 pub(super) async fn holds_for_choice(
 	db: &impl ConnectionTrait,
 	contact_id: Uuid,
@@ -99,12 +109,12 @@ pub(super) async fn holds_for_choice(
 	if ticket.status != SupportTicketStatus::Resolved {
 		return Ok(false);
 	}
-	if !messages::is_acknowledgement(content, attachments) {
-		return Ok(true);
-	}
-	Ok(choices::waiting_for(db, contact_id)
+	let waiting = choices::waiting_for(db, contact_id)
 		.await?
-		.is_some_and(|choice| choice.ticket_id == ticket.id))
+		.is_some_and(|choice| choice.ticket_id == ticket.id);
+	Ok(waiting
+		|| (!messages::is_acknowledgement(content, attachments)
+			&& !just_solved(ticket.resolved_at, Utc::now().fixed_offset())))
 }
 
 pub(super) async fn land(
@@ -494,9 +504,18 @@ impl Landing {
 
 #[cfg(test)]
 mod tests {
+	use chrono::{DateTime, TimeDelta};
 	use entities::sea_orm_active_enums::SupportTicketStatus;
 
-	use super::status_after;
+	use super::{just_solved, status_after};
+
+	#[test]
+	fn only_a_reply_soon_after_solving_skips_the_buttons() {
+		let solved = DateTime::UNIX_EPOCH.fixed_offset();
+		assert!(just_solved(Some(solved), solved + TimeDelta::minutes(59)));
+		assert!(!just_solved(Some(solved), solved + TimeDelta::hours(1)));
+		assert!(!just_solved(None, solved));
+	}
 
 	#[test]
 	fn a_thank_you_leaves_a_waiting_ticket_alone() {
