@@ -56,6 +56,7 @@ use crate::{
 			contacts,
 			copy,
 			events,
+			guardrails::{self, SELF_HARM},
 			messages,
 			settings::AgentScreening,
 			staff::views::open_json
@@ -371,7 +372,8 @@ struct Flag {
 	layer: i16,
 	layer_name: &'static str,
 	reason: &'static str,
-	refused: bool
+	refused: bool,
+	self_harm: bool
 }
 
 fn layer_name(layer: i16, mode: Mode) -> &'static str {
@@ -444,6 +446,11 @@ pub(in crate::api) async fn screen(
 			continue;
 		}
 		let text_hash = hash(&probe.text);
+		let self_harm = probe.item.source == MESSAGE
+			&& guardrails::has_phrase(
+				&probe.text,
+				&settings.support_agent.self_harm_keywords
+			);
 		if let Some(found) = probe.local(screening) {
 			flags.push(Flag {
 				item: probe.item.clone(),
@@ -451,7 +458,8 @@ pub(in crate::api) async fn screen(
 				layer: LOCAL,
 				layer_name: layer_name(LOCAL, probe.mode),
 				reason: found.reason,
-				refused: false
+				refused: false,
+				self_harm
 			});
 			continue;
 		}
@@ -490,7 +498,8 @@ pub(in crate::api) async fn screen(
 				layer: CLASSIFIER,
 				layer_name: CLASSIFIER_NAME,
 				reason,
-				refused: false
+				refused: false,
+				self_harm
 			}),
 			Ok(Verdict::Refused) => flags.push(Flag {
 				item: probe.item.clone(),
@@ -498,7 +507,8 @@ pub(in crate::api) async fn screen(
 				layer: CLASSIFIER,
 				layer_name: CLASSIFIER_NAME,
 				reason: REFUSED,
-				refused: true
+				refused: true,
+				self_harm
 			}),
 			Err(why) => {
 				if why != Unscreened::Failed {
@@ -721,7 +731,11 @@ async fn record_flags(
 	if let Some(flag) = first {
 		outcomes.push(
 			hand_off(&txn, cipher, ticket.clone(), Handoff {
-				reason: SCREENED,
+				reason: if flags.iter().any(|flag| flag.self_harm) {
+					SELF_HARM
+				} else {
+					SCREENED
+				},
 				note: None,
 				run_id: None,
 				turn_id: None,

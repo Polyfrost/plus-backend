@@ -4,11 +4,21 @@ use regex::Regex;
 use reqwest::Url;
 use uuid::Uuid;
 
-use crate::api::support::{copy, settings::SupportAgentSettings};
+use crate::api::support::{
+	alerts::SAFETY_THREAT,
+	copy,
+	settings::SupportAgentSettings
+};
 
 const PHRASE_CHARS: usize = 80;
 pub(super) const SELF_HARM: &str = "self_harm";
 pub(super) const HUMAN_ONLY: &str = "human_only";
+
+/// Hand-off reasons where someone may be in danger. The agent picks its own reason
+/// text, so anything starting with `self_harm` counts.
+pub(super) fn safety_reason(reason: &str) -> bool {
+	reason.starts_with(SELF_HARM) || reason == SAFETY_THREAT
+}
 
 static LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
 	Regex::new(
@@ -457,6 +467,16 @@ mod tests {
 		without_link
 	};
 	use crate::api::support::settings::SupportAgentSettings;
+
+	#[test]
+	fn danger_reasons_get_the_crisis_line() {
+		for reason in ["self_harm", "self_harm_risk", "safety_threat"] {
+			assert!(super::safety_reason(reason), "{reason}");
+		}
+		for reason in ["human", "legal_threat", "screened"] {
+			assert!(!super::safety_reason(reason), "{reason}");
+		}
+	}
 
 	#[test]
 	fn links_are_found_in_markdown_and_bare_text() {

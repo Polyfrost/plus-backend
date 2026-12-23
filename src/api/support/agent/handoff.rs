@@ -24,10 +24,13 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			agent::{pacing, turns::raise_priority},
+			alerts,
 			cards::Card,
 			contacts,
 			discord,
 			events,
+			guardrails,
 			held,
 			localized,
 			messages::{self, NewMessage},
@@ -64,6 +67,7 @@ pub(in crate::api) enum Outcome {
 		note: Option<Box<support_messages::Model>>,
 		line: Box<support_messages::Model>,
 		queued: bool,
+		safety: bool,
 		user: Option<Box<user::Model>>
 	},
 	Stopped(support_tickets::Model),
@@ -117,6 +121,12 @@ pub(in crate::api) async fn hand_off(
 		}
 		return Ok(Outcome::Skipped(ticket));
 	}
+	let safety = guardrails::safety_reason(handoff.reason);
+	let ticket = if safety {
+		raise_priority(db, ticket, handoff.reason).await?
+	} else {
+		ticket
+	};
 	let contact = contacts::by_id(db, ticket.contact_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
@@ -142,8 +152,18 @@ pub(in crate::api) async fn hand_off(
 		.await?
 		> 0;
 	let language = ticket.language.as_deref();
+	let handed = if spoke {
+		localized::handoff_agent(language)
+	} else {
+		localized::handoff_system(language)
+	};
+	let content = wait::with_wait(handed, language);
+	let content = if safety {
+		format!("{}\n\n{content}", localized::crisis(language))
+	} else {
+		content
+	};
 	let (text, line, card) = if spoke {
-		let content = wait::with_wait(localized::handoff_agent(language), language);
 		let line = messages::insert(db, cipher, NewMessage {
 			ticket_id: ticket.id,
 			author_kind: Some(SupportAuthorKind::Agent),
@@ -154,7 +174,6 @@ pub(in crate::api) async fn hand_off(
 		.await?;
 		(content, line, Card::agent(persona::name(&ticket), None))
 	} else {
-		let content = wait::with_wait(localized::handoff_system(language), language);
 		let line = messages::system_line(db, cipher, ticket.id, &content).await?;
 		(content, line, Card::system())
 	};
@@ -208,6 +227,7 @@ pub(in crate::api) async fn hand_off(
 		note: note.map(Box::new),
 		line: Box::new(line),
 		queued: queued.is_some(),
+		safety,
 		user: user.map(Box::new)
 	})
 }
@@ -220,6 +240,7 @@ pub(in crate::api) async fn after(state: &ApiState, outcome: &Outcome) {
 			note,
 			line,
 			queued,
+			safety,
 			user
 		} => {
 			if *queued {
@@ -233,6 +254,16 @@ pub(in crate::api) async fn after(state: &ApiState, outcome: &Outcome) {
 			if let Some(user) = user {
 				announce_messages(state, user, ticket, vec![(**line).clone()]).await;
 				announce_ticket(state, user, ticket).await;
+			}
+			if *safety
+				&& let Err(error) = pacing::raise(
+					state,
+					alerts::SAFETY_THREAT,
+					json!({ "ticket_id": ticket.id, "number": ticket.number })
+				)
+				.await
+			{
+				tracing::warn!(%error, "couldn't raise the safety alert");
 			}
 		}
 		Outcome::Stopped(ticket) => runtime.staff_events().ticket_updated(ticket),

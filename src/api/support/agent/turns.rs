@@ -460,10 +460,16 @@ async fn asks_for_person(
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model
 ) -> SupportResult<Option<&'static str>> {
-	Ok(uncovered_contact_texts(db, cipher, ticket)
-		.await?
+	let texts = uncovered_contact_texts(db, cipher, ticket).await?;
+	let mut reasons = texts
 		.iter()
-		.find_map(|text| guardrails::person_reason(text, agent)))
+		.filter_map(|text| guardrails::person_reason(text, agent));
+	let first = reasons.next();
+	Ok(if reasons.any(|reason| reason == SELF_HARM) {
+		Some(SELF_HARM)
+	} else {
+		first
+	})
 }
 
 async fn over_caps(
@@ -532,6 +538,16 @@ async fn stop_for(
 	pick: &Pick,
 	now: DateTime<Utc>
 ) -> SupportResult<Option<Stop>> {
+	let checking_only = ticket.assignment != Some(SupportAssignment::Agent)
+		&& ticket.info_gathering_since.is_none();
+	let person = if checking_only {
+		None
+	} else {
+		asks_for_person(db, cipher, agent, ticket).await?
+	};
+	if person == Some(SELF_HARM) {
+		return Ok(Some(Stop::HandOff(SELF_HARM)));
+	}
 	if contact
 		.agent_cutoff_until
 		.is_some_and(|until| until > now.fixed_offset())
@@ -541,12 +557,10 @@ async fn stop_for(
 	if pacing::step() >= 3 || matches!(pick, Pick::Exhausted) {
 		return Ok(Some(Stop::Paused));
 	}
-	let checking_only = ticket.assignment != Some(SupportAssignment::Agent)
-		&& ticket.info_gathering_since.is_none();
 	if checking_only {
 		return Ok(None);
 	}
-	if let Some(reason) = asks_for_person(db, cipher, agent, ticket).await? {
+	if let Some(reason) = person {
 		return Ok(Some(Stop::HandOff(reason)));
 	}
 	if guardrails::human_only_category(ticket.category.as_deref(), agent) {
@@ -812,7 +826,7 @@ pub(super) async fn data_loss_after_delivery(
 	))
 }
 
-async fn raise_priority(
+pub(super) async fn raise_priority(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
 	reason: &str
@@ -900,11 +914,6 @@ pub(super) async fn apply_stop(
 		};
 		return Ok(Stopped::Solved(Box::new((solved, user))));
 	}
-	let ticket = if stop == Stop::HandOff(SELF_HARM) {
-		raise_priority(db, ticket, SELF_HARM).await?
-	} else {
-		ticket
-	};
 	let outcome = hand_off(db, cipher, ticket, Handoff {
 		reason: stop.reason(),
 		note: None,
@@ -1002,21 +1011,9 @@ pub(super) async fn start(
 		stop = Some(Stop::HandOff("agent_error"));
 	}
 	if let Some(stop) = stop {
-		let number = ticket.number;
-		let ticket_id = ticket.id;
 		let stopped = apply_stop(&txn, cipher, ticket, &contact, stop).await?;
 		txn.commit().await?;
 		after_stop(&state, &stopped).await;
-		if stop == Stop::HandOff(SELF_HARM)
-			&& let Err(error) = pacing::raise(
-				&state,
-				alerts::SAFETY_THREAT,
-				json!({ "ticket_id": ticket_id, "number": number })
-			)
-			.await
-		{
-			tracing::warn!(%error, "couldn't raise the safety alert");
-		}
 		if expired {
 			fanout::check_breaker(&state).await;
 		}
