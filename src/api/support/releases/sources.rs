@@ -54,7 +54,8 @@ pub(super) struct ModrinthVersion {
 }
 
 impl ModrinthVersion {
-	/// The number without the `+{mc}-{loader}` that tells a release's files apart.
+	/// The number without the `+{mc}-{loader}` or `+{loader}` that tells a release's
+	/// files apart.
 	pub(super) fn release(&self) -> &str {
 		let number = self.version_number.trim();
 		number
@@ -62,10 +63,13 @@ impl ModrinthVersion {
 			.filter(|(_, file)| {
 				// other mods put their own version after the `+`, so only cut what
 				// Modrinth lists for this file.
-				file.rsplit_once('-').is_some_and(|(minecraft, loader)| {
-					self.game_versions.iter().any(|known| known == minecraft)
-						&& self.loaders.iter().any(|known| known == loader)
-				})
+				let (minecraft, loader) = file
+					.rsplit_once('-')
+					.map_or((None, *file), |(minecraft, loader)| (Some(minecraft), loader));
+				self.loaders.iter().any(|known| known == loader)
+					&& minecraft.is_none_or(|minecraft| {
+						self.game_versions.iter().any(|known| known == minecraft)
+					})
 			})
 			.map_or(number, |(release, _)| release)
 	}
