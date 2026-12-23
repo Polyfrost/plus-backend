@@ -980,6 +980,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn direct_reads_name_a_user_agent() -> Result<(), Box<dyn std::error::Error>> {
+		// main installs the provider in production
+		let _ = rustls::crypto::ring::default_provider().install_default();
 		let listener = TcpListener::bind("127.0.0.1:0").await?;
 		let url = format!("http://{}/", listener.local_addr()?);
 		let client = direct_client().ok_or("no client")?;
