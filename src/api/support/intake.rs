@@ -23,7 +23,7 @@ use crate::{
 		choices,
 		copy,
 		encrypted,
-		guardrails::{self, HUMAN, SELF_HARM},
+		guardrails,
 		incidents::{self, IncidentChoice},
 		language,
 		limits::{self, AltFacts, NewTicketCheck, Refusal},
@@ -108,10 +108,8 @@ pub(super) async fn holds_for_choice(
 	attachments: usize
 ) -> Result<bool, DbErr> {
 	if ticket.status != SupportTicketStatus::Resolved
-		|| matches!(
-			guardrails::person_reason(content, context.agent),
-			Some(SELF_HARM | HUMAN)
-		)
+		|| guardrails::has_phrase(content, &context.agent.self_harm_keywords)
+		|| guardrails::wants_person(content, context.agent)
 	{
 		return Ok(false);
 	}

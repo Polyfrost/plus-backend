@@ -463,6 +463,10 @@ const DONE_WORDS: &[&str] = &[
 	"good", "nvm", "never", "mind", "will", "try", "i'll", "ill", "it's", "its", "that",
 	"this", "the", "yes", "yep", "yeah", "lol", "bye"
 ];
+/// Only count in a message that opens like a request to close ("you can close this"),
+/// since "it can close now" may be about the game.
+const CLOSE_WORDS: &[&str] = &["can", "close", "ticket"];
+const CLOSE_OPENERS: &[&str] = &["you", "close", "nvm"];
 
 fn words(content: &str) -> Vec<String> {
 	content
@@ -486,10 +490,14 @@ pub(super) fn is_acknowledgement(content: &str, attachments: usize) -> bool {
 	let words = words(content);
 	let listed = |list: &[&str], word: &String| list.contains(&word.as_str());
 	let thanks = words.iter().any(|word| listed(THANKS_WORDS, word));
+	let closing = words
+		.first()
+		.is_some_and(|word| listed(CLOSE_OPENERS, word));
 	words.iter().all(|word| {
 		listed(ACK_WORDS, word)
 			|| listed(DONE_WORDS, word)
 			|| (thanks && listed(THANKS_EXTRAS, word))
+			|| (closing && listed(CLOSE_WORDS, word))
 	})
 }
 
@@ -633,7 +641,9 @@ mod tests {
 			"works now",
 			"thanks for the help",
 			"will try",
-			"nvm fixed"
+			"nvm fixed",
+			"you can close this",
+			"nvm close the ticket"
 		] {
 			assert!(is_acknowledgement(text, 0), "{text}");
 		}

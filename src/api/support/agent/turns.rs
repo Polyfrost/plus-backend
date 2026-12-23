@@ -454,7 +454,42 @@ async fn uncovered_contact_texts(
 	Ok(texts)
 }
 
-async fn asks_for_person(
+/// Hands a ticket with an unanswered self-harm message to a person. Runs before
+/// screening, the caps and the pause, so none of them can delay the crisis help.
+async fn stop_for_self_harm(
+	state: &ApiState,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	ticket_id: Uuid
+) -> SupportResult<bool> {
+	let txn = state.database.begin().await?;
+	let ticket = lock_ticket(&txn, ticket_id).await?;
+	require_on(settings, &ticket)?;
+	startable(&ticket, Utc::now().fixed_offset())?;
+	if ticket.assignment != Some(SupportAssignment::Agent)
+		&& ticket.info_gathering_since.is_none()
+	{
+		return Ok(false);
+	}
+	if asks_for_person(&txn, cipher, &settings.support_agent, &ticket).await?
+		!= Some(SELF_HARM)
+	{
+		return Ok(false);
+	}
+	let outcome = hand_off(&txn, cipher, ticket, Handoff {
+		reason: SELF_HARM,
+		note: None,
+		run_id: None,
+		turn_id: None,
+		extra: json!({ "by": "backend" })
+	})
+	.await?;
+	txn.commit().await?;
+	handoff::after(state, &outcome).await;
+	Ok(true)
+}
+
+pub(in crate::api) async fn asks_for_person(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
@@ -538,16 +573,6 @@ async fn stop_for(
 	pick: &Pick,
 	now: DateTime<Utc>
 ) -> SupportResult<Option<Stop>> {
-	let checking_only = ticket.assignment != Some(SupportAssignment::Agent)
-		&& ticket.info_gathering_since.is_none();
-	let person = if checking_only {
-		None
-	} else {
-		asks_for_person(db, cipher, agent, ticket).await?
-	};
-	if person == Some(SELF_HARM) {
-		return Ok(Some(Stop::HandOff(SELF_HARM)));
-	}
 	if contact
 		.agent_cutoff_until
 		.is_some_and(|until| until > now.fixed_offset())
@@ -557,10 +582,12 @@ async fn stop_for(
 	if pacing::step() >= 3 || matches!(pick, Pick::Exhausted) {
 		return Ok(Some(Stop::Paused));
 	}
+	let checking_only = ticket.assignment != Some(SupportAssignment::Agent)
+		&& ticket.info_gathering_since.is_none();
 	if checking_only {
 		return Ok(None);
 	}
-	if let Some(reason) = person {
+	if let Some(reason) = asks_for_person(db, cipher, agent, ticket).await? {
 		return Ok(Some(Stop::HandOff(reason)));
 	}
 	if guardrails::human_only_category(ticket.category.as_deref(), agent) {
@@ -961,6 +988,9 @@ pub(super) async fn start(
 		.ok_or(SupportError::NotFound)?;
 	require_on(&settings, &peek)?;
 	startable(&peek, Utc::now().fixed_offset())?;
+	if stop_for_self_harm(&state, cipher, &settings, path.id).await? {
+		return Err(handed_off(SELF_HARM));
+	}
 	let caught_up = screening::catch_up(&state, path.id).await?;
 	if caught_up.handed {
 		return Err(handed_off(SCREENED));

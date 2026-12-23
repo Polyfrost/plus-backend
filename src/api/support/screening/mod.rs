@@ -51,14 +51,15 @@ use crate::{
 			SupportResult,
 			agent::{
 				handoff::{self, Handoff, Outcome, hand_off},
-				pacing
+				pacing,
+				turns::asks_for_person
 			},
 			contacts,
 			copy,
 			events,
-			guardrails::{self, SELF_HARM},
+			guardrails::SELF_HARM,
 			messages,
-			settings::AgentScreening,
+			settings::{AgentScreening, SupportAgentSettings},
 			staff::views::open_json
 		}
 	},
@@ -519,15 +520,8 @@ pub(in crate::api) async fn screen(
 		}
 	}
 	if !flags.is_empty() {
-		let self_harm = probes.iter().any(|probe| {
-			probe.item.source == MESSAGE
-				&& guardrails::has_phrase(
-					&probe.text,
-					&settings.support_agent.self_harm_keywords
-				)
-		});
 		result.flagged = flags.len();
-		result.handed = record_flags(state, ticket.id, flags, self_harm).await?;
+		result.handed = record_flags(state, ticket.id, flags).await?;
 	}
 	Ok(result)
 }
@@ -614,15 +608,28 @@ fn cut_off(contact: &support_contacts::Model, now: DateTime<Utc>) -> bool {
 		.is_some_and(|until| until > now.fixed_offset())
 }
 
+/// A flag must not hide that the player may be in danger.
+async fn handoff_reason(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> SupportResult<&'static str> {
+	Ok(match asks_for_person(db, cipher, agent, ticket).await? {
+		Some(SELF_HARM) => SELF_HARM,
+		_ => SCREENED
+	})
+}
+
 async fn record_flags(
 	state: &ApiState,
 	ticket_id: Uuid,
-	flags: Vec<Flag>,
-	self_harm: bool
+	flags: Vec<Flag>
 ) -> SupportResult<bool> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let screening = &settings.support_agent.screening;
+	let agent = &settings.support_agent;
+	let screening = &agent.screening;
 	let now = Utc::now();
 	let txn = state.database.begin().await?;
 	let Some(peek) = SupportTickets::find_by_id(ticket_id).one(&txn).await? else {
@@ -730,7 +737,7 @@ async fn record_flags(
 	if let Some(flag) = first {
 		outcomes.push(
 			hand_off(&txn, cipher, ticket.clone(), Handoff {
-				reason: if self_harm { SELF_HARM } else { SCREENED },
+				reason: handoff_reason(&txn, cipher, agent, &ticket).await?,
 				note: None,
 				run_id: None,
 				turn_id: None,
@@ -760,9 +767,10 @@ async fn record_flags(
 			.all(&txn)
 			.await?;
 		for other in others {
+			let reason = handoff_reason(&txn, cipher, agent, &other).await?;
 			outcomes.push(
 				hand_off(&txn, cipher, other, Handoff {
-					reason: SCREENED,
+					reason,
 					note: None,
 					run_id: None,
 					turn_id: None,
