@@ -450,7 +450,13 @@ async fn uncovered_contact_texts(
 	}
 	let mut texts = Vec::new();
 	for row in select.all(db).await? {
-		texts.push(cipher.decrypt(&row.content)?);
+		// One unreadable message must not keep the ticket from reaching a person.
+		match cipher.decrypt(&row.content) {
+			Ok(text) => texts.push(text),
+			Err(error) => {
+				tracing::warn!(%error, message_id = row.id, "couldn't read a player message");
+			}
+		}
 	}
 	Ok(texts)
 }
