@@ -456,7 +456,8 @@ const ACK_MAX_CHARS: usize = 20;
 
 /// Words that only add to a thank-you, as in "thanks again" or "thanks for the help".
 const THANKS_EXTRAS: &[&str] = &[
-	"again", "so", "much", "very", "a", "lot", "for", "your", "help", "man", "bro"
+	"again", "so", "much", "very", "a", "lot", "for", "your", "help", "man", "bro",
+	"fixing"
 ];
 const DONE_WORDS: &[&str] = &[
 	"works", "working", "now", "fine", "fixed", "solved", "resolved", "sorted", "all",
@@ -641,6 +642,7 @@ mod tests {
 			"👍",
 			"works now",
 			"thanks for the help",
+			"Thanks for fixing!",
 			"will try",
 			"nvm fixed",
 			"you can close this",

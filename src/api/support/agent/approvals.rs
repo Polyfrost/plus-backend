@@ -16,6 +16,7 @@ use entities::{
 		SupportMessageDelivery,
 		SupportTicketStatus
 	},
+	support_alerts,
 	support_link_approvals,
 	support_messages,
 	support_tickets
@@ -53,6 +54,7 @@ use crate::{
 				turns::{data_loss_after_delivery, lock_ticket, turn_at},
 				update
 			},
+			alerts,
 			events,
 			guardrails,
 			held::{self, LINK_APPROVAL},
@@ -120,6 +122,7 @@ enum Released {
 		sent: SentReply,
 		ticket: support_tickets::Model,
 		lines: Vec<support_messages::Model>,
+		alert: Option<Box<support_alerts::Model>>,
 		moved: bool,
 		handed: Option<Outcome>
 	},
@@ -218,6 +221,7 @@ async fn release(
 	.await?;
 	let mut ticket = sent.ticket.clone();
 	let mut lines = Vec::new();
+	let mut alert = None;
 	for fields in queued {
 		if drafts::passed_on(&sent.ticket, &ticket) {
 			break;
@@ -233,6 +237,7 @@ async fn release(
 		.await?;
 		ticket = applied.ticket;
 		lines.extend(applied.lines);
+		alert = alert.or(applied.alert);
 	}
 	let moved = ticket.category != sent.ticket.category
 		|| ticket.project_ids != sent.ticket.project_ids;
@@ -251,6 +256,7 @@ async fn release(
 		sent,
 		ticket,
 		lines,
+		alert,
 		moved,
 		handed
 	}))
@@ -555,6 +561,7 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 			sent,
 			ticket,
 			lines,
+			alert,
 			moved,
 			handed
 		}) => {
@@ -562,6 +569,9 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 			let staff = state.support_runtime.staff_events();
 			staff.ticket_updated(&ticket);
 			staff.messages(&ticket, lines.iter());
+			if let Some(alert) = &alert {
+				alerts::announce(&state.support_runtime, alert);
+			}
 			if !lines.is_empty()
 				&& let Some(user) = &sent.user
 			{

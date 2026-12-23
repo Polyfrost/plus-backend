@@ -151,6 +151,20 @@ pub(in crate::api) async fn hand_off(
 		Some(id) => User::find_by_id(id).one(db).await?,
 		None => None
 	};
+	let note = match handoff.note {
+		Some(content) => Some(
+			messages::insert(db, cipher, NewMessage {
+				ticket_id: ticket.id,
+				author_kind: Some(SupportAuthorKind::Agent),
+				content,
+				internal: true,
+				agent_run_id: handoff.run_id,
+				..Default::default()
+			})
+			.await?
+		),
+		None => None
+	};
 	if !agent_owned {
 		let ticket = stop_gathering(db, ticket, handoff.reason, handoff.extra).await?;
 		let text = localized::crisis(ticket.language.as_deref());
@@ -167,27 +181,13 @@ pub(in crate::api) async fn hand_off(
 		.await?;
 		return Ok(Outcome::Handed {
 			ticket,
-			note: None,
+			note: note.map(Box::new),
 			line: Box::new(line),
 			queued: queued.is_some(),
 			alert,
 			user: user.map(Box::new)
 		});
 	}
-	let note = match handoff.note {
-		Some(content) => Some(
-			messages::insert(db, cipher, NewMessage {
-				ticket_id: ticket.id,
-				author_kind: Some(SupportAuthorKind::Agent),
-				content,
-				internal: true,
-				agent_run_id: handoff.run_id,
-				..Default::default()
-			})
-			.await?
-		),
-		None => None
-	};
 	let spoke = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket.id))
 		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
@@ -235,7 +235,9 @@ pub(in crate::api) async fn hand_off(
 	let ticket =
 		ownership::set_owner(db, ticket, Owner::UpForGrabs, None, "handoff", data)
 			.await?;
-	let ticket = if ticket.status == SupportTicketStatus::Pending {
+	let ticket = if ticket.status == SupportTicketStatus::Pending
+		|| (safety && ticket.status == SupportTicketStatus::Resolved)
+	{
 		tickets::reopen(db, ticket, None, "handoff", None)
 			.await?
 			.ticket

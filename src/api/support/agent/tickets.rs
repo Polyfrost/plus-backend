@@ -72,6 +72,7 @@ use crate::{
 			contacts,
 			copy,
 			crashes,
+			guardrails,
 			messages::{self, NewMessage},
 			persona,
 			screening::{Item, Known, Seen, filter, summary_attachment},
@@ -970,8 +971,11 @@ pub(super) async fn handoff(
 	let summary = checked_text(&body.summary, settings.support.limits.max_message_chars)?;
 	let txn = state.database.begin().await?;
 	let ticket = hold(&txn, &settings, path.id, body.turn_id).await?;
-	if ticket.assignment != Some(SupportAssignment::Agent) {
-		return Err(if ticket.info_gathering_since.is_some() {
+	let gathering = ticket.info_gathering_since.is_some();
+	if ticket.assignment != Some(SupportAssignment::Agent)
+		&& !(gathering && guardrails::safety_reason(reason))
+	{
+		return Err(if gathering {
 			SupportError::conflict(
 				"gathering_only",
 				"Only replies, requests and notes are allowed while gathering info"

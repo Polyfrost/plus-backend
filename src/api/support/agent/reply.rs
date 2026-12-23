@@ -55,6 +55,7 @@ use crate::{
 				turns::hold_turn,
 				update
 			},
+			alerts,
 			contacts,
 			events,
 			guardrails::{self, Target},
@@ -528,7 +529,7 @@ pub(super) async fn reply(
 				split_lines
 			})
 			.await?;
-			let lines = match resolve.clone() {
+			let (lines, alert) = match resolve.clone() {
 				Some(fields) => {
 					let applied = update::apply(
 						&txn,
@@ -540,12 +541,15 @@ pub(super) async fn reply(
 					)
 					.await?;
 					sent.ticket = applied.ticket;
-					applied.lines
+					(applied.lines, applied.alert)
 				}
-				None => Vec::new()
+				None => (Vec::new(), None)
 			};
 			txn.commit().await?;
 			after_reply(&state, &sent).await;
+			if let Some(alert) = &alert {
+				alerts::announce(&state.support_runtime, alert);
+			}
 			if !lines.is_empty() {
 				state
 					.support_runtime
