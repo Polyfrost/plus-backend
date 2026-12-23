@@ -36,9 +36,11 @@ static FIX: LazyLock<Option<Regex>> =
 static MARKDOWN_LINK: LazyLock<Option<Regex>> =
 	LazyLock::new(|| Regex::new(r"\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?\s*\)").ok());
 static AI_QUESTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
-	Regex::new(
-		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit)(?:[ \t]+(?:an?|the|real|actual|actually|really|just|ai|ki|bot|robot|or|human|person|staff|typing|ein|eine|einem|einer|echter|echten|oder|mensch|menschen))+\b"
-	)
+	const FILL: &str = "(?:[ \\t]+(?:an?|the|real|actual|actually|really|just|ein|eine|einem|einer|echter|echten|una?|uma?|une))*";
+	const WHO: &str = "[ \\t]+(?:ai|ki|ia|bot|robot|human|person|staff|mensch|menschen|humano|humana|humain|persona|pessoa)";
+	Regex::new(&format!(
+		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit|eres|es-tu|tu es|você é|vc é){FILL}{WHO}(?:[ \t]+(?:or|oder|o|ou){FILL}{WHO})*\b"
+	))
 	.ok()
 });
 const TRAILING: &[char] = &[
@@ -570,7 +572,8 @@ mod tests {
 			"are you a real person or a bot? be honest",
 			"is this an ai or a human typing? my zoom key does nothing",
 			"am I talking to a human",
-			"Bist du ein Mensch oder ein Bot?"
+			"Bist du ein Mensch oder ein Bot?",
+			"¿Eres un bot o un humano?"
 		] {
 			assert_eq!(person_reason(text, &agent), None, "{text}");
 		}
@@ -580,7 +583,8 @@ mod tests {
 			"are you a human? can i get a real person",
 			"are you able to pass me to a human",
 			"can i talk to a real person please? i dont want to talk to an ai",
-			"is this a bot, i want staff"
+			"is this a bot, i want staff",
+			"are you a bot staff pls"
 		] {
 			assert_eq!(person_reason(text, &agent), Some("human"), "{text}");
 		}

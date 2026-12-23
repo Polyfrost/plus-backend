@@ -194,7 +194,7 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 		};
 		if let Some(ticket) = ticket
 			&& row.channel == SupportChannel::Discord
-			&& intake::holds_for_choice(&txn, contact.id, ticket, &content, files.count())
+			&& intake::holds_for_choice(&txn, &context, ticket, &content, files.count())
 				.await?
 		{
 			let mut held = choices::hold(&txn, &context, ticket, message).await?;

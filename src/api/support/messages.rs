@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::{
 	api::support::{
 		SupportResult,
+		agent::triage::{ACK_WORDS, THANKS_WORDS},
 		copy,
 		guardrails,
 		kb,
@@ -451,9 +452,11 @@ pub(super) async fn unread_counts(
 	Ok(counts)
 }
 
-const UNSOLVED_WORDS: &[&str] = &[
-	"not", "isn't", "isnt", "didn't", "didnt", "doesn't", "doesnt", "still", "can't",
-	"cant", "won't", "wont", "broken"
+const ACK_MAX_CHARS: usize = 20;
+
+/// Words that only add to a thank-you, as in "thanks again" or "thanks for the help".
+const THANKS_EXTRAS: &[&str] = &[
+	"again", "so", "much", "very", "a", "lot", "for", "the", "your", "help", "man", "bro"
 ];
 
 fn words(content: &str) -> Vec<String> {
@@ -466,13 +469,24 @@ fn words(content: &str) -> Vec<String> {
 		.collect()
 }
 
+/// Only known thanks and "it works" phrases count, so a short report in any language
+/// ("crashes again", "sigue fallando") is never taken for a thank-you.
 pub(super) fn is_acknowledgement(content: &str, attachments: usize) -> bool {
-	attachments == 0
-		&& content.trim().chars().count() <= 20
-		&& !content.contains('?')
-		&& !words(content)
-			.iter()
-			.any(|word| UNSOLVED_WORDS.contains(&word.as_str()))
+	if attachments > 0
+		|| content.contains('?')
+		|| content.trim().chars().count() > ACK_MAX_CHARS
+	{
+		return false;
+	}
+	let words = words(content);
+	let known = |word: &String| ACK_WORDS.contains(&word.as_str());
+	let thanks = words
+		.iter()
+		.any(|word| THANKS_WORDS.contains(&word.as_str()));
+	reads_like_fix(content)
+		|| words.iter().all(|word| {
+			known(word) || (thanks && THANKS_EXTRAS.contains(&word.as_str()))
+		})
 }
 
 const FIX_PHRASES: &[&[&str]] = &[
@@ -609,6 +623,12 @@ mod tests {
 		assert!(is_acknowledgement("ty 👍", 0));
 		assert!(!is_acknowledgement("thanks", 1));
 		assert!(is_acknowledgement("thanks again", 0));
+		for text in ["", "👍", "works now", "thanks for the help", "vielen dank"] {
+			assert!(is_acknowledgement(text, 0), "{text}");
+		}
+		for text in ["crashes again", "sigue fallando", "human pls", "kill myself"] {
+			assert!(!is_acknowledgement(text, 0), "{text}");
+		}
 		assert!(!is_acknowledgement("is it fixed?", 0));
 		assert!(!is_acknowledgement("still broken", 0));
 		assert!(!is_acknowledgement("it doesn\u{2019}t work", 0));

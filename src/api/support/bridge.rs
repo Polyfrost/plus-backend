@@ -725,7 +725,7 @@ pub(super) async fn land_discord(
 
 	let mut held_ticket = None;
 	if let Some(ticket) = &current
-		&& intake::holds_for_choice(&txn, contact.id, ticket, content, message.attachments)
+		&& intake::holds_for_choice(&txn, &context, ticket, content, message.attachments)
 			.await?
 	{
 		held_ticket = Some(ticket.clone());

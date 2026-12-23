@@ -23,6 +23,7 @@ use crate::{
 		choices,
 		copy,
 		encrypted,
+		guardrails,
 		incidents::{self, IncidentChoice},
 		language,
 		limits::{self, AltFacts, NewTicketCheck, Refusal},
@@ -101,20 +102,23 @@ fn just_solved(
 
 pub(super) async fn holds_for_choice(
 	db: &impl ConnectionTrait,
-	contact_id: Uuid,
+	context: &Context<'_>,
 	ticket: &support_tickets::Model,
 	content: &str,
 	attachments: usize
 ) -> Result<bool, DbErr> {
-	if ticket.status != SupportTicketStatus::Resolved {
+	if ticket.status != SupportTicketStatus::Resolved
+		|| guardrails::has_phrase(content, &context.agent.self_harm_keywords)
+	{
 		return Ok(false);
 	}
-	let waiting = choices::waiting_for(db, contact_id)
-		.await?
-		.is_some_and(|choice| choice.ticket_id == ticket.id);
-	Ok(waiting
-		|| (!messages::is_acknowledgement(content, attachments)
-			&& !just_solved(ticket.resolved_at, Utc::now().fixed_offset())))
+	// A contact has one open choice at a time, and it holds messages for its own ticket only.
+	Ok(match choices::waiting_for(db, context.contact.id).await? {
+		Some(choice) => choice.ticket_id == ticket.id,
+		None =>
+			!messages::is_acknowledgement(content, attachments)
+				&& !just_solved(ticket.resolved_at, Utc::now().fixed_offset()),
+	})
 }
 
 pub(super) async fn land(
