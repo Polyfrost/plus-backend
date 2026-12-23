@@ -87,7 +87,7 @@ const LABELS: &[(&str, &str)] = &[
 	("updateCosmetic", "Changed a cosmetic"),
 	("updateCosmeticVariant", "Changed a cosmetic variant"),
 	("replaceCosmeticAsset", "Replaced a cosmetic's files"),
-	("setCosmeticCover", "Changed a cosmetic's cover"),
+	("setCosmeticCover", "Changed a cosmetic's cover or animated preview"),
 	("deleteCosmetic", "Deleted a cosmetic"),
 	("createCosmeticSet", "Added a set"),
 	("updateCosmeticSet", "Changed a set"),

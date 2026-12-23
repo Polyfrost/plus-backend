@@ -77,7 +77,7 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			"Uploads a new model, texture, or emote bundle for an existing cosmetic \
 			 (or a single variant), keeping its id, cover, ownership, and product. \
 			 The animated preview is dropped since it shows the old file; upload a \
-			 fresh cover with /set-cover. The previous asset is left in storage. \
+			 fresh cover and preview with /set-cover. The previous asset is left in storage. \
 			 Requires `MANAGE_COSMETICS`.",
 		)
 		.tag("cosmetics")

@@ -24,7 +24,7 @@ const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 pub(super) const TOOLS: &[ToolSpec] = &[
 	tool("listCosmetics", CATALOG),
-	upload("createCosmetic", &["file", "cover"], CREATE_BODY_LIMIT),
+	upload("createCosmetic", &["file", "cover", "preview"], CREATE_BODY_LIMIT),
 	ToolSpec {
 		op: "updateCosmetic",
 		confirm: Some(Confirm {
@@ -43,7 +43,7 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 		"Delete this cosmetic? With permanent set, it can't be undone and players who \
 		 own it lose it."
 	),
-	upload("setCosmeticCover", &["file"], SET_COVER_BODY_LIMIT),
+	upload("setCosmeticCover", &["file", "preview"], SET_COVER_BODY_LIMIT),
 	tool("refreshAssetCache", &[]),
 	tool("refreshAsset", &[]),
 	tool("listCosmeticSets", CATALOG),
