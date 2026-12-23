@@ -859,14 +859,17 @@ async fn read<T: for<'de> Deserialize<'de>>(
 
 #[cfg(test)]
 mod tests {
-	use std::sync::{Mutex, atomic::AtomicU32};
+	use std::{
+		sync::{Mutex, atomic::AtomicU32},
+		time::Duration
+	};
 
 	use chrono::{TimeDelta, Utc};
 	use hmac::{Hmac, Mac};
 	use moka::future::Cache;
 	use reqwest::StatusCode;
 	use sha2::Sha256;
-	use tokio::{io::AsyncReadExt, net::TcpListener};
+	use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
 	use super::{
 		FoundCode,
@@ -981,10 +984,14 @@ mod tests {
 		let url = format!("http://{}/", listener.local_addr()?);
 		let client = direct_client().ok_or("no client")?;
 		let request = tokio::spawn(client.get(url).send());
-		let (mut stream, _) = listener.accept().await?;
-		let mut sent = vec![0; 4096];
-		let size = stream.read(&mut sent).await?;
-		let sent = String::from_utf8_lossy(&sent[..size]).to_lowercase();
+		let sent = timeout(Duration::from_secs(10), async {
+			let (mut stream, _) = listener.accept().await?;
+			let mut sent = Vec::new();
+			while !sent.ends_with(b"\r\n\r\n") && stream.read_buf(&mut sent).await? > 0 {}
+			Ok::<_, std::io::Error>(sent)
+		})
+		.await??;
+		let sent = String::from_utf8_lossy(&sent).to_lowercase();
 		request.abort();
 		assert!(sent.contains(&format!("user-agent: {}", USER_AGENT.to_lowercase())));
 		Ok(())
