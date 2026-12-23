@@ -460,7 +460,7 @@ const THANKS_EXTRAS: &[&str] = &[
 	"fixing"
 ];
 const DONE_WORDS: &[&str] = &[
-	"works", "working", "now", "fine", "fixed", "solved", "resolved", "sorted", "all",
+	"works", "worked", "working", "now", "fine", "fixed", "solved", "resolved", "sorted", "all",
 	"good", "nvm", "never", "mind", "will", "try", "i'll", "ill", "it's", "its", "that",
 	"this", "the", "yes", "yep", "yeah", "lol", "bye"
 ];
@@ -641,6 +641,7 @@ mod tests {
 			"",
 			"👍",
 			"works now",
+			"It worked!",
 			"thanks for the help",
 			"Thanks for fixing!",
 			"will try",
