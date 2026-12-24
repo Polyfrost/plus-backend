@@ -2,7 +2,7 @@ use schemars::JsonSchema;
 use sea_orm::prelude::DateTimeWithTimeZone;
 use serde::{Deserialize, Serialize};
 
-use super::{daily::DailyRewards, requirements::Requirement, rewards::Reward};
+use super::{daily::DailyRewards, lucky::LuckyDrop, requirements::Requirement, rewards::Reward};
 
 /// Every kind of event. A new kind is a variant here and a module that turns
 /// its settings into [`Slot`]s; claiming, listing and validation are shared.
@@ -10,6 +10,7 @@ use super::{daily::DailyRewards, requirements::Requirement, rewards::Reward};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum EventKind {
 	DailyRewards(DailyRewards),
+	LuckyDrop(LuckyDrop),
 }
 
 /// When an event runs. A side left out follows the rewards: the first opening
@@ -45,7 +46,19 @@ impl EventKind {
 	pub(super) fn slots(&self) -> Vec<Slot<'_>> {
 		match self {
 			Self::DailyRewards(daily) => daily.slots(),
+			Self::LuckyDrop(drop) => drop.slots(),
 		}
+	}
+
+	pub(super) fn validate(&self) -> Result<(), &'static str> {
+		match self {
+			Self::DailyRewards(_) => Ok(()),
+			Self::LuckyDrop(drop) => drop.validate(),
+		}
+	}
+
+	pub(super) fn winners_only(&self) -> bool {
+		matches!(self, Self::LuckyDrop(_))
 	}
 }
 
