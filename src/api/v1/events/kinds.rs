@@ -61,6 +61,24 @@ impl EventConfig {
 			self.schedule.ends_at.unwrap_or(closes_at),
 		))
 	}
+
+	pub(super) fn reveals(
+		&self,
+		cosmetic_id: i32,
+		starts_at: DateTimeWithTimeZone,
+		ends_at: DateTimeWithTimeZone,
+		now: DateTimeWithTimeZone,
+	) -> bool {
+		self.kind
+			.slots()
+			.into_iter()
+			.map(|slot| slot.within(starts_at, ends_at))
+			.any(|slot| {
+				slot.ever_opens()
+					&& slot.opens_at <= now
+					&& matches!(slot.reward, Reward::Cosmetic { cosmetic_id: id } if *id == cosmetic_id)
+			})
+	}
 }
 
 impl Slot<'_> {

@@ -541,6 +541,24 @@ pub(super) fn slot_windows(
 		.collect())
 }
 
+pub(in crate::api) async fn reveals_cosmetic(
+	db: &impl ConnectionTrait,
+	cosmetic_id: i32,
+) -> Result<bool, DbErr> {
+	let now = Utc::now().fixed_offset();
+	let events = Event::find()
+		.filter(event::Column::StartsAt.lte(now))
+		.filter(event::Column::EndsAt.gt(now))
+		.all(db)
+		.await?;
+
+	Ok(events.into_iter().any(|event| {
+		from_value::<EventConfig>(event.config).is_ok_and(|config| {
+			config.reveals(cosmetic_id, event.starts_at, event.ends_at, now)
+		})
+	}))
+}
+
 fn slug_conflict(error: DbErr) -> EventError {
 	match error.sql_err() {
 		Some(SqlErr::UniqueConstraintViolation(_)) => EventError::SlugTaken,
@@ -697,6 +715,30 @@ mod tests {
 			);
 			assert_eq!(status(slot.opens_at, slot.closes_at, false, end), SlotStatus::Missed);
 		}
+	}
+
+	#[test]
+	fn a_cosmetic_is_revealed_once_its_slot_opens() {
+		let config: EventConfig = from_value(json!({
+			"kind": "daily_rewards",
+			"claim_window_hours": 24,
+			"rewards": [
+				{ "day": "2026-12-01", "reward": { "type": "cosmetic", "cosmetic_id": 1 } },
+				{ "day": "2026-12-02", "reward": { "type": "cosmetic", "cosmetic_id": 2 } },
+				{ "day": "2026-12-03", "reward": { "type": "cosmetic", "cosmetic_id": 3 } },
+			],
+		}))
+		.unwrap();
+		let (start, last) = config.window().unwrap();
+		let end = last - Duration::days(1);
+		let reveals = |id, hours| config.reveals(id, start, end, start + Duration::hours(hours));
+
+		assert!(reveals(1, 0));
+		assert!(reveals(1, 30), "a missed reward stays visible");
+		assert!(!reveals(2, 23));
+		assert!(reveals(2, 24));
+		assert!(!reveals(3, 48), "its slot never opens");
+		assert!(!reveals(4, 30));
 	}
 
 	#[test]
