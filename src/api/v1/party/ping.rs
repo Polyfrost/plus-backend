@@ -8,7 +8,7 @@ use super::roster::{lookup_party_id, member_uuids};
 use crate::api::{
 	ApiState,
 	v0::websocket::{
-		send_to_owner,
+		send_to_owner_connections,
 		structs::{ClientBoundPacket, WebsocketError},
 	},
 };
@@ -211,10 +211,12 @@ pub(in crate::api) async fn send_ping(
 	let from = player.minecraft_uuid;
 	let sent_at = Utc::now().timestamp_millis();
 	for member in party_recipients(state, player).await? {
-		send_to_owner(state, member, || ClientBoundPacket::PartyPing {
-			from,
-			sent_at,
-			ping: ping.clone(),
+		send_to_owner_connections(&state.realtime, member, || {
+			ClientBoundPacket::PartyPing {
+				from,
+				sent_at,
+				ping: ping.clone(),
+			}
 		})
 		.await;
 	}
@@ -234,9 +236,8 @@ pub(in crate::api) async fn clear_ping(
 
 	let from = player.minecraft_uuid;
 	for member in party_recipients(state, player).await? {
-		send_to_owner(state, member, || ClientBoundPacket::PartyPingCleared {
-			id,
-			from,
+		send_to_owner_connections(&state.realtime, member, || {
+			ClientBoundPacket::PartyPingCleared { id, from }
 		})
 		.await;
 	}
@@ -268,12 +269,14 @@ pub(in crate::api) async fn reply_to_ping(
 	let from = player.minecraft_uuid;
 	let sent_at = Utc::now().timestamp_millis();
 	for member in party_recipients(state, player).await? {
-		send_to_owner(state, member, || ClientBoundPacket::PartyPingReply {
-			id,
-			owner,
-			from,
-			reply,
-			sent_at,
+		send_to_owner_connections(&state.realtime, member, || {
+			ClientBoundPacket::PartyPingReply {
+				id,
+				owner,
+				from,
+				reply,
+				sent_at,
+			}
 		})
 		.await;
 	}

@@ -34,7 +34,7 @@ use crate::api::{
 		account::{AuthenticatedPlayer, Impersonated},
 		sessions::{invite_to_session, load_session},
 		social::{are_friends, is_blocked_either_way},
-		websocket::{send_to_owner, structs::ClientBoundPacket},
+		websocket::{send_to_owner_connections, structs::ClientBoundPacket},
 	},
 };
 
@@ -283,7 +283,7 @@ pub(in crate::api) async fn request_hosted_join(
 		request
 	};
 
-	send_to_owner(state, request.host, || {
+	send_to_owner_connections(&state.realtime, request.host, || {
 		ClientBoundPacket::HostedJoinRequested {
 			request_id: request.id,
 			session_id: request.session_id,
@@ -292,7 +292,7 @@ pub(in crate::api) async fn request_hosted_join(
 		}
 	})
 	.await;
-	send_to_owner(state, request.player, || {
+	send_to_owner_connections(&state.realtime, request.player, || {
 		ClientBoundPacket::HostedJoinRequestSent {
 			request_id: request.id,
 			session_id: request.session_id,
@@ -390,11 +390,13 @@ async fn resolve(
 	invite_id: Option<i32>,
 ) {
 	for player in [request.player, request.host] {
-		send_to_owner(state, player, || ClientBoundPacket::HostedJoinResolved {
-			request_id: request.id,
-			session_id: request.session_id,
-			result,
-			invite_id,
+		send_to_owner_connections(&state.realtime, player, || {
+			ClientBoundPacket::HostedJoinResolved {
+				request_id: request.id,
+				session_id: request.session_id,
+				result,
+				invite_id,
+			}
 		})
 		.await;
 	}
