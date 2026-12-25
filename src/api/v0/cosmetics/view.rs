@@ -26,6 +26,7 @@ use crate::api::{
 	ApiState,
 	buyer::BuyerRegion,
 	v0::tags::{CosmeticTags, tags_for_cosmetics},
+	v1::reveals_cosmetic,
 };
 use crate::{
 	store::{
@@ -39,7 +40,7 @@ use crate::{
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum ViewError {
-	#[error("No enabled cosmetic with that id exists")]
+	#[error("No visible cosmetic with that id exists")]
 	NotFound,
 	#[error("Unable to query database: {0}")]
 	Database(#[from] DbErr),
@@ -140,7 +141,9 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			"Returns the Stripe price id of an enabled cosmetic (including \
 			 emotes). For a grouped cosmetic, `variants` lists every enabled \
 			 variant of its group, this one included (price and price id omitted \
-			 from each, as they are shared).",
+			 from each, as they are shared). A hidden cosmetic is only returned, \
+			 without a price and left out of `variants`, while a running event \
+			 has opened a reward for it.",
 		)
 		.tag("cosmetics")
 }
@@ -155,12 +158,20 @@ async fn endpoint(
 	buyer: BuyerRegion,
 	Path(id): Path<i32>,
 ) -> Result<Json<ViewResponse>, ViewError> {
-	if let Some(cosmetic) = Cosmetic::find_by_id(id)
+	let listed = Cosmetic::find_by_id(id)
 		.filter(cosmetic::Column::Enabled.eq(true))
 		.filter(super::in_enabled_group())
 		.one(&state.database)
-		.await?
-	{
+		.await?;
+	let is_listed = listed.is_some();
+	let found = match listed {
+		Some(cosmetic) => Some(cosmetic),
+		None if reveals_cosmetic(&state.database, id).await? => {
+			Cosmetic::find_by_id(id).one(&state.database).await?
+		}
+		None => None,
+	};
+	if let Some(cosmetic) = found {
 		state.instrumentation.record_cosmetic_view(cosmetic.id);
 
 		let tags = tags_for_cosmetics(&state.database, &[cosmetic.id])
@@ -179,7 +190,7 @@ async fn endpoint(
 		)
 		.await?
 		.remove(&cosmetic.id);
-		let settings = settings.remove(&key);
+		let settings = settings.remove(&key).filter(|_| is_listed);
 
 		// Grouped cosmetics carry variants; load the whole group, this one
 		// included, so the list is the same whichever variant was asked for.
@@ -187,6 +198,7 @@ async fn endpoint(
 			let group = Cosmetic::find()
 				.filter(cosmetic::Column::GroupId.eq(group_id))
 				.filter(cosmetic::Column::Enabled.eq(true))
+				.filter(super::in_enabled_group())
 				.order_by_asc(cosmetic::Column::VariantOrder)
 				.order_by_asc(cosmetic::Column::Id)
 				.all(&state.database)
@@ -212,7 +224,8 @@ async fn endpoint(
 		let preview_url = preview_url(&cosmetic, &previews);
 
 		// Still viewable by owners and old links, just not buyable.
-		let for_sale = cosmetic.store_product_id.is_some()
+		let for_sale = is_listed
+			&& cosmetic.store_product_id.is_some()
 			&& settings.as_ref().is_none_or(|settings| settings.for_sale);
 		let (store_product_id, base_price, sale, region) = if for_sale {
 			(
@@ -241,8 +254,8 @@ async fn endpoint(
 			asset_id: cosmetic.asset_id,
 			cover_asset_id: cosmetic.cover_asset_id,
 			preview_url,
-			unlock_link: cosmetic.unlock_link,
-			unlock_any_link: cosmetic.unlock_any_link,
+			unlock_link: cosmetic.unlock_link.filter(|_| is_listed),
+			unlock_any_link: is_listed && cosmetic.unlock_any_link,
 			created_at: cosmetic.created_at,
 			tags,
 			variants,
