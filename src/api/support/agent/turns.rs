@@ -12,7 +12,6 @@ use entities::{
 	sea_orm_active_enums::{
 		SupportAssignment,
 		SupportAuthorKind,
-		SupportMessageDelivery,
 		SupportTicketStatus,
 		SupportTurnOutcome
 	},
@@ -37,6 +36,7 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
+	QueryTrait,
 	RelationTrait,
 	Set,
 	Statement,
@@ -382,6 +382,7 @@ async fn last_reopen(
 		.filter(support_events::Column::TicketId.eq(ticket_id))
 		.filter(support_events::Column::Kind.eq("status"))
 		.filter(Expr::cust("support_events.data->>'from' = 'resolved'"))
+		.filter(Expr::cust("support_events.data->>'to' <> 'resolved'"))
 		.order_by_desc(support_events::Column::Id)
 		.one(db)
 		.await?
@@ -574,11 +575,14 @@ async fn over_caps(
 	now: DateTime<Utc>
 ) -> Result<Option<&'static str>, DbErr> {
 	let caps = &agent.caps;
+	let reopened = last_reopen(db, ticket.id).await?;
 	let replies = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket.id))
 		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
-		.filter(support_messages::Column::Internal.eq(false))
-		.filter(support_messages::Column::Delivery.ne(SupportMessageDelivery::Dropped))
+		.filter(messages::player_visible())
+		.apply_if(reopened, |replies, since| {
+			replies.filter(support_messages::Column::CreatedAt.gt(since))
+		})
 		.count(db)
 		.await?;
 	if replies >= u64::from(caps.replies_per_ticket) {
@@ -590,9 +594,7 @@ async fn over_caps(
 		&& ticket.incident_id.is_none()
 	{
 		let given = agent_stint(db, ticket).await?.since;
-		let since = last_reopen(db, ticket.id)
-			.await?
-			.map_or(given, |reopened| reopened.max(given));
+		let since = reopened.map_or(given, |reopened| reopened.max(given));
 		let paused = paused_ownership(db, ticket.id, since).await?;
 		if now.fixed_offset() - since - paused
 			> TimeDelta::days(i64::from(caps.ownership_days))
@@ -677,7 +679,8 @@ const REOPENS_SQL: &str =
 	 'status' AND e.data->>'from' = 'resolved' AND e.data->>'to' = 'open' AND \
 	 e.created_at > $2 AND (SELECT r.data->>'reason' FROM support_events r WHERE \
 	 r.ticket_id = e.ticket_id AND r.kind = 'status' AND r.data->>'to' = 'resolved' AND \
-	 r.id < e.id ORDER BY r.id DESC LIMIT 1) = 'agent'";
+	 r.data->>'from' IS DISTINCT FROM 'resolved' AND r.id < e.id ORDER BY r.id DESC \
+	 LIMIT 1) = 'agent'";
 
 const NOT_SUPPORT_REPLIES_SQL: &str =
 	"SELECT count(*) AS count FROM support_events WHERE ticket_id = $1 AND kind = \
@@ -1478,4 +1481,101 @@ pub(super) async fn end(
 		fanout::check_breaker(&state).await;
 	}
 	Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{Database, DatabaseConnection};
+	use tokio::sync::OnceCell;
+
+	use super::*;
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	async fn scratch_ticket() -> Option<(DatabaseConnection, support_tickets::Model)> {
+		let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
+		static MIGRATED: OnceCell<()> = OnceCell::const_new();
+		let db = Database::connect(url).await.expect("test step");
+		MIGRATED
+			.get_or_init(|| async { Migrator::up(&db, None).await.expect("test step") })
+			.await;
+		let id = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+			 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 assignment) VALUES ('{id}', '{id}', 'discord', 'open', 'agent')"
+		))
+		.await
+		.expect("test step");
+		let ticket = SupportTickets::find_by_id(id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		Some((db, ticket))
+	}
+
+	fn status(ticket: &support_tickets::Model, from: &str, to: &str, by: &str) -> String {
+		format!(
+			"INSERT INTO support_events (ticket_id, kind, data, created_at) VALUES \
+			 ('{}', 'status', '{}', clock_timestamp())",
+			ticket.id,
+			json!({ "from": from, "to": to, "reason": by })
+		)
+	}
+
+	#[tokio::test]
+	async fn the_reply_cap_starts_over_after_a_reopen() {
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let mut agent = SupportAgentSettings::default();
+		agent.caps.replies_per_ticket = 2;
+		let reply = |delivery: &str| {
+			format!(
+				"INSERT INTO support_messages (ticket_id, channel, author_kind, \
+				 content, delivery, created_at) VALUES ('{}', 'discord', 'agent', '', \
+				 '{delivery}', clock_timestamp())",
+				ticket.id
+			)
+		};
+		for (sql, expected) in [
+			(reply("sent"), None),
+			(reply("held"), None),
+			(reply("sent"), Some("cap")),
+			(
+				status(&ticket, "resolved", "resolved", "staff"),
+				Some("cap")
+			),
+			(status(&ticket, "resolved", "open", "contact_reply"), None),
+			(reply("sent"), None),
+			(reply("sent"), Some("cap"))
+		] {
+			db.execute_unprepared(&sql).await.expect("test step");
+			let stop = over_caps(&db, &agent, &ticket, Utc::now())
+				.await
+				.expect("test step");
+			assert_eq!(stop, expected);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_new_resolution_does_not_hide_a_reopen() {
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		for (from, to, by, expected) in [
+			("open", "resolved", "agent", None),
+			("resolved", "resolved", "staff", None),
+			("resolved", "open", "contact_reply", None),
+			("open", "resolved", "agent", None),
+			("resolved", "open", "contact_reply", Some("reopened_twice"))
+		] {
+			db.execute_unprepared(&status(&ticket, from, to, by))
+				.await
+				.expect("test step");
+			let stop = repeat_contact(&db, &ticket).await.expect("test step");
+			assert_eq!(stop, expected);
+		}
+	}
 }
