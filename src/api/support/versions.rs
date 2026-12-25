@@ -6,10 +6,13 @@ struct Parsed<'a> {
 	pre: Option<&'a str>
 }
 
+pub(super) fn bare(version: &str) -> &str {
+	let version = version.trim();
+	version.strip_prefix(['v', 'V']).unwrap_or(version)
+}
+
 fn parse(raw: &str) -> Option<Parsed<'_>> {
-	let trimmed = raw.trim();
-	let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
-	let core = trimmed.split('+').next()?;
+	let core = bare(raw).split('+').next()?;
 	let (main, pre) = match core.split_once('-') {
 		Some((main, pre)) => (main, Some(pre).filter(|pre| !pre.is_empty())),
 		None => (core, None)
@@ -73,11 +76,16 @@ pub(super) fn at_least(found: &str, target: &str) -> bool {
 	}
 }
 
+pub(super) fn same_version(found: &str, version: &str) -> bool {
+	bare(found).eq_ignore_ascii_case(bare(version))
+		|| compare(found, version) == Some(Ordering::Equal)
+}
+
 #[cfg(test)]
 mod tests {
 	use std::cmp::Ordering;
 
-	use super::{at_least, compare};
+	use super::{at_least, compare, same_version};
 
 	#[test]
 	fn numeric_parts_compare_as_numbers() {
@@ -104,5 +112,18 @@ mod tests {
 		assert_eq!(compare("latest", "1.0"), None);
 		assert!(at_least("Build-A", "build-a"));
 		assert!(!at_least("build-b", "build-a"));
+	}
+
+	#[test]
+	fn a_release_is_the_same_version_however_it_is_written() {
+		for version in ["v1.3.9", "1.3.9", "1.3.9+1.8.9-ornithe", "1.3.9+fabric"] {
+			assert!(same_version(version, "1.3.9"));
+			assert!(same_version("v1.3.9", version));
+			assert!(!same_version(version, "1.3.10"));
+			assert!(!same_version(version, "1.3.9-beta.1"));
+			assert!(!same_version(version, ""));
+		}
+		assert!(same_version("mc1.21.1-0.5.8", "MC1.21.1-0.5.8"));
+		assert!(!same_version("mc1.21.1-0.5.8", "mc1.21.1-0.5.9"));
 	}
 }

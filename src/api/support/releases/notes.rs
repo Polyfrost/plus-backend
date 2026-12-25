@@ -25,7 +25,10 @@ use super::{
 };
 use crate::api::{
 	ApiState,
-	support::{github::GitHubError, versions::compare}
+	support::{
+		github::GitHubError,
+		versions::{bare, compare, same_version}
+	}
 };
 
 const NOTES_PER_CHECK: usize = 3;
@@ -139,16 +142,6 @@ fn newest(mut releases: Vec<Release>) -> Vec<Release> {
 	});
 	releases.truncate(NOTES_PER_CHECK);
 	releases
-}
-
-fn bare(version: &str) -> &str {
-	let version = version.trim();
-	version.strip_prefix(['v', 'V']).unwrap_or(version)
-}
-
-fn same_version(found: &str, version: &str) -> bool {
-	bare(found).eq_ignore_ascii_case(bare(version))
-		|| compare(found, version) == Some(Ordering::Equal)
 }
 
 fn heading(line: &str) -> Option<&str> {
