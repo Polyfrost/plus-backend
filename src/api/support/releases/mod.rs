@@ -82,7 +82,7 @@ use crate::{
 			staff::views::open_json,
 			test_builds,
 			tickets,
-			versions::at_least
+			versions::{at_least, same_version}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -1092,11 +1092,12 @@ async fn told_same_fix(
 		None => support_release_watches::Column::ModId.is_null()
 	};
 	let told = SupportReleaseWatches::find()
+		.select_only()
+		.column(support_release_watches::Column::Version)
 		.filter(support_release_watches::Column::Id.ne(watch.id))
 		.filter(support_release_watches::Column::TicketId.eq(watch.ticket_id))
 		.filter(support_release_watches::Column::ProjectId.eq(watch.project_id))
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
-		.filter(support_release_watches::Column::Version.eq(watch.version.clone()))
 		.filter(mod_filter)
 		.filter(support_release_watches::Column::FiredAt.is_not_null())
 		.filter(Expr::cust_with_values(
@@ -1106,9 +1107,13 @@ async fn told_same_fix(
 			 ->> 'delivered' = 'true')",
 			[WATCH_EVENT]
 		))
-		.count(db)
+		.into_tuple::<String>()
+		.all(db)
 		.await?;
-	Ok(!watch.version.is_empty() && told > 0)
+	Ok(!watch.version.is_empty()
+		&& told
+			.iter()
+			.any(|version| same_version(version, &watch.version)))
 }
 
 pub(in crate::api) async fn fire_watch(
@@ -1585,7 +1590,7 @@ pub(in crate::api) async fn issue_shipped(
 mod tests {
 	use serde_json::{from_value, json};
 
-	use super::{Availability, latest_of, shipped_match};
+	use super::{Availability, latest_of, shipped_match, told_same_fix};
 
 	#[test]
 	fn the_latest_modrinth_version_is_the_release() {
@@ -1628,5 +1633,49 @@ mod tests {
 			"2.0.0",
 			Some("vanillahud")
 		));
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn two_issues_fixed_in_one_release_tell_the_player_once() {
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{ConnectionTrait, Database, EntityTrait};
+		use uuid::Uuid;
+
+		use super::SupportReleaseWatches;
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let [contact, ticket, project, told, same, later] =
+			[(); 6].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
+			 support_projects (id, slug, name) VALUES ('{project}', '{project}', \
+			 'Test'); INSERT INTO support_release_watches (id, ticket_id, project_id, \
+			 version, source, fired_at) VALUES ('{told}', '{ticket}', '{project}', \
+			 'v1.3.9', 'issue', now()), ('{same}', '{ticket}', '{project}', \
+			 '1.3.9+26.4-fabric', 'issue', NULL), ('{later}', '{ticket}', '{project}', \
+			 '1.3.10', 'issue', NULL); INSERT INTO support_events (ticket_id, kind, \
+			 data) VALUES ('{ticket}', 'release_watch', '{{\"action\": \"fired\", \
+			 \"watch_id\": \"{told}\", \"delivered\": true}}')"
+		))
+		.await
+		.expect("test step");
+		for (id, expected) in [(same, true), (later, false)] {
+			let watch = SupportReleaseWatches::find_by_id(id)
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			assert_eq!(
+				told_same_fix(&db, &watch).await.expect("test step"),
+				expected
+			);
+		}
 	}
 }

@@ -78,6 +78,7 @@ use crate::api::{
 		snooze,
 		staff::issue_admin::retry_filings,
 		tracker::{attach_later, force_later},
+		versions::same_version,
 		webhooks
 	}
 };
@@ -992,10 +993,9 @@ pub(super) async fn add_watches(
 			.filter(support_release_watches::Column::IssueId.eq(issue.id))
 			.all(db)
 			.await?;
-		if watches
-			.iter()
-			.any(|watch| watch.version == version && watch.mod_id == issue.fixed_mod_id)
-		{
+		if watches.iter().any(|watch| {
+			same_version(&watch.version, &version) && watch.mod_id == issue.fixed_mod_id
+		}) {
 			continue;
 		}
 		if let Some(open) = watches.into_iter().find(|watch| watch.fired_at.is_none()) {
@@ -2374,5 +2374,56 @@ mod tests {
 		sleep(Duration::from_millis(300)).await;
 		link.commit().await.expect("test step");
 		assert_eq!(locker.await.expect("test step"), (2, true));
+	}
+
+	#[tokio::test]
+	async fn a_fix_the_player_was_told_about_is_not_watched_again() {
+		use std::slice;
+
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{ConnectionTrait, Database, EntityTrait};
+		use uuid::Uuid;
+
+		use super::{SupportIssues, SupportTickets, add_watches};
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let [contact, ticket, project, issue, watch] = [(); 5].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
+			 support_projects (id, slug, name, release_source) VALUES ('{project}', \
+			 '{project}', 'Test', 'modrinth'); INSERT INTO support_issues (id, \
+			 project_id, repo, number, title, state, fixed_in_version) VALUES \
+			 ('{issue}', '{project}', 'test/{issue}', 1, 'Crash', 'closed_completed', \
+			 '1.3.9'); INSERT INTO support_release_watches (id, ticket_id, project_id, \
+			 version, source, issue_id, fired_at) VALUES ('{watch}', '{ticket}', \
+			 '{project}', 'v1.3.9', 'issue', '{issue}', now())"
+		))
+		.await
+		.expect("test step");
+		let ticket = SupportTickets::find_by_id(ticket)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let mut issue = SupportIssues::find_by_id(issue)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+			.await
+			.expect("test step");
+		assert!(added.is_empty());
+		issue.fixed_in_version = Some("1.3.10".to_owned());
+		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+			.await
+			.expect("test step");
+		assert_eq!(added.len(), 1);
 	}
 }
