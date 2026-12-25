@@ -142,7 +142,8 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			 emotes). For a grouped cosmetic, `variants` lists every enabled \
 			 variant of its group, this one included (price and price id omitted \
 			 from each, as they are shared). A hidden cosmetic is only returned, \
-			 without a price, while a running event has opened a reward for it.",
+			 without a price and left out of `variants`, while a running event \
+			 has opened a reward for it.",
 		)
 		.tag("cosmetics")
 }
@@ -197,6 +198,7 @@ async fn endpoint(
 			let group = Cosmetic::find()
 				.filter(cosmetic::Column::GroupId.eq(group_id))
 				.filter(cosmetic::Column::Enabled.eq(true))
+				.filter(super::in_enabled_group())
 				.order_by_asc(cosmetic::Column::VariantOrder)
 				.order_by_asc(cosmetic::Column::Id)
 				.all(&state.database)
@@ -252,8 +254,8 @@ async fn endpoint(
 			asset_id: cosmetic.asset_id,
 			cover_asset_id: cosmetic.cover_asset_id,
 			preview_url,
-			unlock_link: cosmetic.unlock_link,
-			unlock_any_link: cosmetic.unlock_any_link,
+			unlock_link: cosmetic.unlock_link.filter(|_| is_listed),
+			unlock_any_link: is_listed && cosmetic.unlock_any_link,
 			created_at: cosmetic.created_at,
 			tags,
 			variants,
