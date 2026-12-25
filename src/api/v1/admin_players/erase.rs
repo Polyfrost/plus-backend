@@ -6,13 +6,13 @@ use axum::{
 };
 use entities::{
 	blocks, cosmetic_ownership_event, daily_login, daily_playtime, discount_redemption,
-	deletion_request, dm_delegates, event_claim, friend_referral, friend_settings,
+	deletion_request, dm_delegates, event_claim, event_roll, friend_referral, friend_settings,
 	game_sessions, gift_code_attempt, gift_code_group_claim, gift_code_redemption,
 	group_members, group_message_reads, groups, linked_account, monthly_active_login,
 	oauth_grants, oauth_requests, oneclient_share_collaborator, oneclient_sync_garbage,
 	oneclient_sync_record, oneclient_sync_upload, ownership_grant, parties, party_invites,
 	party_members, perf_player_day, perf_profile, perf_report, play_session,
-	player_address, player_client_daily, player_client_info, player_device, player_cosmetic_colors, player_cosmetic_height,
+	player_address, player_bias, player_client_daily, player_client_info, player_device, player_cosmetic_colors, player_cosmetic_height,
 	player_custom_status,
 	player_encounters, player_equipped_cosmetic, player_geo, player_last_seen, player_mod,
 	player_outfit, player_owned_cosmetic, player_pet_preferences, player_profiles,
@@ -391,6 +391,8 @@ async fn delete_rows(txn: &DatabaseTransaction, id: i32) -> Result<(), DbErr> {
 	purge::<PlayerPetPreferences>(txn, player_pet_preferences::Column::PlayerId.eq(id)).await?;
 	purge::<PlayerSetDiscovery>(txn, player_set_discovery::Column::PlayerId.eq(id)).await?;
 	purge::<EventClaim>(txn, event_claim::Column::UserId.eq(id)).await?;
+	purge::<EventRoll>(txn, event_roll::Column::UserId.eq(id)).await?;
+	purge::<PlayerBias>(txn, player_bias::Column::UserId.eq(id)).await?;
 	purge::<DiscountRedemption>(txn, discount_redemption::Column::PlayerId.eq(id)).await?;
 	purge::<GiftCodeAttempt>(txn, gift_code_attempt::Column::UserId.eq(id)).await?;
 	purge::<GiftCodeGroupClaim>(txn, gift_code_group_claim::Column::UserId.eq(id)).await?;
@@ -484,6 +486,7 @@ mod tests {
 		("dm_delegates", "DelegateId"),
 		("dm_delegates", "OwnerId"),
 		("event_claim", "UserId"),
+		("event_roll", "UserId"),
 		("friend_referral", "ReferredId"),
 		("friend_referral", "ReferrerId"),
 		("friend_settings", "FriendId"),
@@ -509,6 +512,7 @@ mod tests {
 		("perf_report", "PlayerId"),
 		("play_session", "PlayerId"),
 		("player_address", "PlayerId"),
+		("player_bias", "UserId"),
 		("player_client_daily", "PlayerId"),
 		("player_client_info", "PlayerId"),
 		("player_cosmetic_colors", "PlayerId"),
@@ -620,7 +624,7 @@ mod tests {
 	const ENTITIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/database/entities/src/entities");
 	const MIGRATIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/database/migrations/src");
 	/// Raw SQL foreign keys to `user`; `issue_*` tables have no entity for the test below to read.
-	const RAW_USER_REFERENCES: usize = 59;
+	const RAW_USER_REFERENCES: usize = 61;
 
 	/// Reads the generated entities, so a new foreign key to `user` fails here until
 	/// `erase_player` handles it and it is listed above.

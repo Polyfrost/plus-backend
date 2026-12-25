@@ -19,6 +19,8 @@ const CLAIMS: Fields = &[
 	("message", Source::Catalog)
 ];
 
+const BIAS: Fields = &[("username", Source::Profile), ("note", Source::Staff)];
+
 const GROUPS: Fields = &[
 	("name", Source::Catalog),
 	("description", Source::Catalog),
@@ -44,6 +46,9 @@ pub(super) const TOOLS: &[ToolSpec] = &[
 	tool("updateEvent", EVENTS),
 	confirmed("deleteEvent", "Delete this event?", &[]),
 	tool("listEventClaims", CLAIMS),
+	tool("listPlayerBias", BIAS),
+	tool("setPlayerBias", &[]),
+	tool("removePlayerBias", &[]),
 	tool("listGiftCodes", GROUPS),
 	tool("createGiftCode", GROUPS),
 	tool("updateGiftCode", GROUPS),

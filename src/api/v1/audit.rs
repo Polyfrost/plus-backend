@@ -108,6 +108,8 @@ const LABELS: &[(&str, &str)] = &[
 	("createEvent", "Added an event"),
 	("updateEvent", "Changed an event"),
 	("deleteEvent", "Deleted an event"),
+	("setPlayerBias", "Changed players' drop odds"),
+	("removePlayerBias", "Reset a player's drop odds"),
 	("createGiftCode", "Added a gift code"),
 	("updateGiftCode", "Changed a gift code"),
 	("deleteGiftCode", "Deleted a gift code"),
