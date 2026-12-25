@@ -1,4 +1,4 @@
-use std::slice;
+use std::{slice, time::Duration};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -34,6 +34,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::api::{
@@ -46,7 +47,9 @@ use crate::api::{
 			AgentCaller,
 			AgentTicketPath,
 			drafts::{self, Act, draft_mode},
+			require_category,
 			require_on,
+			tracked,
 			turns::hold_turn
 		},
 		alerts,
@@ -78,7 +81,8 @@ use crate::api::{
 				owner,
 				prepare
 			}
-		}
+		},
+		tracker::approved_workarounds_by_number
 	}
 };
 
@@ -86,6 +90,8 @@ pub(super) const ACTION: &str = "issue_linked";
 const MODE_REASON: &str = "mode";
 const CAP_REASON: &str = "cap";
 const MAX_RESULTS: usize = 20;
+const MAX_PULL_REQUESTS: usize = 5;
+const PULL_REQUEST_WAIT: Duration = Duration::from_secs(5);
 pub(super) const MAX_QUERY_CHARS: usize = 256;
 const FILED_TODAY_SQL: &str =
 	"SELECT count(*) AS n FROM support_issues WHERE agent_run_id IS NOT NULL AND \
@@ -107,20 +113,29 @@ pub(super) struct IssueSearch {
 pub(super) struct IssueHit {
 	number: u64,
 	title: String,
-	labels: Vec<String>
+	labels: Vec<String>,
+	workaround: Option<String>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct PullHit {
+	number: u64,
+	title: String
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct IssueHits {
 	repo: String,
-	items: Vec<IssueHit>
+	items: Vec<IssueHit>,
+	pull_requests: Vec<PullHit>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct AgentFileIssue {
 	turn_id: Uuid,
 	repo: String,
-	fields: IssueFields
+	fields: IssueFields,
+	key: Option<String>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -128,7 +143,8 @@ pub(super) struct AgentLinkIssue {
 	turn_id: Uuid,
 	issue_id: Option<Uuid>,
 	repo: Option<String>,
-	number: Option<i32>
+	number: Option<i32>,
+	key: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -140,7 +156,8 @@ pub(super) struct AgentIssueResult {
 	state: SupportIssueState,
 	draft_reason: Option<String>,
 	linked: bool,
-	drafted: bool
+	drafted: bool,
+	workaround: Option<String>
 }
 
 impl AgentIssueResult {
@@ -153,16 +170,20 @@ impl AgentIssueResult {
 			state: issue.state,
 			draft_reason: issue.draft_reason.clone(),
 			linked,
-			drafted
+			drafted,
+			workaround: None
 		}
 	}
-}
 
-pub(super) fn repo_not_allowed() -> SupportError {
-	SupportError::unprocessable(
-		"repo_not_allowed",
-		"That repository isn't on the support allowlist"
-	)
+	async fn with_workaround(mut self, db: &impl ConnectionTrait) -> Result<Self, DbErr> {
+		if let Some(number) = self.number {
+			self.workaround =
+				approved_workarounds_by_number(db, &self.repo, vec![number])
+					.await?
+					.remove(&number);
+		}
+		Ok(self)
+	}
 }
 
 pub(super) fn search_words(query: &str) -> SupportResult<String> {
@@ -208,7 +229,21 @@ fn hits(repo: &str, found: Vec<FoundIssue>) -> Vec<IssueHit> {
 				.labels
 				.iter()
 				.map(|label| wrap(Source::Github, &label.name))
-				.collect()
+				.collect(),
+			workaround: None
+		})
+		.collect()
+}
+
+fn pull_hits(repo: &str, found: Vec<FoundIssue>) -> Vec<PullHit> {
+	let suffix = format!("/repos/{}", repo.to_lowercase());
+	found
+		.into_iter()
+		.filter(|pull| pull.pull_request.is_some())
+		.filter(|pull| pull.repository_url.to_lowercase().ends_with(&suffix))
+		.map(|pull| PullHit {
+			number: pull.number,
+			title: wrap(Source::Github, &pull.title)
 		})
 		.collect()
 }
@@ -227,7 +262,10 @@ fn agent_owned(ticket: &support_tickets::Model) -> SupportResult<()> {
 	})
 }
 
-async fn filed_today(db: &impl ConnectionTrait, repo: &str) -> Result<u64, DbErr> {
+pub(in crate::api::support) async fn filed_today(
+	db: &impl ConnectionTrait,
+	repo: &str
+) -> Result<u64, DbErr> {
 	let count = Count::find_by_statement(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		FILED_TODAY_SQL,
@@ -369,12 +407,16 @@ pub(super) async fn queued(
 async fn after_hold(
 	state: &ApiState,
 	before: &support_tickets::Model,
-	ticket: &support_tickets::Model
+	ticket: &support_tickets::Model,
+	attached: bool
 ) {
-	if before.status == ticket.status {
+	let moved = before.status != ticket.status;
+	if moved || attached {
+		state.support_runtime.staff_events().ticket_updated(ticket);
+	}
+	if !moved {
 		return;
 	}
-	state.support_runtime.staff_events().ticket_updated(ticket);
 	let user = match owner(&state.database, ticket).await {
 		Ok((_, user)) => user,
 		Err(error) => {
@@ -392,10 +434,13 @@ pub(super) fn search_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Search open issues")
 		.description(
 			"Open GitHub issues in an allowlisted repo (`422 repo_not_allowed`), filed \
-			 by support or not, best match first, at most 20. Only `number`, `title` \
-			 and `labels`, never bodies or comments. Titles and labels come wrapped as \
-			 `<untrusted source=\"github\">`. Search qualifiers in `q` (anything with a \
-			 `:`) are dropped. `503 github_not_configured` while the GitHub app isn't \
+			 by support or not, best match first, at most 20. Only `number`, `title`, \
+			 `labels` and `workaround` (the issue's staff-approved workaround for the \
+			 bug-filed reply, or null), never bodies or comments. Titles and labels \
+			 come wrapped as `<untrusted source=\"github\">`. Search qualifiers in `q` (anything with a \
+			 `:`) are dropped. `pull_requests` has the number and title of open pull \
+			 requests that match, at most 5: a fix may be on its way. A ticket can't be \
+			 linked to one. It's empty when that search fails. `503 github_not_configured` while the GitHub app isn't \
 			 set up, `502 github_unavailable` when GitHub can't be reached."
 		)
 		.tag("support-agent")
@@ -406,8 +451,7 @@ pub(super) async fn search(
 	_caller: AgentCaller,
 	Query(query): Query<IssueSearch>
 ) -> Result<Json<IssueHits>, IssueError> {
-	let repo =
-		issue_sync::allowed_repo(&state, &query.repo).ok_or_else(repo_not_allowed)?;
+	let repo = issue_sync::require_repo(&state, &query.repo).await?;
 	let words = search_words(&query.q)?;
 	let github = state.support_runtime.github();
 	if !github.configured() {
@@ -423,8 +467,41 @@ pub(super) async fn search(
 		)
 		.await
 		.map_err(github_error)?;
+	// Runs second and with a short limit, so it can't cost the agent the issues.
+	let pull_query = format!("repo:{repo} is:pr is:open {words}");
+	let pulls = github.search::<FoundIssue>(
+		&state.client,
+		&repo,
+		"issues",
+		&pull_query,
+		MAX_PULL_REQUESTS
+	);
+	let pulls = match timeout(PULL_REQUEST_WAIT, pulls).await {
+		Ok(Ok(page)) => pull_hits(&repo, page.items),
+		Ok(Err(error)) => {
+			tracing::warn!(%error, repo, "couldn't search the open pull requests");
+			Vec::new()
+		}
+		Err(_) => {
+			tracing::warn!(repo, "the open pull request search took too long");
+			Vec::new()
+		}
+	};
+	let mut items = hits(&repo, found.items);
+	let numbers = items
+		.iter()
+		.filter_map(|hit| i32::try_from(hit.number).ok())
+		.collect();
+	let mut workarounds =
+		approved_workarounds_by_number(&state.database, &repo, numbers).await?;
+	for hit in &mut items {
+		hit.workaround = i32::try_from(hit.number)
+			.ok()
+			.and_then(|number| workarounds.remove(&number));
+	}
 	Ok(Json(IssueHits {
-		items: hits(&repo, found.items),
+		items,
+		pull_requests: pulls,
 		repo
 	}))
 }
@@ -448,7 +525,10 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 github_unavailable` with the draft's `issue_id`. `409 issue_filing` while \
 			 another filing for the ticket runs, `409 reply_first` in shadow and draft \
 			 until the turn has a reply, `409 turn_stale`, `409 gathering_only`, `409 \
-			 not_agent_owned`, `403` when the agent is off for the repo's bug issues."
+			 not_agent_owned`, `409 category_first` as for a reply, `403` when the \
+			 agent is off for the repo's bug issues. `key` attaches the issue to that \
+			 tracked issue (`support_agent_issues`), creating it `open` when new, which \
+			 a resolved or closed ticket refuses (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
@@ -461,9 +541,9 @@ pub(super) async fn file(
 ) -> Result<(StatusCode, Json<AgentIssueResult>), IssueError> {
 	state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let repo =
-		issue_sync::allowed_repo(&state, &body.repo).ok_or_else(repo_not_allowed)?;
+	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
+	let key = body.key.as_deref().map(tracked::clean_key).transpose()?;
 	let ticket = SupportTickets::find_by_id(path.id)
 		.one(&state.database)
 		.await?
@@ -476,6 +556,7 @@ pub(super) async fn file(
 	let ticket = held.ticket;
 	agent_owned(&ticket)?;
 	let mode = require_on(&settings, &ticket)?;
+	require_category(&settings, &ticket, mode)?;
 	let act = drafts::act(&txn, mode, &held.turn).await?;
 	if filing_in_progress(&txn, ticket.id).await? {
 		return Err(SupportError::conflict(
@@ -514,10 +595,14 @@ pub(super) async fn file(
 	})
 	.await?;
 	link_row(&txn, ticket.id, &issue, caller.run_id).await?;
+	let before = ticket.clone();
+	let ticket = match &key {
+		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		None => ticket
+	};
 
 	if let Some(reason) = draft_reason {
 		issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
-		let before = ticket.clone();
 		let (ticket, drafted) = match &act {
 			Act::Draft(draft) => {
 				drafts::queue(
@@ -531,7 +616,7 @@ pub(super) async fn file(
 			Act::Now => (issue_sync::hold(&txn, ticket, None).await?, false)
 		};
 		txn.commit().await?;
-		after_hold(&state, &before, &ticket).await;
+		after_hold(&state, &before, &ticket, key.is_some()).await;
 		issue_sync::tracker_attach(&issue.repo, issue.number);
 		if reason == GITHUB_ERROR {
 			return Err(IssueError::GitHubUnavailable { issue_id: issue.id });
@@ -542,6 +627,7 @@ pub(super) async fn file(
 		));
 	}
 	txn.commit().await?;
+	after_hold(&state, &before, &ticket, key.is_some()).await;
 
 	let filed = github
 		.create_issue(
@@ -554,9 +640,12 @@ pub(super) async fn file(
 	match filed {
 		Ok(created) => {
 			issue_sync::github_worked(&state).await;
-			let recorded: Result<support_issues::Model, DbErr> = async {
+			let recorded: SupportResult<support_issues::Model> = async {
 				let txn = state.database.begin().await?;
-				let issue = mark_filed(&txn, issue.clone(), &created).await?;
+				let (locked, _) = issue_sync::lock_issue(&txn, issue.id)
+					.await?
+					.ok_or(SupportError::NotFound)?;
+				let issue = mark_filed(&txn, locked, &created).await?;
 				issue_event(&txn, ticket.id, "filed", &issue, caller.run_id).await?;
 				txn.commit().await?;
 				Ok(issue)
@@ -592,19 +681,27 @@ pub(super) async fn file(
 			tracing::warn!(%error, repo, "the agent's GitHub filing failed");
 			issue_sync::github_failed(&state).await;
 			let txn = state.database.begin().await?;
-			let mut active: support_issues::ActiveModel = issue.into();
-			active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
-			let issue = active.update(&txn).await?;
-			issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
-			let locked = SupportTickets::find_by_id(ticket.id)
-				.lock_exclusive()
-				.one(&txn)
+			let (locked, tickets) = issue_sync::lock_issue(&txn, issue.id)
 				.await?
 				.ok_or(SupportError::NotFound)?;
-			let before = locked.clone();
-			let held = issue_sync::hold(&txn, locked, None).await?;
+			let retry_at = issue_sync::retry_after(&error, &locked);
+			let mut active: support_issues::ActiveModel = locked.into();
+			active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
+			active.retry_at = Set(retry_at);
+			let issue = active.update(&txn).await?;
+			// Staff can unlink the ticket while GitHub is called.
+			let mut held = None;
+			if let Some(before) =
+				tickets.into_iter().find(|linked| linked.id == ticket.id)
+			{
+				issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
+				let ticket = issue_sync::hold(&txn, before.clone(), None).await?;
+				held = Some((before, ticket));
+			}
 			txn.commit().await?;
-			after_hold(&state, &before, &held).await;
+			if let Some((before, ticket)) = &held {
+				after_hold(&state, before, ticket, false).await;
+			}
 			Err(IssueError::GitHubUnavailable { issue_id: issue.id })
 		}
 	}
@@ -619,14 +716,18 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 no row yet gets one, read from GitHub (`503 github_not_configured`, `502 \
 			 github_unavailable`). Linking a ticket that's already linked answers \
 			 `linked: false` and applies any missing effect below again. On a draft \
-			 issue the ticket goes `on_hold`; on an issue \
-			 closed as completed with its fixed version set, the ticket gets a release \
-			 watch. In shadow and draft modes those wait with the turn's draft \
-			 (`drafted`, `409 reply_first` until the turn has one). The ticket doesn't \
-			 resolve on its own: resolve it as `bug_filed` when the issue is open. Five \
-			 tickets linked to one issue within 24 hours raise an incident candidate. \
-			 `409 issue_gone` when the issue is gone from GitHub, `409 turn_stale`, \
-			 `409 gathering_only`, `409 not_agent_owned`."
+			 issue the ticket goes `on_hold`; on an issue closed as completed with its \
+			 fixed version set, the ticket gets a release watch. In shadow and draft \
+			 modes those wait with the turn's draft (`drafted`, `409 reply_first` until \
+			 the turn has one). `409 category_first` as for a reply. The ticket doesn't \
+			 resolve on its own: resolve it as `bug_filed` when the issue is open. \
+			 `workaround` is the issue's staff-approved workaround for the bug-filed \
+			 reply, or null. Five tickets linked to one issue within 24 hours raise an \
+			 incident candidate. `key` attaches the issue to that tracked issue \
+			 (`support_agent_issues`), creating it `open` when new, which a resolved or \
+			 closed ticket refuses (`409 resolved`). `409 issue_gone` when the issue is \
+			 gone from GitHub, `409 turn_stale`, `409 gathering_only`, `409 \
+			 not_agent_owned`."
 		)
 		.tag("support-agent")
 }
@@ -638,11 +739,11 @@ pub(super) async fn link(
 	Json(body): Json<AgentLinkIssue>
 ) -> Result<Json<AgentIssueResult>, IssueError> {
 	let settings = state.settings.get();
+	let key = body.key.as_deref().map(tracked::clean_key).transpose()?;
 	let issue_id = match (body.issue_id, body.repo.as_deref(), body.number) {
 		(Some(issue_id), ..) => issue_id,
 		(None, Some(repo), Some(number)) => {
-			let repo =
-				issue_sync::allowed_repo(&state, repo).ok_or_else(repo_not_allowed)?;
+			let repo = issue_sync::require_repo(&state, repo).await?;
 			let key = IssueRef {
 				repo: repo.clone(),
 				number
@@ -676,6 +777,7 @@ pub(super) async fn link(
 	let ticket = held.ticket;
 	agent_owned(&ticket)?;
 	let mode = require_on(&settings, &ticket)?;
+	require_category(&settings, &ticket, mode)?;
 	let act = drafts::act(&txn, mode, &held.turn).await?;
 	let issue = SupportIssues::find_by_id(issue_id)
 		.lock_exclusive()
@@ -686,9 +788,13 @@ pub(super) async fn link(
 		return Err(issue_gone().into());
 	}
 	let linked = link_row(&txn, ticket.id, &issue, caller.run_id).await?;
+	let before = ticket.clone();
+	let ticket = match &key {
+		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		None => ticket
+	};
 	let reported = issue_sync::after_fix(&txn, &issue, &ticket, !linked, None).await?;
 	if !linked {
-		let before = ticket.clone();
 		let mut fire = Vec::new();
 		let (ticket, drafted) = match &act {
 			Act::Draft(draft) if has_effect(&issue) => {
@@ -713,12 +819,14 @@ pub(super) async fn link(
 		if let Some(reported) = reported {
 			reported.announce(&state).await;
 		}
-		after_hold(&state, &before, &ticket).await;
+		after_hold(&state, &before, &ticket, key.is_some()).await;
 		issue_sync::fire_watches(&state, &fire).await;
-		return Ok(Json(AgentIssueResult::of(&issue, false, drafted)));
+		let result = AgentIssueResult::of(&issue, false, drafted)
+			.with_workaround(&state.database)
+			.await?;
+		return Ok(Json(result));
 	}
 	issue_event(&txn, ticket.id, "linked", &issue, caller.run_id).await?;
-	let before = ticket.clone();
 	let mut fire = Vec::new();
 	let (ticket, drafted) = match &act {
 		Act::Draft(draft) => {
@@ -741,11 +849,54 @@ pub(super) async fn link(
 		Some(reported) => reported.announce(&state).await,
 		None => count_comment::kick()
 	}
-	if before.status == ticket.status {
-		state.support_runtime.staff_events().ticket_updated(&ticket);
-	}
-	after_hold(&state, &before, &ticket).await;
+	after_hold(&state, &before, &ticket, true).await;
 	issue_sync::fire_watches(&state, &fire).await;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
-	Ok(Json(AgentIssueResult::of(&issue, true, drafted)))
+	let result = AgentIssueResult::of(&issue, true, drafted)
+		.with_workaround(&state.database)
+		.await?;
+	Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::{from_value, json};
+
+	use super::{FoundIssue, hits, pull_hits};
+
+	#[test]
+	fn issues_and_pull_requests_stay_apart() {
+		let found = || -> Vec<FoundIssue> {
+			from_value(json!([
+				{
+					"number": 12,
+					"title": "Crash on start",
+					"repository_url": "https://api.github.com/repos/Polyfrost/Polydium"
+				},
+				{
+					"number": 13,
+					"title": "Fix the crash",
+					"repository_url": "https://api.github.com/repos/Polyfrost/Polydium",
+					"pull_request": {}
+				},
+				{
+					"number": 14,
+					"title": "Another repo",
+					"repository_url": "https://api.github.com/repos/Polyfrost/OneConfig",
+					"pull_request": {}
+				}
+			]))
+			.expect("the fixture parses")
+		};
+		let issues: Vec<u64> = hits("polyfrost/polydium", found())
+			.iter()
+			.map(|hit| hit.number)
+			.collect();
+		let pulls: Vec<u64> = pull_hits("polyfrost/polydium", found())
+			.iter()
+			.map(|hit| hit.number)
+			.collect();
+		assert_eq!(issues, [12]);
+		assert_eq!(pulls, [13]);
+	}
 }

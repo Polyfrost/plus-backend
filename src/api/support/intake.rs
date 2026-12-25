@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	sea_orm_active_enums::{
 		SupportAssignment,
@@ -22,8 +22,8 @@ use crate::{
 		agent::triage::{Triage, triage},
 		choices,
 		copy,
-		discord,
 		encrypted,
+		guardrails,
 		incidents::{self, IncidentChoice},
 		language,
 		limits::{self, AltFacts, NewTicketCheck, Refusal},
@@ -35,13 +35,15 @@ use crate::{
 	utils::encryption::{CipherError, MessageCipher}
 };
 
+/// How long after a ticket is solved a reply still counts as the same problem.
+const SAME_PROBLEM_WINDOW: TimeDelta = TimeDelta::hours(1);
+
 pub(super) struct ContactMessage<'a> {
 	pub(super) content: &'a str,
 	pub(super) attachments: usize,
 	pub(super) author_user_id: Option<i32>,
 	pub(super) channel: SupportChannel,
 	pub(super) discord_message_id: Option<String>,
-	pub(super) discord_slot: Option<i16>,
 	pub(super) idempotency_key: Option<String>,
 	pub(super) queued_at: Option<DateTime<FixedOffset>>,
 	pub(super) created_at: Option<DateTime<FixedOffset>>
@@ -58,9 +60,7 @@ pub(super) struct Added {
 pub(super) struct FollowUp {
 	pub(super) previous: Option<support_tickets::Model>,
 	pub(super) opening: Opening,
-	pub(super) lines: Vec<support_messages::Model>,
-	pub(super) displaced: Option<support_tickets::Model>,
-	pub(super) orphaned_choices: Vec<Uuid>
+	pub(super) lines: Vec<support_messages::Model>
 }
 
 pub(super) enum Landing {
@@ -86,7 +86,6 @@ fn new_message<'a>(ticket_id: Uuid, message: &ContactMessage<'a>) -> NewMessage<
 		channel: Some(message.channel),
 		content: message.content,
 		discord_message_id: message.discord_message_id.clone(),
-		discord_slot: message.discord_slot,
 		idempotency_key: message.idempotency_key.clone(),
 		queued_at: message.queued_at,
 		created_at: message.created_at,
@@ -94,23 +93,33 @@ fn new_message<'a>(ticket_id: Uuid, message: &ContactMessage<'a>) -> NewMessage<
 	}
 }
 
+fn just_solved(
+	resolved_at: Option<DateTime<FixedOffset>>,
+	now: DateTime<FixedOffset>
+) -> bool {
+	resolved_at.is_some_and(|at| now - at < SAME_PROBLEM_WINDOW)
+}
+
 pub(super) async fn holds_for_choice(
 	db: &impl ConnectionTrait,
-	contact_id: Uuid,
+	context: &Context<'_>,
 	ticket: &support_tickets::Model,
-	slot: i16,
 	content: &str,
 	attachments: usize
 ) -> Result<bool, DbErr> {
-	if ticket.status != SupportTicketStatus::Resolved {
+	if ticket.status != SupportTicketStatus::Resolved
+		|| guardrails::has_phrase(content, &context.agent.self_harm_keywords)
+	{
 		return Ok(false);
 	}
-	if !messages::is_acknowledgement(content, attachments) {
-		return Ok(true);
-	}
-	Ok(choices::waiting_for(db, contact_id, slot)
-		.await?
-		.is_some_and(|choice| choice.ticket_id == ticket.id))
+	// A contact has one open choice at a time, and it holds messages for its own ticket only.
+	Ok(match choices::waiting_for(db, context.contact.id).await? {
+		Some(choice) => choice.ticket_id == ticket.id,
+		None =>
+			!guardrails::wants_person(content, context.agent)
+				&& !messages::is_acknowledgement(content, attachments)
+				&& !just_solved(ticket.resolved_at, Utc::now().fixed_offset()),
+	})
 }
 
 pub(super) async fn land(
@@ -177,16 +186,29 @@ pub(super) async fn land(
 			let row =
 				messages::insert(db, context.cipher, new_message(ticket.id, &message))
 					.await?;
-			let next = match ticket.status {
-				SupportTicketStatus::OnHold if ticket.incident_id.is_some() => None,
-				SupportTicketStatus::Pending if acknowledges_agent(&ticket, &message) =>
-					None,
-				_ => Some(SupportTicketStatus::Open)
+			let thanks = acknowledges_agent(&ticket, &message);
+			let next = status_after(ticket.status, ticket.incident_id.is_some(), thanks);
+			// A held ticket wakes when its snooze ends, so a thank-you leaves the snooze.
+			let ticket = if thanks && ticket.status == SupportTicketStatus::OnHold {
+				ticket
+			} else {
+				snooze::end_on_reply(db, ticket).await?
 			};
-			let ticket = snooze::end_on_reply(db, ticket).await?;
 			let ticket = tickets::touch(db, ticket, next).await?;
 			finish(db, context, added(ticket, row)).await
 		}
+	}
+}
+
+fn status_after(
+	status: SupportTicketStatus,
+	in_incident: bool,
+	thanks: bool
+) -> Option<SupportTicketStatus> {
+	match status {
+		SupportTicketStatus::OnHold if in_incident || thanks => None,
+		SupportTicketStatus::Pending if thanks => None,
+		_ => Some(SupportTicketStatus::Open)
 	}
 }
 
@@ -275,12 +297,14 @@ async fn follow_up(
 	if let Some(refusal) = refuse_follow_up(db, context).await? {
 		return Ok(Landing::Refused(refusal));
 	}
-	let taken = tickets::take_slot(db, context.contact.id, previous.slot).await?;
 	let ticket = tickets::insert(db, NewTicket {
 		contact_id: context.contact.id,
 		source: message.channel,
-		category: previous.category.clone(),
-		subject: messages::subject_from(message.content),
+		category: previous
+			.category
+			.clone()
+			.filter(|_| message.channel != SupportChannel::Discord),
+		subject: messages::subject_for(message.content, context.agent),
 		language: previous
 			.language
 			.clone()
@@ -288,8 +312,7 @@ async fn follow_up(
 		client_info: None,
 		project_ids: previous.project_ids.clone(),
 		previous_ticket_id: Some(previous.id),
-		idempotency_key: None,
-		slot: taken.slot
+		idempotency_key: None
 	})
 	.await?;
 	let opening = tickets::write_opening(
@@ -303,7 +326,6 @@ async fn follow_up(
 			attachments: message.attachments,
 			author_user_id: message.author_user_id,
 			discord_message_id: message.discord_message_id,
-			discord_slot: message.discord_slot,
 			idempotency_key: message.idempotency_key,
 			channel: message.channel
 		}
@@ -315,9 +337,7 @@ async fn follow_up(
 	Ok(Landing::FollowUp(Box::new(FollowUp {
 		previous: Some(previous),
 		opening,
-		lines: Vec::new(),
-		displaced: taken.displaced,
-		orphaned_choices: taken.orphaned_choices
+		lines: Vec::new()
 	})))
 }
 
@@ -339,27 +359,24 @@ pub(super) async fn refuse_new(
 	.await
 }
 
-pub(super) async fn open_in_slot(
+pub(super) async fn open_new(
 	db: &impl ConnectionTrait,
 	context: &Context<'_>,
-	slot: i16,
 	message: ContactMessage<'_>
 ) -> Result<Landing, DbErr> {
 	if let Some(refusal) = refuse_new(db, context).await? {
 		return Ok(Landing::Refused(refusal));
 	}
-	let taken = tickets::take_slot(db, context.contact.id, Some(slot)).await?;
 	let ticket = tickets::insert(db, NewTicket {
 		contact_id: context.contact.id,
 		source: message.channel,
 		category: None,
-		subject: messages::subject_from(message.content),
+		subject: messages::subject_for(message.content, context.agent),
 		language: language::for_new_ticket(message.channel, message.content),
 		client_info: None,
 		project_ids: Vec::new(),
 		previous_ticket_id: None,
-		idempotency_key: None,
-		slot: taken.slot
+		idempotency_key: None
 	})
 	.await?;
 	let opening = tickets::write_opening(
@@ -373,7 +390,6 @@ pub(super) async fn open_in_slot(
 			attachments: message.attachments,
 			author_user_id: message.author_user_id,
 			discord_message_id: message.discord_message_id,
-			discord_slot: message.discord_slot,
 			idempotency_key: message.idempotency_key,
 			channel: message.channel
 		}
@@ -385,9 +401,7 @@ pub(super) async fn open_in_slot(
 	Ok(Landing::FollowUp(Box::new(FollowUp {
 		previous: None,
 		opening,
-		lines: Vec::new(),
-		displaced: taken.displaced,
-		orphaned_choices: taken.orphaned_choices
+		lines: Vec::new()
 	})))
 }
 
@@ -425,17 +439,11 @@ pub(super) struct ClientTicket<'a> {
 	pub(super) idempotency_key: Option<String>
 }
 
-pub(super) struct ClientOpened {
-	pub(super) opening: Opening,
-	pub(super) displaced: Option<support_tickets::Model>,
-	pub(super) orphaned_choices: Vec<Uuid>
-}
-
 pub(super) async fn open_from_client(
 	db: &impl ConnectionTrait,
 	context: &Context<'_>,
 	ticket: ClientTicket<'_>
-) -> Result<Result<ClientOpened, Refusal>, DbErr> {
+) -> Result<Result<Opening, Refusal>, DbErr> {
 	if let Some(refusal) = refuse_new(db, context).await? {
 		return Ok(Err(refusal));
 	}
@@ -443,19 +451,17 @@ pub(super) async fn open_from_client(
 	if let Some(key) = &ticket.idempotency_key {
 		tickets::release_idempotency_key(db, contact.id, key).await?;
 	}
-	let taken = tickets::take_slot(db, contact.id, None).await?;
 	let details = ticket.details;
 	let inserted = tickets::insert(db, NewTicket {
 		contact_id: contact.id,
 		source: ticket.channel,
 		category: Some(details.category),
-		subject: messages::subject_from(ticket.content),
+		subject: messages::subject_for(ticket.content, context.agent),
 		language: details.language,
 		client_info: details.client_info,
 		project_ids: details.project_ids,
 		previous_ticket_id: None,
-		idempotency_key: ticket.idempotency_key.clone(),
-		slot: taken.slot
+		idempotency_key: ticket.idempotency_key.clone()
 	})
 	.await?;
 	let opening = tickets::write_opening(
@@ -469,30 +475,18 @@ pub(super) async fn open_from_client(
 			attachments: ticket.attachments,
 			author_user_id: context.user.map(|user| user.id),
 			discord_message_id: None,
-			discord_slot: None,
 			idempotency_key: ticket.idempotency_key,
 			channel: ticket.channel
 		}
 	)
 	.await?;
-	if let Some(slot) = opening.ticket.slot
-		&& tickets::last_closed_in_slot(db, contact.id, slot)
-			.await?
-			.is_some()
-	{
-		discord::slot_switch(db, context.cipher, contact, &opening.ticket).await?;
-	}
 	if let Some(user) = context.user {
 		messages::mark_read(db, opening.ticket.id, user.id, opening.first.id).await?;
 	}
 	if let Some(choice) = &details.incident_choice {
 		incidents::record_choice(db, opening.ticket.id, choice).await?;
 	}
-	Ok(Ok(ClientOpened {
-		opening,
-		displaced: taken.displaced,
-		orphaned_choices: taken.orphaned_choices
-	}))
+	Ok(Ok(opening))
 }
 
 impl Landing {
@@ -510,5 +504,31 @@ impl Landing {
 			Self::FollowUp(follow_up) => follow_up.lines.extend(lines),
 			Self::Refused(_) => {}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use chrono::{DateTime, TimeDelta};
+	use entities::sea_orm_active_enums::SupportTicketStatus;
+
+	use super::{just_solved, status_after};
+
+	#[test]
+	fn only_a_reply_soon_after_solving_skips_the_buttons() {
+		let solved = DateTime::UNIX_EPOCH.fixed_offset();
+		assert!(just_solved(Some(solved), solved + TimeDelta::minutes(59)));
+		assert!(!just_solved(Some(solved), solved + TimeDelta::hours(1)));
+		assert!(!just_solved(None, solved));
+	}
+
+	#[test]
+	fn a_thank_you_leaves_a_waiting_ticket_alone() {
+		let open = Some(SupportTicketStatus::Open);
+		assert_eq!(status_after(SupportTicketStatus::OnHold, false, true), None);
+		assert_eq!(status_after(SupportTicketStatus::Pending, false, true), None);
+		assert_eq!(status_after(SupportTicketStatus::OnHold, false, false), open);
+		assert_eq!(status_after(SupportTicketStatus::OnHold, true, false), None);
+		assert_eq!(status_after(SupportTicketStatus::Pending, true, false), open);
 	}
 }

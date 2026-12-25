@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use entities::{
@@ -26,6 +26,7 @@ use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
+	Condition,
 	ConnectionTrait,
 	DbErr,
 	EntityTrait,
@@ -45,15 +46,16 @@ use crate::{
 	api::support::{
 		SupportResult,
 		attachments::{self, Sniffed},
-		contacts,
+		cards::{self, CARD, Card},
 		copy,
-		deliveries::{self, Outgoing, PRIMARY, SECONDARY, SUCCESS},
+		deliveries::{self, Outgoing, SECONDARY, SUCCESS},
 		encrypted::open_delivery_components,
 		localized,
 		persona,
 		requests,
 		settings::{AgentMode, SupportSettings},
-		staff::replies::MESSAGE_DELETED
+		staff::replies::MESSAGE_DELETED,
+		switcher::open_tickets
 	},
 	utils::encryption::MessageCipher
 };
@@ -64,7 +66,6 @@ const MISSED_LOOKBACK_DAYS: i64 = 30;
 pub(super) const RESENT: &str = "resent";
 
 pub(super) struct Route {
-	pub(super) slot: i16,
 	pub(super) discord_user_id: String
 }
 
@@ -73,19 +74,14 @@ pub(super) async fn route(
 	ticket: &support_tickets::Model,
 	contact: &support_contacts::Model
 ) -> Result<Option<Route>, DbErr> {
-	let (Some(slot), Some(discord_user_id)) =
-		(ticket.slot, contact.discord_user_id.clone())
-	else {
+	let Some(discord_user_id) = contact.discord_user_id.clone() else {
 		return Ok(None);
 	};
 	if ticket.status == SupportTicketStatus::Closed {
 		return Ok(None);
 	}
 	let discord = contact.user_id.is_none() || routed_by_messages(db, ticket.id).await?;
-	Ok(discord.then_some(Route {
-		slot,
-		discord_user_id
-	}))
+	Ok(discord.then_some(Route { discord_user_id }))
 }
 
 pub(super) async fn routes_to_discord(
@@ -177,6 +173,7 @@ pub(super) struct Say<'a> {
 	pub(super) message_id: Option<i64>,
 	pub(super) content: &'a str,
 	pub(super) components: Value,
+	pub(super) card: Card,
 	pub(super) extra: Value
 }
 
@@ -187,32 +184,121 @@ impl<'a> Say<'a> {
 			message_id: None,
 			content,
 			components: json!([]),
+			card: Card::system(),
 			extra: json!({})
 		}
 	}
 }
 
+async fn number_if_needed(
+	db: &impl ConnectionTrait,
+	card: &mut Card,
+	ticket: &support_tickets::Model
+) -> Result<(), DbErr> {
+	let others = open_tickets(db, ticket.contact_id)
+		.await?
+		.iter()
+		.any(|open| open.id != ticket.id);
+	if others {
+		card.number = Some(ticket.number);
+		card.category.clone_from(&ticket.category);
+	}
+	Ok(())
+}
+
+pub(super) async fn system_card(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<Card, DbErr> {
+	let mut card = Card::system();
+	number_if_needed(db, &mut card, ticket).await?;
+	Ok(card)
+}
+
 pub(super) async fn say(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	slot: i16,
 	discord_user_id: &str,
 	say: Say<'_>
 ) -> Result<Uuid, DbErr> {
+	let mut card = say.card;
+	if card.number.is_none()
+		&& let Some(ticket_id) = say.ticket_id
+		&& let Some(ticket) = SupportTickets::find_by_id(ticket_id).one(db).await?
+	{
+		number_if_needed(db, &mut card, &ticket).await?;
+	}
+	// The ticket number and the switcher must be there before the player answers.
+	if card.number.is_some() {
+		card.lines = false;
+	}
+	card.plain = true;
+	let last = card.parts(say.content) - 1;
+	for part in 0..last {
+		let piece = Card {
+			part,
+			files: Vec::new(),
+			..card.clone()
+		};
+		deliveries::enqueue_message(db, cipher, Outgoing {
+			discord_user_id,
+			ticket_id: say.ticket_id,
+			message_id: say.message_id,
+			content: say.content,
+			components: json!([]),
+			extra: json!({ CARD: piece.to_value() })
+		})
+		.await?;
+	}
+	card.part = last;
+	let mut extra = say.extra;
+	extra[CARD] = card.to_value();
 	deliveries::enqueue_message(db, cipher, Outgoing {
-		slot,
 		discord_user_id,
 		ticket_id: say.ticket_id,
 		message_id: say.message_id,
 		content: say.content,
 		components: say.components,
-		extra: say.extra
+		extra
 	})
 	.await
 }
 
+fn typing_gap(text: &str) -> TimeDelta {
+	let chars = i64::try_from(text.chars().count()).unwrap_or(i64::MAX);
+	TimeDelta::milliseconds(800 + 35 * chars.min(1_000)).min(TimeDelta::seconds(4))
+}
+
+/// Holds the next line of a reply back for as long as typing it would take.
+pub(super) async fn pace_line(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	next: support_deliveries::Model
+) -> Result<(), DbErr> {
+	let card = Card::from_value(next.payload.get(CARD));
+	if !card.lines {
+		return Ok(());
+	}
+	let text = next
+		.payload
+		.get("content")
+		.and_then(Value::as_str)
+		.and_then(|sealed| cipher.decrypt(sealed).ok())
+		.unwrap_or_default();
+	let due = Utc::now() + typing_gap(&cards::plain(&card, &text));
+	let mut active: support_deliveries::ActiveModel = next.into();
+	active.next_attempt_at = Set(due.fixed_offset());
+	active.update(db).await?;
+	Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn category_id(ticket_id: Uuid, category: &str) -> String {
 	format!("cat:{}:{category}", ticket_id.simple())
+}
+
+pub(super) fn category_select_id(ticket_id: Uuid) -> String {
+	format!("cat:{}", ticket_id.simple())
 }
 
 pub(super) fn link_id(discord_user_id: &str) -> String {
@@ -243,6 +329,86 @@ pub(super) fn solved_row(ticket_id: Uuid) -> Value {
 	})
 }
 
+pub(super) const SOLVED_BUTTONS: &str = "solved_buttons";
+pub(super) const RESEND: &str = "resend";
+
+/// The Discord message a delivery became. Deliveries acked before it was kept
+/// on them only have it on the support message.
+pub(super) fn sent_as<'a>(
+	delivery: &'a support_deliveries::Model,
+	message: &'a support_messages::Model
+) -> Option<&'a str> {
+	delivery
+		.payload
+		.get("discord_message_id")
+		.and_then(Value::as_str)
+		.or(message.discord_message_id.as_deref())
+}
+
+pub(super) async fn drop_older_solved_buttons(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	keep: Uuid
+) -> Result<(), DbErr> {
+	let older = SupportDeliveries::find()
+		.filter(support_deliveries::Column::TicketId.eq(ticket_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(support_deliveries::Column::Id.ne(keep))
+		.filter(Expr::cust(
+			"(support_deliveries.payload->>'solved_buttons')::boolean IS TRUE"
+		))
+		.all(db)
+		.await?;
+	for row in older {
+		let mut payload = row.payload.clone();
+		payload[SOLVED_BUTTONS] = json!(false);
+		if row.status != SupportDeliveryStatus::Sent {
+			payload["components"] = json!([]);
+		} else if let Some(message) = match row.message_id {
+			Some(id) => SupportMessages::find_by_id(id)
+				.filter(support_messages::Column::DeletedAt.is_null())
+				.one(db)
+				.await?,
+			None => None
+		} && let Some(discord_message_id) = sent_as(&row, &message)
+		{
+			let latest = SupportDeliveries::find()
+				.filter(support_deliveries::Column::MessageId.eq(message.id))
+				.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Edit))
+				.filter(
+					support_deliveries::Column::Status.ne(SupportDeliveryStatus::Failed)
+				)
+				.filter(Expr::cust(
+					"support_deliveries.payload->>'content' IS NOT NULL"
+				))
+				.order_by_desc(support_deliveries::Column::CreatedAt)
+				.one(db)
+				.await?
+				.unwrap_or_else(|| row.clone());
+			if let Some(content) = latest.payload.get("content").cloned() {
+				deliveries::enqueue(
+					db,
+					row.discord_user_id.as_deref(),
+					SupportDeliveryKind::Edit,
+					json!({
+						"discord_message_id": discord_message_id,
+						"content": content,
+						"components": [],
+						"card": row.payload.get(CARD).cloned().unwrap_or(Value::Null),
+					}),
+					Some(ticket_id),
+					Some(message.id)
+				)
+				.await?;
+			}
+		}
+		let mut active: support_deliveries::ActiveModel = row.into();
+		active.payload = Set(payload);
+		active.update(db).await?;
+	}
+	Ok(())
+}
+
 pub(super) fn rating_id(ticket_id: Uuid, up: bool) -> String {
 	format!(
 		"rate:{}:{}",
@@ -262,26 +428,27 @@ pub(super) fn category_components(
 	ticket_id: Uuid,
 	picked: Option<&str>
 ) -> Vec<Value> {
-	let buttons: Vec<Value> = settings
+	let options: Vec<Value> = settings
 		.categories
 		.iter()
+		.take(25)
 		.map(|category| {
-			let style = if picked == Some(category.as_str()) {
-				PRIMARY
-			} else {
-				SECONDARY
-			};
-			deliveries::button(
-				style,
-				copy::category_label(category),
-				&category_id(ticket_id, category)
-			)
+			json!({
+				"label": copy::category_label(category),
+				"value": category,
+				"default": picked == Some(category.as_str()),
+			})
 		})
 		.collect();
-	match deliveries::rows(buttons) {
-		Value::Array(rows) => rows,
-		_ => Vec::new()
-	}
+	vec![json!({
+		"type": 1,
+		"components": [{
+			"type": 3,
+			"custom_id": category_select_id(ticket_id),
+			"placeholder": copy::PICK_CATEGORY,
+			"options": options,
+		}],
+	})]
 }
 
 pub(super) fn link_row(discord_user_id: &str) -> Value {
@@ -308,7 +475,6 @@ pub(super) fn welcome_components(
 	linked: bool
 ) -> Value {
 	let mut rows = category_components(settings, ticket.id, ticket.category.as_deref());
-	rows.truncate(if linked { 5 } else { 4 });
 	if !linked {
 		rows.push(link_row(discord_user_id));
 	}
@@ -351,25 +517,28 @@ pub(super) async fn send_welcome_via(
 		None => None
 	};
 	let linked = contact.user_id.is_some();
-	let mut content = format!(
-		"{}\n{}",
-		localized::welcome(
-			ticket.language.as_deref(),
-			&settings.help_url,
-			mode,
-			persona::name(ticket)
-		),
-		copy::ticket_number_line(ticket.number, previous)
+	let mut content = localized::welcome(
+		ticket.language.as_deref(),
+		&settings.help_url,
+		mode,
+		persona::name(ticket)
 	);
 	if !linked {
 		content.push_str("\n\n");
 		content.push_str(copy::welcome_link_line());
 	}
-	say(db, cipher, route.slot, &route.discord_user_id, Say {
+	let card = Card {
+		number: Some(ticket.number),
+		category: ticket.category.clone(),
+		previous,
+		..Card::system()
+	};
+	say(db, cipher, &route.discord_user_id, Say {
 		ticket_id: Some(ticket.id),
 		message_id: Some(welcome.id),
 		content: &content,
 		components: welcome_components(settings, ticket, &route.discord_user_id, linked),
+		card,
 		extra: json!({ "welcome_mode": mode })
 	})
 	.await
@@ -383,11 +552,24 @@ pub(super) async fn line(
 	content: &str,
 	components: Value
 ) -> Result<Option<Uuid>, DbErr> {
+	line_as(db, cipher, contact, ticket, content, components, Card::system()).await
+}
+
+pub(super) async fn line_as(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	ticket: &support_tickets::Model,
+	content: &str,
+	components: Value,
+	card: Card
+) -> Result<Option<Uuid>, DbErr> {
 	let Some(route) = route(db, ticket, contact).await? else {
 		return Ok(None);
 	};
-	let id = say(db, cipher, route.slot, &route.discord_user_id, Say {
+	let id = say(db, cipher, &route.discord_user_id, Say {
 		components,
+		card,
 		..Say::text(Some(ticket.id), content)
 	})
 	.await?;
@@ -417,36 +599,10 @@ pub(super) async fn solved_line(
 	.await
 }
 
-pub(super) async fn slot_switch(
-	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
-	contact: &support_contacts::Model,
-	ticket: &support_tickets::Model
-) -> Result<(), DbErr> {
-	let (Some(slot), Some(discord_user_id)) =
-		(ticket.slot, contact.discord_user_id.as_deref())
-	else {
-		return Ok(());
-	};
-	if contacts::dm_channel(contact, slot).is_none() {
-		return Ok(());
-	}
-	say(
-		db,
-		cipher,
-		slot,
-		discord_user_id,
-		Say::text(Some(ticket.id), &copy::slot_switch(ticket.number))
-	)
-	.await?;
-	Ok(())
-}
-
 pub(super) async fn resend_missed(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	contact: &support_contacts::Model,
-	via_slot: i16
+	contact: &support_contacts::Model
 ) -> SupportResult<()> {
 	let Some(discord_user_id) = contact.discord_user_id.as_deref() else {
 		return Ok(());
@@ -484,6 +640,11 @@ pub(super) async fn resend_missed(
 					.gt((now - TimeDelta::days(1)).fixed_offset())
 			)
 			.filter(support_deliveries::Column::Status.ne(SupportDeliveryStatus::Sent))
+			.filter(
+				Condition::any()
+					.add(support_deliveries::Column::LastError.is_null())
+					.add(support_deliveries::Column::LastError.ne(MESSAGE_DELETED))
+			)
 			.filter(Expr::cust("payload ->> 'resend' = 'true'"))
 			.one(db)
 			.await?;
@@ -493,9 +654,24 @@ pub(super) async fn resend_missed(
 		let Some(ticket) = SupportTickets::find_by_id(ticket_id).one(db).await? else {
 			continue;
 		};
-		for (index, row) in rows.into_iter().enumerate() {
-			let current = ticket.status != SupportTicketStatus::Closed
-				&& ticket.slot == Some(row.slot);
+		let last_of: HashMap<i64, Uuid> = rows
+			.iter()
+			.filter_map(|row| Some((row.message_id?, row.id)))
+			.collect();
+		let mut first = true;
+		for row in rows {
+			// Every piece of a split message holds the whole text, so one resend
+			// covers them all. The last piece has the buttons and files.
+			if row
+				.message_id
+				.is_some_and(|id| last_of.get(&id) != Some(&row.id))
+			{
+				let mut active: support_deliveries::ActiveModel = row.into();
+				active.last_error = Set(Some(RESENT.to_owned()));
+				active.update(db).await?;
+				continue;
+			}
+			let current = ticket.status != SupportTicketStatus::Closed;
 			let text = row
 				.payload
 				.get("content")
@@ -503,24 +679,31 @@ pub(super) async fn resend_missed(
 				.map(|value| cipher.decrypt(value))
 				.transpose()?
 				.unwrap_or_default();
-			let content = if !current {
-				copy::old_ticket(ticket.number, &text)
-			} else if index == 0 {
-				format!("{}\n\n{text}", copy::MISSED_REPLY)
+			let card = Card::from_value(row.payload.get(CARD));
+			let card = if !current {
+				card.with_note(copy::old_ticket_note(ticket.number))
+			} else if first {
+				card.with_note(copy::MISSED_REPLY)
 			} else {
-				text
+				card
 			};
+			first = false;
 			let components = if current {
 				open_delivery_components(cipher, row.payload.get("components"))?
 			} else {
 				json!([])
 			};
-			say(db, cipher, row.slot, discord_user_id, Say {
+			let mut extra = json!({ RESEND: true });
+			if let Some(solved) = row.payload.get(SOLVED_BUTTONS) {
+				extra[SOLVED_BUTTONS] = solved.clone();
+			}
+			say(db, cipher, discord_user_id, Say {
 				ticket_id: Some(ticket.id),
 				message_id: row.message_id,
-				content: &content,
+				content: &text,
 				components,
-				extra: json!({ "resend": true, "via_slot": via_slot })
+				card,
+				extra
 			})
 			.await?;
 			let mut active: support_deliveries::ActiveModel = row.into();
@@ -550,7 +733,9 @@ pub(super) enum Fetched {
 	Reference(InboundAttachment),
 	WrongType(String),
 	TooBig(String),
-	Failed(InboundAttachment)
+	Failed(InboundAttachment),
+	/// Not downloaded: its reported size wouldn't fit the ticket's daily cap.
+	OverDaily(InboundAttachment)
 }
 
 pub(super) struct Intake {
@@ -566,7 +751,10 @@ impl Intake {
 			.filter(|fetched| {
 				matches!(
 					fetched,
-					Fetched::Stored { .. } | Fetched::Reference(_) | Fetched::Failed(_)
+					Fetched::Stored { .. }
+						| Fetched::Reference(_)
+						| Fetched::Failed(_)
+						| Fetched::OverDaily(_)
 				)
 			})
 			.count()
@@ -654,37 +842,43 @@ pub(super) async fn download_with_retries(
 
 pub(super) fn guess_kind(file_name: &str) -> SupportAttachmentKind {
 	match attachments::extension(file_name).as_deref() {
-		Some("png" | "jpg" | "gif" | "webp") => SupportAttachmentKind::Screenshot,
+		Some("png" | "jpg" | "gif" | "webp" | "mp4" | "mov" | "webm") =>
+			SupportAttachmentKind::Screenshot,
 		_ => attachments::kind_for(file_name, Sniffed::Text)
 	}
 }
 
-pub(super) fn prepare_download(
+pub(super) async fn prepare_download(
 	file: InboundAttachment,
 	bytes: Vec<u8>,
 	settings: &SupportSettings
 ) -> Fetched {
-	if bytes.len() as u64 > settings.limits.max_stored_file_bytes {
+	if bytes.len() as u64 > attachments::max_file_bytes(&file.file_name, &settings.limits) {
 		return Fetched::Reference(file);
 	}
 	let Some(sniffed) = attachments::sniff(&bytes, &file.file_name) else {
 		return Fetched::WrongType(file.file_name);
 	};
 	let kind = attachments::kind_for(&file.file_name, sniffed);
-	match attachments::prepare(bytes, &file.file_name) {
-		Some(prepared) => Fetched::Stored {
+	match attachments::prepare(bytes, &file.file_name).await {
+		Ok(Some(prepared)) => Fetched::Stored {
 			file,
 			prepared,
 			kind
 		},
-		None => Fetched::WrongType(file.file_name)
+		Ok(None) => Fetched::WrongType(file.file_name),
+		Err(error) => {
+			tracing::warn!(error = %error, "couldn't redact a Discord attachment");
+			Fetched::Failed(file)
+		}
 	}
 }
 
 pub(super) async fn fetch_files(
 	client: &Client,
 	settings: &SupportSettings,
-	files: &[InboundAttachment]
+	files: &[InboundAttachment],
+	mut used_today: u64
 ) -> Intake {
 	let limits = &settings.limits;
 	let mut fetched = Vec::new();
@@ -693,15 +887,23 @@ pub(super) async fn fetch_files(
 		file.file_name = attachments::clean_name(&file.file_name);
 		if !attachments::accepted_name(&file.file_name) {
 			fetched.push(Fetched::WrongType(file.file_name));
-		} else if file.size > limits.max_reference_bytes {
+			continue;
+		}
+		let cap = attachments::max_file_bytes(&file.file_name, limits);
+		if file.size > attachments::reference_cap(&file.file_name, limits) {
 			fetched.push(Fetched::TooBig(file.file_name));
-		} else if file.size > limits.max_stored_file_bytes {
+		} else if file.size > cap {
 			fetched.push(Fetched::Reference(file));
+		} else if !fits_daily(
+			&mut used_today,
+			&file.file_name,
+			file.size,
+			limits.daily_ticket_bytes
+		) {
+			fetched.push(Fetched::OverDaily(file));
 		} else {
-			match download_with_retries(client, &file.url, limits.max_stored_file_bytes)
-				.await
-			{
-				Ok(bytes) => fetched.push(prepare_download(file, bytes, settings)),
+			match download_with_retries(client, &file.url, cap).await {
+				Ok(bytes) => fetched.push(prepare_download(file, bytes, settings).await),
 				Err(FetchError::TooBig) => fetched.push(Fetched::Reference(file)),
 				Err(error) => {
 					tracing::debug!(error = %error, "couldn't fetch a Discord attachment");
@@ -717,8 +919,17 @@ pub(super) async fn fetch_files(
 	}
 }
 
+/// Keeps one message from buffering more than a daily cap of files. Storing re-checks
+/// the real sizes, since the ticket's usage can change before then.
+fn fits_daily(used_today: &mut u64, file_name: &str, size: u64, daily: u64) -> bool {
+	if *used_today + size > attachments::daily_cap(file_name, daily) {
+		return false;
+	}
+	*used_today += size;
+	true
+}
+
 pub(super) struct DiscordSource<'a> {
-	pub(super) slot: i16,
 	pub(super) discord_user_id: &'a str,
 	pub(super) dm_channel_id: &'a str,
 	pub(super) discord_message_id: &'a str
@@ -794,17 +1005,21 @@ async fn store_into(
 				kind
 			} => {
 				let size = prepared.bytes.len() as u64;
-				if used_today + size > settings.limits.daily_ticket_bytes {
+				let daily = attachments::daily_cap(
+					&file.file_name,
+					settings.limits.daily_ticket_bytes
+				);
+				if used_today + size > daily {
 					let retry_at = attachments::daily_frees_at(
 						db,
 						message.ticket_id,
 						size,
-						settings.limits.daily_ticket_bytes,
+						daily,
 						None
 					)
 					.await?;
 					stored.notes.push(copy::daily_bytes(
-						settings.limits.daily_ticket_bytes,
+						daily,
 						&file.file_name,
 						&copy::discord_time(retry_at)
 					));
@@ -854,7 +1069,6 @@ async fn store_into(
 				let id = Uuid::now_v7();
 				deliveries::enqueue(
 					db,
-					source.slot,
 					Some(source.discord_user_id),
 					SupportDeliveryKind::Refresh,
 					json!({
@@ -888,9 +1102,29 @@ async fn store_into(
 				wrong_type.push(name);
 				continue;
 			}
+			Fetched::OverDaily(file) => {
+				let daily = attachments::daily_cap(
+					&file.file_name,
+					settings.limits.daily_ticket_bytes
+				);
+				let retry_at = attachments::daily_frees_at(
+					db,
+					message.ticket_id,
+					file.size,
+					daily,
+					None
+				)
+				.await?;
+				stored.notes.push(copy::daily_bytes(
+					daily,
+					&file.file_name,
+					&copy::discord_time(retry_at)
+				));
+				continue;
+			}
 			Fetched::TooBig(name) => {
 				stored.notes.push(copy::reference_too_big(
-					settings.limits.max_reference_bytes,
+					attachments::reference_cap(&name, &settings.limits),
 					&name
 				));
 				continue;
@@ -911,7 +1145,33 @@ async fn store_into(
 
 #[cfg(test)]
 mod tests {
-	use super::{cdn_url, url_expires_at};
+	use chrono::TimeDelta;
+
+	use super::{cdn_url, fits_daily, typing_gap, url_expires_at};
+
+	#[test]
+	fn typing_gaps_grow_with_length_and_stop_at_four_seconds() {
+		assert_eq!(typing_gap("hi"), TimeDelta::milliseconds(870));
+		assert_eq!(typing_gap(&"x".repeat(500)), TimeDelta::seconds(4));
+	}
+
+	#[test]
+	fn skips_downloads_past_the_daily_cap() {
+		const MIB: u64 = 1024 * 1024;
+		let daily = 25 * MIB;
+		let mut used = 10 * MIB;
+		assert!(fits_daily(&mut used, "latest.log", 10 * MIB, daily));
+		assert_eq!(used, 20 * MIB);
+		assert!(!fits_daily(&mut used, "big.png", 6 * MIB, daily));
+		assert_eq!(used, 20 * MIB, "a skipped file doesn't count");
+		assert!(fits_daily(&mut used, "small.png", 5 * MIB, daily));
+		assert!(fits_daily(&mut used, "clip.mp4", 25 * MIB, daily));
+		assert!(!fits_daily(&mut used, "other.webm", MIB, daily));
+
+		let mut fresh = 0;
+		assert!(fits_daily(&mut fresh, "clip.mov", 50 * MIB, daily));
+		assert!(!fits_daily(&mut fresh, "tiny.txt", 1, daily));
+	}
 
 	#[test]
 	fn only_discord_cdn_links_are_fetched() {

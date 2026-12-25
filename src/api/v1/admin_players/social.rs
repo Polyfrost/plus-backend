@@ -26,14 +26,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-	AdminPlayerError, ManagePlayers, PlayerRef, ViewPlayers, find_player, players_by_id,
-	purchases_of,
+	AdminPlayerError, ManagePlayers, PlayerRef, ViewPlayers, check_rank, find_managed,
+	find_managed_pair, find_player, players_by_id, purchases_of,
 };
 use crate::{
 	api::{
 		ApiState,
+		permissions::Require,
 		v0::{
-			groups::is_special,
+			groups::{announce_member_left, is_special},
+			social::presence::forget_friends,
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
 	},
@@ -369,14 +371,14 @@ pub(super) fn leave_group_doc(op: TransformOperation) -> TransformOperation {
 		.tag("players")
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn leave_group(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path((uuid, group_id)): Path<(Uuid, i32)>,
 ) -> Result<StatusCode, AdminPlayerError> {
 	let db = &state.database;
-	let player = find_player(db, uuid).await?;
+	let player = find_managed(db, &caller, uuid).await?;
 	let group = Groups::find_by_id(group_id)
 		.one(db)
 		.await?
@@ -392,6 +394,8 @@ pub(super) async fn leave_group(
 	if removed.rows_affected == 0 {
 		return Err(AdminPlayerError::Missing("The player is not in that group"));
 	}
+	let was_owner = group.owner_id == Some(player.id);
+	announce_member_left(&state, group_id, player.minecraft_uuid, None, was_owner).await?;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -402,15 +406,14 @@ pub(super) fn unfriend_doc(op: TransformOperation) -> TransformOperation {
 		.tag("players")
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn unfriend(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path((uuid, other)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AdminPlayerError> {
 	let db = &state.database;
-	let player = find_player(db, uuid).await?;
-	let other = find_player(db, other).await?;
+	let (player, other) = find_managed_pair(db, &caller, uuid, other).await?;
 	let removed = Relationships::delete_many()
 		.filter(relationships::Column::UserAId.eq(player.id.min(other.id)))
 		.filter(relationships::Column::UserBId.eq(player.id.max(other.id)))
@@ -419,6 +422,7 @@ pub(super) async fn unfriend(
 	if removed.rows_affected == 0 {
 		return Err(AdminPlayerError::Missing("They are not friends"));
 	}
+	forget_friends(&state, &[player.minecraft_uuid, other.minecraft_uuid]);
 	for (to, gone) in [(&player, &other), (&other, &player)] {
 		send_to_owner(&state, to.minecraft_uuid, || ClientBoundPacket::FriendRemoved {
 			player: gone.minecraft_uuid,
@@ -438,14 +442,14 @@ pub(super) fn unblock_doc(op: TransformOperation) -> TransformOperation {
 		.tag("players")
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn unblock(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path((uuid, other)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AdminPlayerError> {
 	let db = &state.database;
-	let player = find_player(db, uuid).await?;
+	let player = find_managed(db, &caller, uuid).await?;
 	let other = find_player(db, other).await?;
 	let removed = Blocks::delete_many()
 		.filter(blocks::Column::BlockerId.eq(player.id))
@@ -468,10 +472,10 @@ pub(super) fn cancel_request_doc(op: TransformOperation) -> TransformOperation {
 		.tag("players")
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn cancel_request(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path((uuid, id)): Path<(Uuid, i32)>,
 ) -> Result<StatusCode, AdminPlayerError> {
 	let db = &state.database;
@@ -487,6 +491,7 @@ pub(super) async fn cancel_request(
 		.await?
 		.ok_or(AdminPlayerError::Missing("No such pending request of the player's"))?;
 	let sides = [request.sender_id, request.recipient_id];
+	check_rank(db, &caller, &sides).await?;
 
 	let mut active: relationship_requests::ActiveModel = request.into();
 	active.status = Set(RelationshipRequestStatus::Cancelled);
@@ -520,15 +525,15 @@ pub(super) fn set_invites_doc(op: TransformOperation) -> TransformOperation {
 		.tag("players")
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 pub(super) async fn set_invites(
 	State(state): State<ApiState>,
-	_auth: ManagePlayers,
+	Require(caller, _): ManagePlayers,
 	Path(uuid): Path<Uuid>,
 	Json(body): Json<InvitesRequest>,
 ) -> Result<StatusCode, AdminPlayerError> {
 	let db = &state.database;
-	let player = find_player(db, uuid).await?;
+	let player = find_managed(db, &caller, uuid).await?;
 	let used = FriendReferral::find()
 		.filter(friend_referral::Column::ReferrerId.eq(player.id))
 		.count(db)

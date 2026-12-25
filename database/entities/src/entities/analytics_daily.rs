@@ -42,6 +42,9 @@ pub struct Model {
 	pub logins: i32,
 	#[sea_orm(column_type = "JsonBinary")]
 	pub cosmetics_acquired_by_provider: Json,
+	pub peak_concurrent: i32,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub owned_items: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -305,6 +305,8 @@ mod tests {
 			enabled: true,
 			created_at: now.fixed_offset(),
 			updated_at: now.fixed_offset(),
+			height_min: None,
+			height_max: None,
 		};
 		let items = group_variants(
 			vec![

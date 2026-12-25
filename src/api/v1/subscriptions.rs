@@ -17,37 +17,28 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use entities::{
-	bundles, cosmetic, ownership_grant,
-	prelude::*,
-	sea_orm_active_enums::{OwnershipEventKind, TransactionProvider},
-	subscription, transaction,
+	prelude::*, sea_orm_active_enums::TransactionStatus, subscription, subscription_plan,
+	transaction,
 };
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-	TransactionTrait,
-	prelude::{DateTimeWithTimeZone, Expr},
-	sea_query::Query as SubQuery,
+	ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+	QueryOrder, prelude::DateTimeWithTimeZone,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
 	api::{
 		ApiState, error_response,
-		permissions::{Require, RequireAny, perm},
-		v0::{
-			account::AuthenticatedPlayer,
-			cosmetics::grant::{notify, split_emotes},
-			websocket::unequip_revoked,
+		permissions::{OUTRANKED, Require, RequireAny, outranks_all, perm},
+		v0::account::AuthenticatedPlayer,
+		v1::{
+			premium::spawn_refresh,
+			store::{PlayerRef, find_by_name_or_uuid, players_by_id},
 		},
-		v1::store::{PlayerRef, find_by_name_or_uuid, players_by_id},
 	},
-	database::record_ownership_events,
 	paynow::{PayNowError, models::PortalFlow},
-	store::{
-		ownership::{self, Settled},
-		subscriptions::{self, CANCELED, CancelError},
-	},
+	store::subscriptions::{self, CANCELED, CancelError},
 	utils::pagination::{MAX_PAGE_SIZE, default_page, default_page_size},
 };
 
@@ -59,6 +50,8 @@ pub enum SubscriptionError {
 	UnknownPlayer,
 	#[error("The subscription is already canceled")]
 	AlreadyCanceled,
+	#[error("{OUTRANKED}")]
+	Outranked,
 	#[error("Staff granted this subscription, so there is nothing to manage")]
 	StaffGranted,
 	#[error("PayNow did not return a portal url")]
@@ -76,6 +69,7 @@ impl IntoResponse for SubscriptionError {
 		let status = match &self {
 			Self::NotFound | Self::UnknownPlayer => StatusCode::NOT_FOUND,
 			Self::AlreadyCanceled | Self::StaffGranted => StatusCode::CONFLICT,
+			Self::Outranked => StatusCode::FORBIDDEN,
 			// PayNow refusing, say a subscription it already ended.
 			Self::PayNow(error) | Self::Cancel(CancelError::PayNow(error))
 				if error.is_client_error() =>
@@ -112,9 +106,9 @@ pub(super) struct SubscriptionView {
 	id: i32,
 	/// Null for one staff granted, which PayNow never bills.
 	provider_subscription_id: Option<String>,
-	/// The plan, a bundle. Null if it was deleted.
-	bundle_id: Option<i32>,
-	bundle_name: Option<String>,
+	/// The Premium plan. Null if it was deleted.
+	plan_id: Option<i32>,
+	plan_name: Option<String>,
 	product_id: String,
 	/// PayNow's status, verbatim: `created`, `active` or `canceled`.
 	status: String,
@@ -141,17 +135,20 @@ struct AdminSubscription {
 	subscription: SubscriptionView,
 }
 
-/// In the order given, with their bundles' names.
+/// In the order given, with their plans' names.
 pub(super) async fn views(
 	db: &impl ConnectionTrait,
 	rows: Vec<subscription::Model>,
 ) -> Result<Vec<SubscriptionView>, DbErr> {
-	let names: HashMap<i32, String> = Bundles::find()
-		.filter(bundles::Column::Id.is_in(rows.iter().filter_map(|row| row.bundle_id)))
+	let names: HashMap<i32, String> = SubscriptionPlan::find()
+		.filter(
+			subscription_plan::Column::Id
+				.is_in(rows.iter().filter_map(|row| row.plan_id)),
+		)
 		.all(db)
 		.await?
 		.into_iter()
-		.map(|bundle| (bundle.id, bundle.name))
+		.map(|plan| (plan.id, plan.name))
 		.collect();
 
 	Ok(rows
@@ -159,13 +156,13 @@ pub(super) async fn views(
 		.map(|row| {
 			let renews = subscriptions::will_renew(&row);
 			SubscriptionView {
-				bundle_name: row.bundle_id.and_then(|id| names.get(&id).cloned()),
+				plan_name: row.plan_id.and_then(|id| names.get(&id).cloned()),
 				renews,
 				renews_at: row.current_period_end.filter(|_| renews),
 				ends_at: row.current_period_end.filter(|_| !renews),
 				id: row.id,
 				provider_subscription_id: row.provider_subscription_id,
-				bundle_id: row.bundle_id,
+				plan_id: row.plan_id,
 				product_id: row.product_id,
 				status: row.status,
 				billing_cycle_sequence: row.billing_cycle_sequence,
@@ -292,7 +289,7 @@ struct ListQuery {
 	#[serde(default)]
 	status: Option<String>,
 	#[serde(default)]
-	bundle_id: Option<i32>,
+	plan_id: Option<i32>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -306,9 +303,9 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminSubscriptions")
 		.summary("List subscriptions")
 		.description(
-			"Every subscription, newest first, with its player. `player` narrows \
-			 it to one player by UUID or username; `status` and `bundle_id` \
-			 narrow it further. Requires `VIEW_ORDERS`.",
+			"Every subscription, newest first, with its player. `player` narrows it to \
+			 one player by UUID or username; `status` and `plan_id` narrow it further. \
+			 Requires `VIEW_ORDERS`.",
 		)
 		.tag("subscriptions")
 		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
@@ -327,8 +324,8 @@ async fn list(
 	if let Some(status) = query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
 		select = select.filter(subscription::Column::Status.eq(status));
 	}
-	if let Some(bundle_id) = query.bundle_id {
-		select = select.filter(subscription::Column::BundleId.eq(bundle_id));
+	if let Some(plan_id) = query.plan_id {
+		select = select.filter(subscription::Column::PlanId.eq(plan_id));
 	}
 	if let Some(player) = query
 		.player
@@ -381,10 +378,10 @@ fn cancel_doc(op: TransformOperation) -> TransformOperation {
 	op.id("adminCancelSubscription")
 		.summary("Cancel a subscription")
 		.description(
-			"Cancels a subscription at PayNow, now or at the end of the paid \
-			 period. Paid access is kept; refund the order to take it back. A \
-			 staff-granted one canceled now loses what it granted. Requires \
-			 `MANAGE_STORE` or `MANAGE_PLAYERS`.",
+			"Cancels a subscription at PayNow, now or at the end of the paid period. \
+			 Canceled now, Premium perks stop at once; rewards already granted are \
+			 kept, except on a staff-granted one. The player must be ranked below the \
+			 caller. Requires `MANAGE_STORE` or `MANAGE_PLAYERS`.",
 		)
 		.tag("subscriptions")
 		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
@@ -395,10 +392,10 @@ fn cancel_doc(op: TransformOperation) -> TransformOperation {
 		})
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 async fn cancel(
 	State(state): State<ApiState>,
-	_auth: RequireAny<{ perm::MANAGE_STORE | perm::MANAGE_PLAYERS }>,
+	RequireAny(caller): RequireAny<{ perm::MANAGE_STORE | perm::MANAGE_PLAYERS }>,
 	Path(id): Path<i32>,
 	Json(request): Json<CancelRequest>,
 ) -> Result<Json<AdminSubscription>, SubscriptionError> {
@@ -407,79 +404,31 @@ async fn cancel(
 		.one(db)
 		.await?
 		.ok_or(SubscriptionError::NotFound)?;
+	if !outranks_all(db, &caller, &[row.player_id]).await? {
+		return Err(SubscriptionError::Outranked);
+	}
 	if row.status == CANCELED {
 		return Err(SubscriptionError::AlreadyCanceled);
 	}
 
-	let row = if row.provider_subscription_id.is_none() && !request.at_period_end {
-		end_staff_grant(&state, row).await?
-	} else {
-		subscriptions::cancel(db, &state.paynow.client, row, request.at_period_end).await?
-	};
+	if row.provider_subscription_id.is_none() && !request.at_period_end {
+		// Nothing was paid, so the refresh below takes its rewards back.
+		Transaction::update_many()
+			.col_expr(
+				transaction::Column::Status,
+				TransactionStatus::Refunded.as_enum(),
+			)
+			.filter(transaction::Column::SubscriptionId.eq(row.id))
+			.exec(db)
+			.await?;
+	}
+	let row = subscriptions::cancel(db, &state.paynow.client, row, request.at_period_end)
+		.await?;
+	spawn_refresh(&state, row.player_id);
 	let player_ids = [row.player_id];
 	with_players(db, &player_ids, views(db, vec![row]).await?)
 		.await?
 		.pop()
 		.map(Json)
 		.ok_or(SubscriptionError::NotFound)
-}
-
-/// Ends a staff-granted subscription now and takes back what it gave, as
-/// nothing was paid for it.
-async fn end_staff_grant(
-	state: &ApiState,
-	row: subscription::Model,
-) -> Result<subscription::Model, SubscriptionError> {
-	let player_id = row.player_id;
-	let txn = state.database.begin().await?;
-	ownership::lock_players(&txn, [player_id]).await?;
-	let moved = OwnershipGrant::update_many()
-		.col_expr(ownership_grant::Column::Active, Expr::value(false))
-		.filter(ownership_grant::Column::PlayerId.eq(player_id))
-		.filter(ownership_grant::Column::Active.eq(true))
-		.filter(
-			ownership_grant::Column::TransactionId.in_subquery(
-				SubQuery::select()
-					.column(transaction::Column::Id)
-					.from(transaction::Entity)
-					.and_where(transaction::Column::SubscriptionId.eq(row.id))
-					.to_owned(),
-			),
-		)
-		.exec_with_returning(&txn)
-		.await?;
-	let ids: Vec<i32> = moved.iter().map(|grant| grant.cosmetic_id).collect();
-	let gone: Vec<i32> = ownership::settle(&txn, player_id, &ids)
-		.await?
-		.into_iter()
-		.filter(|(_, settled)| *settled == Settled::Removed)
-		.map(|(id, _)| id)
-		.collect();
-	record_ownership_events(
-		&txn,
-		player_id,
-		&gone,
-		OwnershipEventKind::Revoked,
-		TransactionProvider::AdminGrant,
-		None,
-		None,
-		None,
-	)
-	.await?;
-	let row = subscriptions::cancel(&txn, &state.paynow.client, row, false).await?;
-	txn.commit().await?;
-
-	if !gone.is_empty()
-		&& let Some(player) = User::find_by_id(player_id).one(&state.database).await?
-	{
-		let cosmetics = Cosmetic::find()
-			.filter(cosmetic::Column::Id.is_in(gone))
-			.all(&state.database)
-			.await?;
-		let (cosmetic_ids, emote_ids) = split_emotes(cosmetics.iter());
-		let uuid = player.minecraft_uuid;
-		unequip_revoked(state, &HashMap::from([(uuid, cosmetic_ids.clone())])).await;
-		notify(state, uuid, &cosmetic_ids, &emote_ids, true).await;
-	}
-	Ok(row)
 }

@@ -16,7 +16,9 @@ use axum::{
 use std::{collections::HashMap, io::Cursor};
 
 use entities::sea_orm_active_enums::{AssetKind, BodySlot, CosmeticType};
-use image::{ImageFormat, ImageReader};
+use image::{
+	AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, codecs::webp::WebPDecoder,
+};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Set,
@@ -28,6 +30,7 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
+		admin_audit,
 		permissions::{Require, perm},
 		v0::{
 			bonuses::sets_changed,
@@ -40,9 +43,10 @@ use crate::{
 				grant::notify_given,
 				limits::{
 					BundleLimitError, BundleLimits, CREATE_BODY_LIMIT, MAX_COVER_BYTES,
+					MAX_PREVIEW_BYTES,
 					check_download, prepare_bundle_off_thread,
 				},
-				group_cosmetics,
+				group_cosmetics, is_link_unlock,
 				nameplate::{
 					EngineIssue, NameplateBundle, NameplateBundleError,
 					StoredBundleError, stored_bundle, validate_upload,
@@ -119,7 +123,11 @@ pub enum UploadError {
 	CoverDimensions(u32, u32),
 	#[error("The cover is {0} bytes, and covers are at most {MAX_COVER_BYTES}")]
 	CoverTooLarge(usize),
-	#[error("Unable to store the cover: {0}")]
+	#[error("The preview must be an animated WebP of at most {MAX_COVER_SIDE}x{MAX_COVER_SIDE}")]
+	InvalidPreview,
+	#[error("The preview is {0} bytes, and previews are at most {MAX_PREVIEW_BYTES}")]
+	PreviewTooLarge(usize),
+	#[error("Unable to store the image: {0}")]
 	Cover(#[from] crate::api::v0::collections::StoreAssetError),
 }
 
@@ -177,6 +185,8 @@ impl IntoResponse for UploadError {
 				| Self::InvalidCover
 				| Self::CoverDimensions(..)
 				| Self::CoverTooLarge(_)
+				| Self::InvalidPreview
+				| Self::PreviewTooLarge(_)
 				| Self::Rejection(_) => StatusCode::BAD_REQUEST,
 				Self::DuplicateVariantKey(_) => StatusCode::CONFLICT,
 				Self::PayNow(_) => StatusCode::BAD_GATEWAY,
@@ -333,8 +343,8 @@ where
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct CosmeticUploadRequest {
-	#[schemars(with = "String")]
-	file: String,
+	#[schemars(with = "Option<String>")]
+	file: Option<String>,
 	/// The cosmetic type: one of `cape`, `backpack`, `glasses`, `wings`, `glove`,
 	/// `hat`, `aura`, `boots`, `shoulder`, `emote`.
 	r#type: String,
@@ -349,6 +359,7 @@ struct CosmeticUploadRequest {
 	base_price: Option<f32>,
 	/// One or more allowed body slots (repeat the field for multiple).
 	/// not required for emotes
+	#[schemars(default)]
 	slots: Vec<String>,
 	/// Optional group name. When set, this cosmetic becomes a variant of the
 	/// (find-or-created) group of the same name and type, so the player buys
@@ -366,6 +377,9 @@ struct CosmeticUploadRequest {
 	/// The cover PNG, rendered by the client.
 	#[schemars(with = "String")]
 	cover: String,
+	/// Optional looping animated WebP, for cosmetics that move.
+	#[schemars(with = "Option<String>")]
+	preview: Option<String>,
 	enabled: Option<bool>,
 }
 
@@ -420,6 +434,7 @@ async fn endpoint(
 	let mut variant_key = None;
 	let mut asset_from = None;
 	let mut cover_data = None;
+	let mut preview_data = None;
 	let mut enabled = None;
 
 	while let Some(field) = multipart.next_field().await? {
@@ -506,6 +521,9 @@ async fn endpoint(
 			Some("cover") => {
 				cover_data = Some(field.bytes().await?);
 			}
+			Some("preview") => {
+				preview_data = Some(field.bytes().await?);
+			}
 			Some("variant_key") => {
 				let value = field.text().await?;
 				let trimmed = value.trim();
@@ -546,6 +564,9 @@ async fn endpoint(
 	check_slots(&cosmetic_type, &slots)?;
 	let cover_data = cover_data.ok_or(UploadError::MissingCover)?;
 	check_cover(&cover_data)?;
+	if let Some(data) = &preview_data {
+		check_preview(data)?;
+	}
 	let resolved_name = resolve_name(name, &cosmetic_type, group_name.as_deref())?;
 
 	use entities::{
@@ -614,6 +635,10 @@ async fn endpoint(
 	};
 
 	let cover_asset_id = store_cover(&state, &cover_data).await?;
+	let preview_asset_id = match preview_data {
+		Some(data) => Some(store_preview(&state, &data).await?),
+		None => None,
+	};
 
 	let joins_existing_group = existing_group.is_some();
 	let group = match group_name {
@@ -659,15 +684,16 @@ async fn endpoint(
 		None => None,
 	};
 
-	let unlock_link = match &group {
+	let unlocked_sibling = match &group {
 		Some(group) => Cosmetic::find()
 			.filter(cosmetic::Column::GroupId.eq(group.id))
-			.filter(cosmetic::Column::UnlockLink.is_not_null())
+			.filter(is_link_unlock())
 			.one(&state.database)
-			.await?
-			.and_then(|sibling| sibling.unlock_link),
+			.await?,
 		None => None,
 	};
+	let unlock_link = unlocked_sibling.as_ref().and_then(|sibling| sibling.unlock_link);
+	let unlock_any_link = unlocked_sibling.is_some_and(|sibling| sibling.unlock_any_link);
 
 	let (store_product_id, price_value) = match sibling {
 		Some(sibling) => (sibling.store_product_id, sibling.base_price),
@@ -687,6 +713,7 @@ async fn endpoint(
 	let model = cosmetic::ActiveModel {
 		asset_id: Set(Some(asset.id)),
 		cover_asset_id: Set(Some(cover_asset_id)),
+		preview_asset_id: Set(preview_asset_id),
 		name: Set(Some(resolved_name)),
 		r#type: Set(cosmetic_type),
 		enabled: Set(row_enabled(group.is_some(), listed)),
@@ -700,6 +727,7 @@ async fn endpoint(
 		collection: Set(collection),
 		description: Set(description),
 		unlock_link: Set(unlock_link),
+		unlock_any_link: Set(unlock_any_link),
 		..Default::default()
 	}
 	.insert(&txn)
@@ -709,6 +737,7 @@ async fn endpoint(
 		_ => HashMap::new(),
 	};
 	txn.commit().await?;
+	admin_audit::note_target("cosmetic_id", model.id);
 
 	crate::api::v0::cosmetics::notify_catalog_updated(&state);
 	if model.group_id.is_some() {
@@ -764,8 +793,9 @@ async fn endpoint(
 	}
 
 	// After the slots, so granted players can equip it right away.
-	if let Some(provider) = unlock_link
-		&& let Err(error) = backfill_link_unlocks(&state, provider).await
+	if (unlock_any_link || unlock_link.is_some())
+		&& let Err(error) =
+			backfill_link_unlocks(&state, unlock_link.filter(|_| !unlock_any_link)).await
 	{
 		tracing::warn!("Unable to grant new variant to linked players: {error}");
 	}
@@ -795,11 +825,10 @@ async fn endpoint(
 
 	let mut infos = group_cosmetics(
 		vec![(model, Some(asset), cover_asset, slots)],
-		groups,
+		&groups,
 		state.asset_cache.clone(),
 		state.s3_bucket.clone(),
 		&state.s3_public_url,
-		false,
 	)
 	.await?;
 
@@ -999,6 +1028,37 @@ pub(super) async fn store_cover(
 	.await?)
 }
 
+fn check_preview(data: &[u8]) -> Result<(), UploadError> {
+	if data.len() > MAX_PREVIEW_BYTES {
+		return Err(UploadError::PreviewTooLarge(data.len()));
+	}
+	let decoder =
+		WebPDecoder::new(Cursor::new(data)).map_err(|_| UploadError::InvalidPreview)?;
+	let (width, height) = decoder.dimensions();
+	if !decoder.has_animation() || width.max(height) > MAX_COVER_SIDE {
+		return Err(UploadError::InvalidPreview);
+	}
+	match decoder.into_frames().next() {
+		Some(Ok(_)) => Ok(()),
+		_ => Err(UploadError::InvalidPreview),
+	}
+}
+
+pub(super) async fn store_preview(
+	state: &ApiState,
+	data: &[u8],
+) -> Result<i32, UploadError> {
+	check_preview(data)?;
+	Ok(crate::api::v0::collections::store_asset(
+		state,
+		data,
+		Some("image/webp".to_string()),
+		"webp",
+		"previews",
+	)
+	.await?)
+}
+
 #[cfg(test)]
 mod tests {
 	use std::io::Cursor;
@@ -1013,7 +1073,7 @@ mod tests {
 	use serde_json::{Value, json};
 
 	use super::{
-		CreateResponse, EffectSlotError, MAX_COVER_SIDE, UploadError, check_cover, check_slots,
+		CreateResponse, EffectSlotError, MAX_COVER_SIDE, UploadError, check_cover, check_preview, check_slots,
 		listed_on_upload, nameplate_slots_valid, parse_body_slot, parse_cosmetic_type,
 		resolve_name, row_enabled, storage_prefix,
 	};
@@ -1061,6 +1121,39 @@ mod tests {
 			check_cover(&png(MAX_COVER_SIDE + 1, 1)),
 			Err(UploadError::CoverDimensions(width, 1)) if width == MAX_COVER_SIDE + 1
 		));
+	}
+
+	fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+		let mut out = id.to_vec();
+		out.extend((data.len() as u32).to_le_bytes());
+		out.extend(data);
+		out.resize(out.len().next_multiple_of(2), 0);
+		out
+	}
+
+	#[test]
+	fn previews_must_be_animated_webps() {
+		let mut still = Cursor::new(Vec::new());
+		RgbaImage::new(1, 1).write_to(&mut still, ImageFormat::WebP).unwrap();
+		let still = still.into_inner();
+
+		let mut frame = vec![0; 16];
+		frame[12] = 50;
+		frame.extend(&still[12..]);
+		let body = [
+			b"WEBP".to_vec(),
+			chunk(b"VP8X", &[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+			chunk(b"ANIM", &[0; 6]),
+			chunk(b"ANMF", &frame),
+			chunk(b"ANMF", &frame),
+		]
+		.concat();
+		let animated = chunk(b"RIFF", &body);
+
+		assert!(check_preview(&animated).is_ok());
+		for broken in [&still[..], &animated[..60], &png(1, 1), b""] {
+			assert!(matches!(check_preview(broken), Err(UploadError::InvalidPreview)));
+		}
 	}
 
 	#[test]
@@ -1122,6 +1215,7 @@ mod tests {
 				r#type: CosmeticType::Nameplate,
 				name: "Pride".to_string(),
 				allowed_slots: vec![BodySlot::Nameplate],
+				height_range: None,
 				variants: Vec::new(),
 			};
 			serde_json::to_value(CreateResponse { cosmetic, warnings, analysis }).unwrap()

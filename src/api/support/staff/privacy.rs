@@ -9,13 +9,13 @@ use entities::{
 	support_agent_turns,
 	support_contacts,
 	support_deliveries,
+	support_issue_edits,
 	support_issues,
 	support_link_approvals,
 	support_messages,
 	support_needs_you,
 	support_pointer_replies,
 	support_queued_messages,
-	support_test_builds,
 	support_ticket_issues,
 	support_tickets,
 	support_uploads
@@ -45,6 +45,7 @@ use crate::api::{
 		SupportResult,
 		agent::regression,
 		issue_edits::{self, Edit},
+		issue_sync,
 		queue,
 		staff::{
 			access::{APPEAL, StaffGate, maintainers_of},
@@ -53,7 +54,8 @@ use crate::api::{
 			issues::{IssueFields, panel_origin, render},
 			needs_you::{AdminGate, GITHUB_PURGE, SCAN_DATA_REMOVAL}
 		},
-		sweepers::{purge, queue_purges, stored_keys}
+		sweepers::{purge, queue_purges, stored_keys},
+		test_builds
 	}
 };
 
@@ -154,10 +156,25 @@ fn discord_id(raw: Option<String>) -> SupportResult<Option<String>> {
 	Ok(Some(id))
 }
 
+/// A deletion whose records are gone, with its stored files and GitHub edits left to do.
+pub(in crate::api) struct Removed {
+	report: Deleted,
+	keys: Vec<String>,
+	edits: Vec<support_issue_edits::Model>
+}
+
 pub(in crate::api) async fn run(
 	state: &ApiState,
 	subject: Subject
 ) -> SupportResult<Deleted> {
+	let removed = remove(state, subject).await?;
+	finish(state, removed).await
+}
+
+pub(in crate::api) async fn remove(
+	state: &ApiState,
+	subject: Subject
+) -> SupportResult<Removed> {
 	let cipher = state.support_runtime.cipher()?;
 	let db = &state.database;
 	let discord = discord_id(subject.discord_user_id)?;
@@ -206,16 +223,7 @@ pub(in crate::api) async fn run(
 		keys.extend(stored_keys(db, ticket.id).await?);
 		maintainers.insert(ticket.id, maintainers_of(db, ticket).await?);
 	}
-	if !ticket_ids.is_empty() {
-		let builds: Vec<String> = SupportTestBuilds::find()
-			.select_only()
-			.column(support_test_builds::Column::S3Key)
-			.filter(support_test_builds::Column::TicketId.is_in(ticket_ids.clone()))
-			.into_tuple()
-			.all(db)
-			.await?;
-		keys.extend(builds);
-	}
+	keys.extend(test_builds::unshared_keys(db, ticket_ids.clone()).await?);
 	keys.extend(exports::keys_for(db, &contact_ids).await?);
 	if !contact_ids.is_empty() {
 		let uploads: Vec<String> = SupportUploads::find()
@@ -429,6 +437,10 @@ pub(in crate::api) async fn run(
 			.await?;
 	}
 
+	let unlinked: Vec<(String, Option<i32>)> = issues
+		.iter()
+		.map(|issue| (issue.repo.clone(), issue.number))
+		.collect();
 	for issue in issues {
 		let ticket_list = linked.get(&issue.id).map(Vec::as_slice).unwrap_or_default();
 		let step = plan(
@@ -528,7 +540,9 @@ pub(in crate::api) async fn run(
 	}
 	queue_purges(&txn, &keys).await?;
 	txn.commit().await?;
-	report.files_pending = purge(state, &keys).await?;
+	for (repo, number) in &unlinked {
+		issue_sync::tracker_attach(repo, *number);
+	}
 
 	let staff_events = state.support_runtime.staff_events();
 	for ticket in &tickets {
@@ -543,7 +557,23 @@ pub(in crate::api) async fn run(
 			})
 		});
 	}
+	Ok(Removed {
+		report,
+		keys,
+		edits
+	})
+}
 
+pub(in crate::api) async fn finish(
+	state: &ApiState,
+	removed: Removed
+) -> SupportResult<Deleted> {
+	let Removed {
+		mut report,
+		keys,
+		edits
+	} = removed;
+	report.files_pending = purge(state, &keys).await?;
 	for edit in edits {
 		let issue_id = edit.issue_id;
 		if issue_edits::attempt(state, edit).await? {

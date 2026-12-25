@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+	collections::{BTreeMap, HashMap, HashSet},
+	sync::LazyLock,
+	time::Duration,
+};
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -7,13 +11,14 @@ use axum::{
 };
 use chrono::{NaiveDate, Utc};
 use entities::{
-	bundles, discount, prelude::*, sea_orm_active_enums::TransactionStatus, transaction,
-	transaction_line,
+	bundles, discount, discount_redemption, prelude::*,
+	sea_orm_active_enums::TransactionStatus, transaction, transaction_line,
 };
+use moka::future::Cache;
 use schemars::JsonSchema;
 use sea_orm::{
-	ColumnTrait as _, Condition, DatabaseConnection, EntityTrait, FromQueryResult,
-	QueryFilter as _, QuerySelect as _, QueryTrait as _,
+	ColumnTrait as _, Condition, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
+	JoinType, QueryFilter as _, QuerySelect as _, QueryTrait as _, RelationTrait as _,
 	prelude::{DateTimeWithTimeZone, Json as JsonValue},
 	sea_query::Expr,
 };
@@ -32,6 +37,14 @@ use crate::{
 	paynow::models::AppliedCoupon,
 	utils::time::start_of_day,
 };
+
+static ORDERS: LazyLock<Cache<(NaiveDate, NaiveDate), OrdersResponse>> =
+	LazyLock::new(|| {
+		Cache::builder()
+			.max_capacity(64)
+			.time_to_live(Duration::from_secs(5 * 60))
+			.build()
+	});
 
 #[derive(Debug, Clone, FromQueryResult)]
 struct OrderRow {
@@ -77,6 +90,13 @@ struct LineRow {
 	sale_id: Option<String>,
 }
 
+#[derive(Debug, Clone, FromQueryResult)]
+struct RedemptionRow {
+	transaction_id: i32,
+	/// Has a code; a sale applies without one.
+	is_coupon: bool,
+}
+
 /// Bundle, cosmetic group, standalone cosmetic, and the store's product id
 /// for a line none of them matched.
 type ProductKey = (Option<i32>, Option<i32>, Option<i32>, Option<String>);
@@ -93,7 +113,7 @@ impl LineRow {
 	}
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub(super) struct OrderTotals {
 	/// Orders booked in the period, free ones included.
 	orders: i64,
@@ -105,6 +125,12 @@ pub(super) struct OrderTotals {
 	unpriced_orders: i64,
 	/// Orders whose buyer is not the receiving player.
 	gift_orders: i64,
+	/// Orders with a sale, a coupon or any other amount taken off.
+	discounted_orders: i64,
+	/// Orders a coupon was applied to. One with a sale too is in both.
+	coupon_orders: i64,
+	/// Orders with at least one line priced by a sale.
+	sale_orders: i64,
 	/// Distinct buyers of `orders`.
 	buyers: i64,
 	/// Distinct buyers of `paid_orders`.
@@ -136,12 +162,15 @@ pub(super) struct OrderTotals {
 	average_paid_order_minor: Option<i64>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub(super) struct OrderDay {
 	day: NaiveDate,
 	orders: i64,
 	paid_orders: i64,
 	free_orders: i64,
+	discounted_orders: i64,
+	coupon_orders: i64,
+	sale_orders: i64,
 	/// Distinct buyers that day.
 	buyers: i64,
 	gross_minor: i64,
@@ -152,7 +181,7 @@ pub(super) struct OrderDay {
 	net_revenue_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct CountryOrders {
 	/// ISO country from the billing address; null when the store had none.
 	country: Option<String>,
@@ -162,7 +191,7 @@ pub(super) struct CountryOrders {
 	tax_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct CouponOrders {
 	/// PayNow's coupon id.
 	coupon_id: String,
@@ -176,7 +205,7 @@ pub(super) struct CouponOrders {
 	discount_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct SaleOrders {
 	/// PayNow's sale id.
 	sale_id: String,
@@ -191,14 +220,14 @@ pub(super) struct SaleOrders {
 	discount_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct CreatorCodeOrders {
 	code: String,
 	orders: i64,
 	gross_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct ProductOrders {
 	/// Exactly one of the three ids is set, or none for a product we can no
 	/// longer map, which is then told apart by `product_id`.
@@ -217,7 +246,7 @@ pub(super) struct ProductOrders {
 	refunded_minor: i64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub(super) struct OrdersResponse {
 	start: NaiveDate,
 	end: NaiveDate,
@@ -248,10 +277,14 @@ pub(super) fn orders_doc(op: TransformOperation) -> TransformOperation {
 			 the gifting player for a gift, else the receiving player.\n\n\
 			 Breakdowns cover the orders booked in the period. Coupons come from \
 			 PayNow's `applied_coupons` and sales from each line's `sale_id`, \
-			 both matched to our discounts by their PayNow id. Products group \
+			 both matched to our discounts by their PayNow id. The discounted, \
+			 coupon and sale order counts also use our own redemptions, so they \
+			 include fully discounted orders that never reached PayNow and are \
+			 missing from the coupon and sale breakdowns. Products group \
 			 lines by what was sold: a bundle, a cosmetic group, or a standalone \
 			 cosmetic.\n\nAmounts are in minor units and not converted between \
-			 currencies. Requires `VIEW_ANALYTICS` and `VIEW_REVENUE`.",
+			 currencies. Results are cached for five minutes. Requires \
+			 `VIEW_ANALYTICS` and `VIEW_REVENUE`.",
 		)
 		.tag("analytics")
 }
@@ -264,7 +297,19 @@ pub(super) async fn orders_endpoint(
 ) -> Result<Json<OrdersResponse>, AnalyticsError> {
 	let (start, end) =
 		resolve_series_bounds(period.validate()?, Utc::now().date_naive())?;
-	let db = &state.database;
+
+	Ok(Json(
+		ORDERS
+			.try_get_with((start, end), load(&state.database, start, end))
+			.await?,
+	))
+}
+
+async fn load(
+	db: &DatabaseConnection,
+	start: NaiveDate,
+	end: NaiveDate,
+) -> Result<OrdersResponse, DbErr> {
 	let from = start_of_day(start);
 	let until = end_exclusive(end);
 
@@ -310,7 +355,7 @@ pub(super) async fn orders_endpoint(
 		)
 		.into_query();
 	let lines = TransactionLine::find()
-		.filter(transaction_line::Column::TransactionId.in_subquery(relevant))
+		.filter(transaction_line::Column::TransactionId.in_subquery(relevant.clone()))
 		.select_only()
 		.columns([
 			transaction_line::Column::TransactionId,
@@ -330,7 +375,17 @@ pub(super) async fn orders_endpoint(
 		.all(db)
 		.await?;
 
-	let mut report = aggregate(start, end, &orders, &lines);
+	let redemptions = DiscountRedemption::find()
+		.join(JoinType::InnerJoin, discount_redemption::Relation::Discount.def())
+		.filter(discount_redemption::Column::TransactionId.in_subquery(relevant))
+		.select_only()
+		.column(discount_redemption::Column::TransactionId)
+		.column_as(discount::Column::Code.is_not_null(), "is_coupon")
+		.into_model::<RedemptionRow>()
+		.all(db)
+		.await?;
+
+	let mut report = aggregate(start, end, &orders, &lines, &redemptions);
 
 	let paynow_ids: HashSet<&str> = report
 		.coupons
@@ -361,14 +416,14 @@ pub(super) async fn orders_endpoint(
 
 	name_products(db, &mut report.products).await?;
 
-	Ok(Json(report))
+	Ok(report)
 }
 
 /// Prefers the catalog's current name, else what the line was sold as.
 async fn name_products(
 	db: &DatabaseConnection,
 	products: &mut [ProductOrders],
-) -> Result<(), AnalyticsError> {
+) -> Result<(), DbErr> {
 	let bundle_names: HashMap<i32, String> = Bundles::find()
 		.filter(bundles::Column::Id.is_in(products.iter().filter_map(|p| p.bundle_id)))
 		.select_only()
@@ -405,13 +460,14 @@ fn utc_date(at: DateTimeWithTimeZone) -> NaiveDate {
 	at.naive_utc().date()
 }
 
-/// `orders` must hold every order booked up to `end`, and `lines` those of
-/// orders booked or refunded in the period.
+/// `orders` must hold every order booked up to `end`, and `lines` and
+/// `redemptions` those of orders booked or refunded in the period.
 fn aggregate(
 	start: NaiveDate,
 	end: NaiveDate,
 	orders: &[OrderRow],
 	lines: &[LineRow],
+	redemptions: &[RedemptionRow],
 ) -> OrdersResponse {
 	let in_period = |day: NaiveDate| day >= start && day <= end;
 	let mut totals = OrderTotals::default();
@@ -431,6 +487,19 @@ fn aggregate(
 	let mut codes: HashMap<String, CreatorCodeOrders> = HashMap::new();
 	let mut booked = HashSet::new();
 	let mut paid_gross = 0;
+	let redeemed = |is_coupon: bool| {
+		redemptions
+			.iter()
+			.filter(move |row| row.is_coupon == is_coupon)
+			.map(|row| row.transaction_id)
+	};
+	let with_coupon: HashSet<i32> = redeemed(true).collect();
+	let with_sale: HashSet<i32> = lines
+		.iter()
+		.filter(|line| line.sale_id.is_some())
+		.map(|line| line.transaction_id)
+		.chain(redeemed(false))
+		.collect();
 
 	for order in orders {
 		let day = utc_date(order.booked_at);
@@ -468,6 +537,16 @@ fn aggregate(
 		let amount = order.amount_minor.unwrap_or_default();
 		let tax = order.tax_minor.unwrap_or_default();
 		let discount = order.discount_minor.unwrap_or_default();
+		let applied: Vec<AppliedCoupon> = order
+			.applied_coupons
+			.clone()
+			.and_then(|value| from_value(value).ok())
+			.unwrap_or_default();
+		let used_coupon = !applied.is_empty() || with_coupon.contains(&order.id);
+		let used_sale = with_sale.contains(&order.id);
+		let coupon_order = i64::from(used_coupon);
+		let sale_order = i64::from(used_sale);
+		let discounted_order = i64::from(used_coupon || used_sale || discount > 0);
 
 		totals.orders += 1;
 		match order.amount_minor {
@@ -486,6 +565,9 @@ fn aggregate(
 		totals.gross_minor += amount;
 		totals.tax_minor += tax;
 		totals.discount_minor += discount;
+		totals.discounted_orders += discounted_order;
+		totals.coupon_orders += coupon_order;
+		totals.sale_orders += sale_order;
 
 		if let Some(point) = days.get_mut(&day) {
 			point.orders += 1;
@@ -500,6 +582,9 @@ fn aggregate(
 			point.gross_minor += amount;
 			point.tax_minor += tax;
 			point.discount_minor += discount;
+			point.discounted_orders += discounted_order;
+			point.coupon_orders += coupon_order;
+			point.sale_orders += sale_order;
 		}
 
 		let (country, country_buyers) = countries
@@ -521,11 +606,6 @@ fn aggregate(
 		country.tax_minor += tax;
 		country_buyers.insert(payer);
 
-		let applied: Vec<AppliedCoupon> = order
-			.applied_coupons
-			.clone()
-			.and_then(|value| from_value(value).ok())
-			.unwrap_or_default();
 		let mut counted = HashSet::new();
 		for coupon in applied {
 			let entry =
@@ -712,7 +792,7 @@ mod tests {
 	use sea_orm::prelude::DateTimeWithTimeZone;
 	use serde_json::json;
 
-	use super::{LineRow, OrderRow, OrderTotals, aggregate};
+	use super::{LineRow, OrderRow, OrderTotals, RedemptionRow, aggregate};
 
 	fn at(month: u32, day: u32) -> DateTimeWithTimeZone {
 		Utc.with_ymd_and_hms(2026, month, day, 12, 0, 0)
@@ -832,7 +912,7 @@ mod tests {
 			},
 		];
 
-		let report = aggregate(day(1), day(3), &orders, &lines);
+		let report = aggregate(day(1), day(3), &orders, &lines, &[]);
 
 		assert_eq!(report.totals, OrderTotals {
 			orders: 4,
@@ -840,6 +920,9 @@ mod tests {
 			free_orders: 1,
 			unpriced_orders: 1,
 			gift_orders: 1,
+			discounted_orders: 2,
+			coupon_orders: 2,
+			sale_orders: 1,
 			buyers: 3,
 			paying_buyers: 2,
 			new_buyers: 2,
@@ -894,5 +977,69 @@ mod tests {
 			(Some(7), None, None, 1, 3000, 1000),
 			(None, Some(10), None, 1, 2000, 1500),
 		]);
+	}
+
+	#[test]
+	fn counts_each_discounted_order_once() {
+		let day = NaiveDate::from_ymd_opt(2026, 12, 1).expect("valid day");
+		let orders = [
+			// Coupon and sale, both also recorded as redemptions.
+			OrderRow {
+				applied_coupons: Some(json!([
+					{ "coupon_id": "c1", "usage_amount": 100 },
+					{ "coupon_id": "c2", "usage_amount": 100 }
+				])),
+				discount_minor: Some(300),
+				..order(1, 1, Some(700), at(12, 1))
+			},
+			// Free checkouts, known only by their redemptions.
+			order(2, 2, Some(0), at(12, 1)),
+			order(3, 3, Some(0), at(12, 1)),
+			// Discounted by something no longer known.
+			OrderRow {
+				discount_minor: Some(50),
+				..order(4, 4, Some(950), at(12, 1))
+			},
+			OrderRow {
+				applied_coupons: Some(json!([])),
+				discount_minor: Some(0),
+				..order(5, 5, Some(1000), at(12, 1))
+			},
+			// Booked before the period.
+			order(6, 6, Some(0), at(11, 30)),
+		];
+		let sale_line = |total| LineRow {
+			sale_id: Some("s1".into()),
+			..line(1, total)
+		};
+		let redemption = |transaction_id, is_coupon| RedemptionRow {
+			transaction_id,
+			is_coupon,
+		};
+
+		let report = aggregate(
+			day,
+			day,
+			&orders,
+			&[sale_line(300), sale_line(400)],
+			&[
+				redemption(1, true),
+				redemption(1, false),
+				redemption(2, true),
+				redemption(3, false),
+				redemption(6, true),
+			],
+		);
+
+		let totals = &report.totals;
+		assert_eq!(
+			(totals.discounted_orders, totals.coupon_orders, totals.sale_orders),
+			(4, 2, 2)
+		);
+		let point = &report.days[0];
+		assert_eq!(
+			(point.discounted_orders, point.coupon_orders, point.sale_orders),
+			(4, 2, 2)
+		);
 	}
 }

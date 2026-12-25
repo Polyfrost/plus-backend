@@ -9,6 +9,7 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_attachments,
+	support_contacts,
 	support_dm_choices,
 	support_messages,
 	support_screenings,
@@ -35,7 +36,7 @@ use uuid::Uuid;
 
 use crate::{
 	api::support::{
-		agent::assign,
+		agent::{assign, tracked},
 		attachments,
 		copy,
 		discord::{self, Say},
@@ -48,7 +49,6 @@ use crate::{
 		projects,
 		screening,
 		settings::{AgentMode, SupportAgentSettings, SupportSettings},
-		slots,
 		solve_check,
 		sweepers
 	},
@@ -70,8 +70,7 @@ pub(super) struct NewTicket {
 	pub(super) client_info: Option<Value>,
 	pub(super) project_ids: Vec<Uuid>,
 	pub(super) previous_ticket_id: Option<Uuid>,
-	pub(super) idempotency_key: Option<String>,
-	pub(super) slot: Option<i16>
+	pub(super) idempotency_key: Option<String>
 }
 
 pub(super) async fn insert(
@@ -79,10 +78,9 @@ pub(super) async fn insert(
 	ticket: NewTicket
 ) -> Result<support_tickets::Model, DbErr> {
 	let now = Utc::now().fixed_offset();
-	SupportTickets::insert(support_tickets::ActiveModel {
+	let inserted = SupportTickets::insert(support_tickets::ActiveModel {
 		id: Set(Uuid::now_v7()),
 		contact_id: Set(ticket.contact_id),
-		slot: Set(ticket.slot),
 		status: Set(SupportTicketStatus::Open),
 		category: Set(ticket.category),
 		subject: Set(ticket.subject),
@@ -101,7 +99,20 @@ pub(super) async fn insert(
 		..Default::default()
 	})
 	.exec_with_returning(db)
-	.await
+	.await?;
+	SupportContacts::update_many()
+		.col_expr(
+			support_contacts::Column::ActiveTicketId,
+			Expr::value(Option::<Uuid>::None)
+		)
+		.col_expr(
+			support_contacts::Column::NewTicketAt,
+			Expr::value(Option::<DateTime<Utc>>::None)
+		)
+		.filter(support_contacts::Column::Id.eq(inserted.contact_id))
+		.exec(db)
+		.await?;
+	Ok(inserted)
 }
 
 pub(super) async fn by_id(
@@ -165,70 +176,16 @@ pub(super) async fn created_since(
 		.await
 }
 
-pub(super) async fn in_slot(
+pub(super) async fn last_closed(
 	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16
+	contact_id: Uuid
 ) -> Result<Option<support_tickets::Model>, DbErr> {
 	SupportTickets::find()
 		.filter(support_tickets::Column::ContactId.eq(contact_id))
-		.filter(support_tickets::Column::Slot.eq(slot))
-		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
-		.one(db)
-		.await
-}
-
-pub(super) async fn last_closed_in_slot(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	slot: i16
-) -> Result<Option<support_tickets::Model>, DbErr> {
-	SupportTickets::find()
-		.filter(support_tickets::Column::ContactId.eq(contact_id))
-		.filter(support_tickets::Column::Slot.eq(slot))
 		.filter(support_tickets::Column::Status.eq(SupportTicketStatus::Closed))
 		.order_by_desc(support_tickets::Column::ClosedAt)
 		.one(db)
 		.await
-}
-
-pub(super) struct SlotTaken {
-	pub(super) slot: Option<i16>,
-	pub(super) displaced: Option<support_tickets::Model>,
-	pub(super) orphaned_choices: Vec<Uuid>
-}
-
-pub(super) const SPLIT: &str = "split";
-
-pub(super) async fn take_slot(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	preferred: Option<i16>
-) -> Result<SlotTaken, DbErr> {
-	take_slot_by(db, contact_id, preferred, None).await
-}
-
-pub(super) async fn take_slot_by(
-	db: &impl ConnectionTrait,
-	contact_id: Uuid,
-	preferred: Option<i16>,
-	by: Option<&str>
-) -> Result<SlotTaken, DbErr> {
-	let pick = slots::pick(db, contact_id, preferred).await?;
-	let mut orphaned_choices = Vec::new();
-	let displaced = match pick.displaced {
-		Some(ticket) => {
-			let (closed, choices) = close_by(db, ticket, None, "slot_taken", by).await?;
-			orphaned_choices = choices;
-			Some(closed)
-		}
-		None => None
-	};
-	Ok(SlotTaken {
-		slot: pick.slot,
-		displaced,
-		orphaned_choices
-	})
 }
 
 pub(super) async fn waiting_choices(
@@ -242,21 +199,14 @@ pub(super) async fn waiting_choices(
 		.await
 }
 
+/// `picked` is the resolution to close with. Without one the ticket keeps its
+/// own.
 pub(super) async fn close(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
+	picked: Option<(SupportResolution, Option<String>)>,
 	actor: Option<i32>,
 	reason: &str
-) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
-	close_by(db, ticket, actor, reason, None).await
-}
-
-async fn close_by(
-	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model,
-	actor: Option<i32>,
-	reason: &str,
-	by: Option<&str>
 ) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
 	let choices = waiting_choices(db, ticket.id)
 		.await?
@@ -264,9 +214,20 @@ async fn close_by(
 		.map(|choice| choice.id)
 		.collect();
 	held::drop_held(db, ticket.id, "closed").await?;
+	let (resolution, detail) = picked
+		.clone()
+		.or_else(|| Some((ticket.resolution?, ticket.resolution_detail.clone())))
+		.unwrap_or((SupportResolution::WontFix, None));
+	tracked::finish_all(db, ticket.id, resolution, detail, actor, reason).await?;
 	let previous = ticket.status;
 	let now = Utc::now().fixed_offset();
+	let resolved_at = ticket.resolved_at.unwrap_or(now);
 	let mut active: support_tickets::ActiveModel = ticket.into();
+	if let Some((resolution, detail)) = picked {
+		active.resolution = Set(Some(resolution));
+		active.resolution_detail = Set(detail);
+		active.resolved_at = Set(Some(resolved_at));
+	}
 	active.status = Set(SupportTicketStatus::Closed);
 	active.closed_at = Set(Some(now));
 	active.updated_at = Set(now);
@@ -275,15 +236,40 @@ async fn close_by(
 	active.solve_check = Set(None);
 	active.info_gathering_since = Set(None);
 	let closed = active.update(db).await?;
-	let mut data =
-		json!({ "from": previous, "to": SupportTicketStatus::Closed, "reason": reason });
-	if let Some(by) = by {
-		data["by"] = by.into();
-	}
-	events::write(db, closed.id, actor, "status", data).await?;
+	events::write(
+		db,
+		closed.id,
+		actor,
+		"status",
+		json!({ "from": previous, "to": SupportTicketStatus::Closed, "reason": reason })
+	)
+	.await?;
 	Ok((closed, choices))
 }
 
+/// Resolves for anything but a person choosing to resolve this ticket: a clock,
+/// a rule, a filed issue or a sent fix. Answers `Err` with the kept ticket
+/// while [`tracked::keep_owed`] finds work owed; `silence` is its flag.
+pub(super) async fn auto_resolve(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	resolution: SupportResolution,
+	detail: Option<String>,
+	actor: Option<i32>,
+	reason: &str,
+	silence: bool
+) -> Result<Result<support_tickets::Model, tracked::Reconciled>, DbErr> {
+	match tracked::keep_owed(db, ticket, actor, silence).await? {
+		Ok(kept) => Ok(Err(kept)),
+		Err(ticket) => resolve(db, ticket, resolution, detail, actor, reason)
+			.await
+			.map(Ok)
+	}
+}
+
+/// Resolves whatever is still owed and finishes every tracked issue. Only for a
+/// person's own choice, or after the caller checked the issues; anything
+/// automatic goes through [`auto_resolve`].
 pub(super) async fn resolve(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
@@ -293,6 +279,7 @@ pub(super) async fn resolve(
 	reason: &str
 ) -> Result<support_tickets::Model, DbErr> {
 	held::drop_held(db, ticket.id, "resolved").await?;
+	tracked::finish_all(db, ticket.id, resolution, detail.clone(), actor, reason).await?;
 	let previous = ticket.status;
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.into();
@@ -556,16 +543,17 @@ async fn drop_over_daily(
 	};
 	let mut notes = Vec::new();
 	for row in &over_daily {
+		let daily = attachments::daily_cap(&row.file_name, release.daily_bytes);
 		let retry_at = attachments::daily_frees_at(
 			db,
 			ticket_id,
 			row.size_bytes.max(0) as u64,
-			release.daily_bytes,
+			daily,
 			None
 		)
 		.await?;
 		notes.push(copy::daily_bytes(
-			release.daily_bytes,
+			daily,
 			&row.file_name,
 			&copy::discord_time(retry_at)
 		));
@@ -573,7 +561,6 @@ async fn drop_over_daily(
 	discord::say(
 		db,
 		release.cipher,
-		choice.slot,
 		&discord_user_id,
 		Say::text(Some(ticket_id), &notes.join("\n\n"))
 	)
@@ -767,7 +754,6 @@ pub(super) struct FirstMessage<'a> {
 	pub(super) attachments: usize,
 	pub(super) author_user_id: Option<i32>,
 	pub(super) discord_message_id: Option<String>,
-	pub(super) discord_slot: Option<i16>,
 	pub(super) idempotency_key: Option<String>,
 	pub(super) channel: SupportChannel
 }
@@ -853,7 +839,7 @@ pub(super) async fn write_opening(
 		}
 		None => ticket
 	};
-	let plan = assign::plan_new(db, agent, &ticket).await?;
+	let plan = assign::plan_new(db, agent, &ticket, first.content).await?;
 	let shown = ticket.source != SupportChannel::Discord;
 	let (ticket, welcome) = write_welcome(db, cipher, settings, agent, ticket, Welcome {
 		mode: plan.welcome,
@@ -868,7 +854,6 @@ pub(super) async fn write_opening(
 		channel: Some(first.channel),
 		content: first.content,
 		discord_message_id: first.discord_message_id,
-		discord_slot: first.discord_slot,
 		idempotency_key: first.idempotency_key,
 		..Default::default()
 	})
@@ -966,6 +951,13 @@ pub(super) fn needs_person(content: &str) -> bool {
 		.any(|word| HANDOFF_WORDS.contains(&word))
 }
 
+const GREETING_WORDS: &str =
+	"hi hii hey heyy hello helo yo sup hiya howdy good morning evening afternoon there \
+	 guys all everyone team bro man dude support help helpp pls plz please i im we need \
+	 want have got get a an some the question can could you u someone anyone somebody \
+	 anybody me here thanks thank ty hola hallo salut bonjour ola czesc merhaba privet \
+	 ayuda hilfe привет помогите";
+
 pub(super) fn is_greeting_only(
 	content: &str,
 	attachments: usize,
@@ -973,6 +965,12 @@ pub(super) fn is_greeting_only(
 ) -> bool {
 	attachments == 0
 		&& content.trim().chars().count() < 20
+		&& content
+			.to_lowercase()
+			.replace(['\'', '’'], "")
+			.split(|character: char| !character.is_alphanumeric())
+			.filter(|word| !word.is_empty())
+			.all(|word| GREETING_WORDS.split(' ').any(|known| known == word))
 		&& !needs_person(content)
 		&& !guardrails::needs_staff(content, agent)
 }
@@ -998,6 +996,10 @@ mod tests {
 		let agent = SupportAgentSettings::default();
 		assert!(is_greeting_only("hi", 0, &agent));
 		assert!(is_greeting_only("help", 0, &agent));
+		assert!(is_greeting_only("Hey, I need help!", 0, &agent));
+		assert!(is_greeting_only("👋", 0, &agent));
+		assert!(!is_greeting_only("hi my game crash", 0, &agent));
+		assert!(!is_greeting_only("my fps dying", 0, &agent));
 		assert!(!is_greeting_only("hi", 1, &agent));
 		assert!(!is_greeting_only("my account got hacked", 0, &agent));
 		assert!(!is_greeting_only("I need a human", 0, &agent));

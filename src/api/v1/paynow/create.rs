@@ -28,7 +28,12 @@ use super::{
 	webhook::{broadcast, run},
 };
 use crate::{
-	api::{ApiState, buyer::BuyerRegion, rate_limit::address_key},
+	api::{
+		ApiState,
+		buyer::BuyerRegion,
+		rate_limit::address_key,
+		v0::account::NotImpersonated,
+	},
 	database::{DatabaseTransactionExt, DatabaseUserExt, OrderCharge},
 	paynow::{
 		Customer, PayNowError,
@@ -208,6 +213,7 @@ pub fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 #[tracing::instrument(level = "debug", skip(state))]
 pub(super) async fn endpoint(
 	State(state): State<ApiState>,
+	_: NotImpersonated,
 	BuyerIp(ip): BuyerIp,
 	buyer_region: BuyerRegion,
 	Json(request): Json<CreateRequest>,
@@ -260,10 +266,10 @@ pub(super) async fn endpoint(
 	let basket: Vec<(String, bool)> = products
 		.iter()
 		.filter_map(|id| resolved.get(id))
-		.map(|product| (product.name(), is_subscription(product, &settings)))
+		.map(|product| (product.name(), matches!(product, Product::Plan(_))))
 		.collect();
-	let subscription = subscription_rules(&basket, buyer != player, !promo_codes.is_empty())?;
-	// Renewing extends what it grants, so owning it is no reason to refuse.
+	let subscription =
+		subscription_rules(&basket, buyer != player, !promo_codes.is_empty())?;
 	if subscription {
 		reject_already_subscribed(&state, player, &resolved).await?;
 	} else {
@@ -448,7 +454,6 @@ async fn grant_free(
 					player,
 					transaction: &transaction,
 					currency: quote.currency,
-					completed_at: now,
 				},
 				&lines,
 			)
@@ -559,12 +564,6 @@ async fn reject_already_owned(
 	))
 }
 
-fn is_subscription(product: &Product, settings: &HashMap<Key, Settings>) -> bool {
-	settings
-		.get(&product.key())
-		.is_some_and(|settings| settings.model.subscription_months.is_some())
-}
-
 /// Whether the basket of (name, is subscription) buys a subscription, which
 /// must be bought alone, for oneself, with no promo codes.
 fn subscription_rules(
@@ -587,7 +586,8 @@ fn subscription_rules(
 	Ok(true)
 }
 
-/// A subscription that is ending can be bought again.
+/// Premium is one membership, so any plan still renewing blocks another. One
+/// that is ending can be bought again.
 async fn reject_already_subscribed(
 	state: &ApiState,
 	player: Uuid,
@@ -596,14 +596,11 @@ async fn reject_already_subscribed(
 	let Some(player_id) = user_id(state, player).await? else {
 		return Ok(());
 	};
-	for product in resolved.values() {
-		if let Key::Bundle(bundle_id) = product.key()
-			&& subscriptions::renewing(&state.database, player_id, bundle_id).await?
-		{
-			return Err(CreateError::AlreadySubscribed(product.name()));
-		}
+	match resolved.values().next() {
+		Some(product) if subscriptions::renewing(&state.database, player_id).await? =>
+			Err(CreateError::AlreadySubscribed(product.name())),
+		_ => Ok(()),
 	}
-	Ok(())
 }
 
 /// Stock is checked, not reserved: it is virtual, so a rare oversell by a
@@ -772,7 +769,7 @@ async fn apply_discounts(
 			let product = resolved.get(product_id)?;
 			// A bundle carries no tags of its own on PayNow, so none here.
 			let tags: Vec<i32> = match product {
-				Product::Bundle { .. } => Vec::new(),
+				Product::Bundle { .. } | Product::Plan(_) => Vec::new(),
 				_ => product
 					.cosmetics()
 					.iter()
@@ -787,7 +784,7 @@ async fn apply_discounts(
 				.is_some_and(|settings| settings.model.coupons_disabled);
 
 			let mut line = product.sellable(product_id, &tags, coupons_disabled, prices);
-			line.discounts_disabled = is_subscription(product, settings);
+			line.discounts_disabled = matches!(product, Product::Plan(_));
 			Some(line)
 		})
 		.collect();

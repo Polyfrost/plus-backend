@@ -47,6 +47,10 @@ version = "0.23.35"
 default-features = false
 features = ["ring", "std", "tls12", "logging"]
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [package]
 name = "plus-backend"
 version = "0.1.0"
@@ -78,6 +82,7 @@ tower-http = { version = "0.6.6", features = [
 	"compression-br",
 	"compression-gzip",
 	"set-header",
+	"timeout",
 ] }
 sea-orm.workspace = true
 reqwest.workspace = true
@@ -104,11 +109,12 @@ chrono = { version = "0.4.42", default-features = false, features = ["clock", "s
 zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
 futures = "0.3.32"
 regex = "1.12.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 plusrenderer = { git = "https://github.com/Polyfrost/plusrenderer", tag = "v1.3.1" }
 rmcp = { version = "3.11.0", default-features = false, features = [
 	"server",
 	"transport-streamable-http-server",
+	"elicitation",
 ] }
 
 [features]
@@ -120,4 +126,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["taskdump"] }
 jemalloc_pprof = { version = "0.9", features = ["symbolize"] }
+rustix = { version = "1.1.6", features = ["process"] }
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }

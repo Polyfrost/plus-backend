@@ -15,10 +15,13 @@ use entities::{prelude::*, user};
 use schemars::JsonSchema;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	admin_alerts,
+	admin_audit::{self, HighRisk},
 	permissions::{Require, perm},
 	v0::{
 		cosmetics::grant::{GrantError, grant_cosmetics, revoke_cosmetics},
@@ -49,7 +52,8 @@ fn create_doc(op: TransformOperation) -> TransformOperation {
 			 grant. A cosmetic that belongs to a group grants every variant \
 			 in that group, so the response usually lists more ids than were \
 			 asked for. Granting something the player already owns is a no-op \
-			 rather than an error. Requires `MANAGE_PLAYERS`.",
+			 rather than an error. The player must be ranked below the caller. \
+			 Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -61,7 +65,8 @@ fn create_bulk_doc(op: TransformOperation) -> TransformOperation {
 			"Grants every listed cosmetic to every listed player in one \
 			 transaction, with the same group expansion as a single grant. An \
 			 unknown cosmetic fails the whole request. At most 500 players and \
-			 100 cosmetics. Requires `MANAGE_PLAYERS`.",
+			 100 cosmetics. Refused whole unless every player is ranked below \
+			 the caller. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -73,7 +78,8 @@ fn revoke_doc(op: TransformOperation) -> TransformOperation {
 			"Takes a cosmetic away from a player whatever granted it, paid \
 			 purchases included, and unequips it. A grouped cosmetic removes \
 			 the whole group. Removing something the player does not own is a \
-			 no-op. Requires `MANAGE_PLAYERS`.",
+			 no-op. The player must be ranked below the caller. Requires \
+			 `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -84,7 +90,8 @@ fn revoke_bulk_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Removes every listed cosmetic from every listed player in one \
 			 transaction, as a single removal does. At most 500 players and \
-			 100 cosmetics. Requires `MANAGE_PLAYERS`.",
+			 100 cosmetics. Refused whole unless every player is ranked below \
+			 the caller. Requires `MANAGE_PLAYERS`.",
 		)
 		.tag("grants")
 }
@@ -146,35 +153,35 @@ struct PlayerResponse {
 	username: Option<String>,
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 async fn create(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_PLAYERS }>,
+	Require(caller, _): Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<GrantRequest>,
 ) -> Result<Json<GrantResponse>, GrantError> {
-	let granted = grant_cosmetics(&state, &[body.player], &[body.cosmetic_id]).await?;
+	let granted = grant_cosmetics(&state, &caller, &[body.player], &[body.cosmetic_id]).await?;
 
 	Ok(Json(GrantResponse { granted }))
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 async fn create_bulk(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_PLAYERS }>,
+	Require(caller, _): Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<BulkRequest>,
 ) -> Result<Json<GrantResponse>, GrantError> {
-	let granted = grant_cosmetics(&state, &body.players, &body.cosmetic_ids).await?;
+	let granted = grant_cosmetics(&state, &caller, &body.players, &body.cosmetic_ids).await?;
 
 	Ok(Json(GrantResponse { granted }))
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 async fn revoke(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_PLAYERS }>,
+	Require(caller, _): Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<GrantRequest>,
 ) -> Result<Json<RevokeResponse>, GrantError> {
-	let removed = revoke_cosmetics(&state, &[body.player], &[body.cosmetic_id])
+	let removed = revoke_cosmetics(&state, &caller, &[body.player], &[body.cosmetic_id])
 		.await?
 		.remove(&body.player)
 		.unwrap_or_default();
@@ -182,13 +189,22 @@ async fn revoke(
 	Ok(Json(RevokeResponse { removed }))
 }
 
-#[tracing::instrument(level = "debug", skip(state, _auth))]
+#[tracing::instrument(level = "debug", skip(state, caller))]
 async fn revoke_bulk(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_PLAYERS }>,
+	Require(caller, _): Require<{ perm::MANAGE_PLAYERS }>,
 	Json(body): Json<BulkRequest>,
 ) -> Result<Json<BulkRevokeResponse>, GrantError> {
-	let removed = revoke_cosmetics(&state, &body.players, &body.cosmetic_ids).await?;
+	let removed = revoke_cosmetics(&state, &caller, &body.players, &body.cosmetic_ids).await?;
+	let players = removed.len();
+	let grants = removed.values().map(Vec::len).sum::<usize>();
+	if admin_alerts::large_revoke(&state.settings.get().admin.alerts, players, grants) {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::BULK_REVOKE,
+			object: admin_alerts::BULK_REVOKE.to_owned(),
+			details: json!({ "players": players, "grants": grants }),
+		});
+	}
 
 	Ok(Json(BulkRevokeResponse { removed }))
 }

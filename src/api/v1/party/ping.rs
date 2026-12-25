@@ -199,7 +199,7 @@ async fn party_recipients(
 	};
 
 	if same_place {
-		let states = state.party.states_of(&members).await;
+		let states = state.party.live_members(&members).await.states;
 		return Ok(at_place_of(player.minecraft_uuid, &members, &states));
 	}
 	Ok(members

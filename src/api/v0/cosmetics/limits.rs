@@ -10,10 +10,13 @@ use crate::utils::zip::{is_macos_junk, strip_macos_junk_capped};
 const MIB: usize = 1024 * 1024;
 const MULTIPART_OVERHEAD: usize = 64 * 1024;
 pub(crate) const MAX_COVER_BYTES: usize = 2 * MIB;
-pub(crate) const SET_COVER_BODY_LIMIT: usize = MAX_COVER_BYTES + MULTIPART_OVERHEAD;
+pub(crate) const MAX_PREVIEW_BYTES: usize = 8 * MIB;
+pub(crate) const SET_COVER_BODY_LIMIT: usize =
+	MAX_COVER_BYTES + MAX_PREVIEW_BYTES + MULTIPART_OVERHEAD;
 pub(crate) const REPLACE_ASSET_BODY_LIMIT: usize =
 	BundleLimits::largest_download() + MULTIPART_OVERHEAD;
-pub(crate) const CREATE_BODY_LIMIT: usize = REPLACE_ASSET_BODY_LIMIT + MAX_COVER_BYTES;
+pub(crate) const CREATE_BODY_LIMIT: usize =
+	REPLACE_ASSET_BODY_LIMIT + MAX_COVER_BYTES + MAX_PREVIEW_BYTES;
 pub(crate) const SET_EFFECT_BODY_LIMIT: usize =
 	BundleLimits::EFFECT.download + MULTIPART_OVERHEAD;
 

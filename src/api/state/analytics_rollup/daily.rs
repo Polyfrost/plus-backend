@@ -23,7 +23,8 @@ use sea_orm::{
 use serde_json::to_value;
 
 use crate::database::{
-	MONTHLY_WINDOW, PURCHASE_PROVIDERS, SALE_STATUSES, acquired_count, active_players, count_acquired, count_first_logins, first_logins,
+	MONTHLY_WINDOW, PURCHASE_PROVIDERS, SALE_STATUSES, acquired_count, active_players,
+	count_acquired, count_first_logins, first_logins, owned_items_histogram,
 };
 
 use super::{CountValue, count_in_day, day_bounds};
@@ -37,7 +38,7 @@ struct PlaytimeTotals {
 }
 
 /// Overwritten on conflict, so a re-run replaces rather than accumulates.
-pub(super) fn rolled_up_columns() -> [analytics_daily::Column; 34] {
+pub(super) fn rolled_up_columns() -> [analytics_daily::Column; 36] {
 	use analytics_daily::Column as C;
 
 	[
@@ -75,6 +76,8 @@ pub(super) fn rolled_up_columns() -> [analytics_daily::Column; 34] {
 		C::TransactionsChargedBack,
 		C::TransactionsPartiallyRefunded,
 		C::Logins,
+		C::PeakConcurrent,
+		C::OwnedItems,
 	]
 }
 
@@ -82,23 +85,42 @@ pub(super) async fn collect_day(
 	txn: &DatabaseTransaction,
 	day: NaiveDate,
 	sessions_started: i32,
+	peak_concurrent: i32,
+	full: bool,
 ) -> Result<analytics_daily::ActiveModel, DbErr> {
 	let bounds = day_bounds(day);
 	let (day_start, day_end) = bounds;
 	let playtime = playtime_totals(txn, day).await?;
 	let (paid_cosmetics, free_cosmetics) = paid_acquisitions(txn, bounds).await?;
+	// Only a full run recounts these; the runs between keep what is stored,
+	// unless the day has no row yet.
+	let stored = AnalyticsDaily::find_by_id(day)
+		.select_only()
+		.column(analytics_daily::Column::Wau)
+		.column(analytics_daily::Column::Mau)
+		.column(analytics_daily::Column::ComputedAt)
+		.column(analytics_daily::Column::OwnedItems)
+		.into_tuple::<(i32, i32, DateTimeWithTimeZone, Option<Json>)>()
+		.one(txn)
+		.await?;
+	let (wau, mau) = match stored {
+		Some((wau, mau, ..)) if !full => (wau, mau),
+		_ => trailing_active(txn, day).await?,
+	};
+	// Ownership is current state, so a day is final once recounted after it ended.
+	let owned_items = match stored {
+		Some((.., computed_at, Some(owned))) if !full || computed_at >= day_end => owned,
+		_ => to_value(owned_items_histogram(txn, Some(day_end)).await?)
+			.map_err(|error| DbErr::Json(error.to_string()))?,
+	};
 
 	Ok(analytics_daily::ActiveModel {
 		day: ActiveValue::Set(day),
 		computed_at: ActiveValue::Set(Utc::now().into()),
 
 		dau: ActiveValue::Set(count_active(txn, day, day).await?),
-		wau: ActiveValue::Set(
-			count_active(txn, window_start(day, WEEKLY_WINDOW), day).await?,
-		),
-		mau: ActiveValue::Set(
-			count_active(txn, window_start(day, MONTHLY_WINDOW), day).await?,
-		),
+		wau: ActiveValue::Set(wau),
+		mau: ActiveValue::Set(mau),
 		logins: ActiveValue::Set(
 			DailyLogin::find()
 				.filter(daily_login::Column::Day.eq(day))
@@ -121,6 +143,8 @@ pub(super) async fn collect_day(
 				.unwrap_or(i32::MAX),
 		),
 		playtime_seconds: ActiveValue::Set(playtime.seconds.unwrap_or_default()),
+		peak_concurrent: ActiveValue::Set(peak_concurrent),
+		owned_items: ActiveValue::Set(Some(owned_items)),
 		// `play_session` only exists from 2026-08-15; before that a day with
 		// none falls back to the counter kept alongside playtime.
 		sessions: ActiveValue::Set(if sessions_started > 0 {
@@ -497,6 +521,17 @@ async fn count_active(
 	let count = active_players(Some(from), Some(to)).count(txn).await?;
 
 	Ok(count.try_into().unwrap_or(i32::MAX))
+}
+
+/// WAU and MAU.
+async fn trailing_active(
+	txn: &DatabaseTransaction,
+	day: NaiveDate,
+) -> Result<(i32, i32), DbErr> {
+	Ok((
+		count_active(txn, window_start(day, WEEKLY_WINDOW), day).await?,
+		count_active(txn, window_start(day, MONTHLY_WINDOW), day).await?,
+	))
 }
 
 /// Active on `day` and first logged in before it, the same split `new_users`

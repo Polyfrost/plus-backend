@@ -18,7 +18,6 @@ use entities::{
 	support_messages,
 	support_pointer_replies,
 	support_read_log,
-	support_test_builds,
 	support_tickets,
 	user
 };
@@ -32,10 +31,13 @@ use sea_orm::{
 	DbErr,
 	EntityTrait,
 	FromQueryResult,
+	JoinType,
+	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
 	QueryTrait,
+	RelationTrait,
 	Set,
 	Statement,
 	TransactionTrait,
@@ -58,6 +60,7 @@ use crate::{
 				pacing,
 				quality,
 				regression,
+				turns,
 				watchdog
 			},
 			bridge::announce_settled,
@@ -71,12 +74,13 @@ use crate::{
 			messages,
 			ownership,
 			player::{announce_messages, announce_ticket},
+			realtime,
 			rules,
 			screening,
 			settings::{SupportAgentSettings, SupportClockSettings},
-			slots,
 			solve_check::{self, By, Check, Choice},
 			staff::{exports, pause},
+			test_builds,
 			tickets
 		}
 	},
@@ -105,6 +109,22 @@ const REPLY_AT_SQL: &str = concat!(
 	"AND m.delivery = 'sent' AND (m.draft_state IS NULL OR m.draft_state = 'sent')), ",
 	"support_tickets.updated_at) <= $1"
 );
+/// The tickets `tracked::keep_owed` would let resolve or would reopen when a
+/// player stays quiet. The rest only stay as they are, so a sweep that took
+/// them would fill every batch with them.
+pub(super) const RESOLVABLE_SQL: &str = concat!(
+	"((support_tickets.snoozed_until IS NULL AND support_tickets.snooze_release IS NULL ",
+	"AND EXISTS (SELECT 1 FROM support_tracked_issues i ",
+	"WHERE i.ticket_id = support_tickets.id AND i.state = 'open')) ",
+	"OR NOT (EXISTS (SELECT 1 FROM support_tracked_issues i ",
+	"WHERE i.ticket_id = support_tickets.id AND (i.state = 'open' ",
+	"OR (i.state <> 'done' AND i.snooze_release IS NOT NULL))) ",
+	"OR (support_tickets.assignment IS NOT DISTINCT FROM 'agent' AND EXISTS (SELECT 1 ",
+	"FROM support_messages m WHERE m.ticket_id = support_tickets.id ",
+	"AND m.author_kind = 'agent' AND m.deleted_at IS NULL ",
+	"AND (m.delivery = 'held' OR (m.draft_state = 'pending' ",
+	"AND m.delivery <> 'dropped'))))))"
+);
 const ASKED_SQL: &str = "support_tickets.solve_check->>'asked_at' IS NOT NULL";
 const UNASKED_SQL: &str = concat!(
 	"support_tickets.solve_check->>'asked_at' IS NULL ",
@@ -125,6 +145,7 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 		state.clone(),
 		state.support_runtime.agent_events().screen_wake()
 	);
+	turns::spawn_self_harm_worker(state.clone());
 	audit::spawn_audit(state.clone());
 	org_usage::spawn_usage_pull(state.clone());
 	quality::spawn_quality_check(state.clone());
@@ -159,6 +180,7 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 async fn run_clocks(state: &ApiState) -> bool {
 	let mut enqueued = logged("greeting-only holds", sweep_greetings(state).await);
 	enqueued |= logged("solved checks", sweep_solve_checks(state).await);
+	logged("reply clocks", sweep_reply_clocks(state).await);
 	enqueued |= logged("pending clocks", sweep_pending(state).await);
 	enqueued |= logged("choice timeouts", sweep_choices(state).await);
 	enqueued |= logged("solved ticket closes", sweep_closes(state).await);
@@ -246,7 +268,8 @@ async fn who(db: &impl ConnectionTrait, contact_id: Uuid) -> Result<Option<Who>,
 struct Swept {
 	ticket: support_tickets::Model,
 	lines: Vec<support_messages::Model>,
-	queued: bool
+	queued: bool,
+	wake: Option<&'static str>
 }
 
 impl Swept {
@@ -254,6 +277,12 @@ impl Swept {
 		let events = state.support_runtime.staff_events();
 		events.ticket_updated(&self.ticket);
 		events.messages(&self.ticket, &self.lines);
+		if let Some(wake) = self.wake {
+			state
+				.support_runtime
+				.agent_events()
+				.wake(&self.ticket, wake);
+		}
 		if let Some(user) = &who.user {
 			announce_messages(state, user, &self.ticket, self.lines).await;
 			announce_ticket(state, user, &self.ticket).await;
@@ -350,7 +379,19 @@ async fn resolve_no_reply(
 ) -> SupportResult<Swept> {
 	let cipher = state.support_runtime.cipher()?;
 	let resolution = SupportResolution::NoReply;
-	let resolved = tickets::resolve(db, ticket, resolution, None, None, reason).await?;
+	let resolved =
+		match tickets::auto_resolve(db, ticket, resolution, None, None, reason, true)
+			.await?
+		{
+			Ok(resolved) => resolved,
+			Err(kept) =>
+				return Ok(Swept {
+					ticket: kept.ticket,
+					lines: Vec::new(),
+					queued: false,
+					wake: kept.wake
+				}),
+		};
 	let mut lines = vec![messages::system_line(db, cipher, resolved.id, line).await?];
 	let discord_text = match &cause {
 		CauseLine::Sent(cause) => {
@@ -370,7 +411,8 @@ async fn resolve_no_reply(
 	Ok(Swept {
 		ticket: resolved,
 		lines,
-		queued: queued.is_some()
+		queued: queued.is_some(),
+		wake: None
 	})
 }
 
@@ -379,6 +421,7 @@ fn greeting_held(cutoff: DateTime<FixedOffset>) -> Condition {
 		.add(support_tickets::Column::Status.eq(SupportTicketStatus::Pending))
 		.add(support_tickets::Column::SolveCheck.is_null())
 		.add(support_tickets::Column::GreetingHoldAt.lte(cutoff))
+		.add(Expr::cust(RESOLVABLE_SQL))
 }
 
 async fn sweep_greetings(state: &ApiState) -> SupportResult<bool> {
@@ -423,6 +466,46 @@ async fn greeting_one(
 	Ok(swept.announce(state, &who).await)
 }
 
+async fn sweep_reply_clocks(state: &ApiState) -> SupportResult<bool> {
+	let waiting: Vec<(Uuid, Uuid)> = SupportTickets::find()
+		.select_only()
+		.column(support_tickets::Column::Id)
+		.column(user::Column::MinecraftUuid)
+		.inner_join(SupportContacts)
+		.join(JoinType::InnerJoin, support_contacts::Relation::User.def())
+		.filter(support_tickets::Column::Status.eq(SupportTicketStatus::Pending))
+		.filter(support_tickets::Column::PendingSince.is_null())
+		.into_tuple()
+		.all(&state.database)
+		.await?;
+	let mut ids = Vec::new();
+	for (id, owner) in waiting {
+		if realtime::client_connected(state, owner).await {
+			ids.push(id);
+		}
+	}
+	Ok(each_ticket(ids, "reply clocks", |id| reply_clock_one(state, id)).await)
+}
+
+async fn reply_clock_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
+	let db = &state.database;
+	let Some(ticket) = tickets::by_id(db, id).await? else {
+		return Ok(false);
+	};
+	let Some(reply_id) = realtime::latest_reply_id(db, id).await? else {
+		return Ok(false);
+	};
+	let on_discord = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(reply_id))
+		.count(db)
+		.await?
+		> 0;
+	if !on_discord {
+		tickets::start_pending_clock(db, &ticket).await?;
+	}
+	Ok(false)
+}
+
 fn waiting_on_contact() -> Condition {
 	Condition::all()
 		.add(support_tickets::Column::Status.eq(SupportTicketStatus::Pending))
@@ -430,31 +513,45 @@ fn waiting_on_contact() -> Condition {
 		.add(support_tickets::Column::GreetingHoldAt.is_null())
 }
 
-async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
-	let settings = state.settings.get();
-	let clocks = &settings.support.clocks;
-	let now = Utc::now();
-	let due = Condition::any()
+/// Picks tickets the way [`pending_step`] does: past a resolve time there is no
+/// reminder.
+pub(super) fn pending_due(
+	now: DateTime<Utc>,
+	clocks: &SupportClockSettings
+) -> Condition {
+	let resolve = Condition::any()
 		.add(
 			support_tickets::Column::PendingSince
 				.lte(before(now, clocks.pending_resolve_secs).fixed_offset())
-		)
-		.add(
-			Condition::all()
-				.add(support_tickets::Column::RemindedAt.is_null())
-				.add(
-					support_tickets::Column::PendingSince
-						.lte(before(now, clocks.pending_reminder_secs).fixed_offset())
-				)
 		)
 		.add(Expr::cust_with_values(REPLY_AT_SQL, [before(
 			now,
 			clocks.pending_hard_limit_secs
 		)
 		.fixed_offset()]));
+	let due = Condition::any()
+		.add(
+			Condition::all()
+				.add(resolve.clone())
+				.add(Expr::cust(RESOLVABLE_SQL))
+		)
+		.add(
+			Condition::all()
+				.add(resolve.not())
+				.add(support_tickets::Column::RemindedAt.is_null())
+				.add(
+					support_tickets::Column::PendingSince
+						.lte(before(now, clocks.pending_reminder_secs).fixed_offset())
+				)
+		);
+	waiting_on_contact().add(due)
+}
+
+async fn sweep_pending(state: &ApiState) -> SupportResult<bool> {
+	let settings = state.settings.get();
 	let ids = ticket_ids(
 		&state.database,
-		waiting_on_contact().add(due),
+		pending_due(Utc::now(), &settings.support.clocks),
 		support_tickets::Column::UpdatedAt
 	)
 	.await?;
@@ -517,7 +614,7 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 			ticket,
 			None,
 			choice,
-			By::Player,
+			By::Unanswered,
 			"solve_check_takeover"
 		)
 		.await?;
@@ -525,7 +622,8 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		let swept = Swept {
 			ticket: solved.ticket,
 			lines: solved.lines,
-			queued: solved.queued
+			queued: solved.queued,
+			wake: solved.wake
 		};
 		return Ok(swept.announce(state, &who).await);
 	}
@@ -546,7 +644,8 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 			Swept {
 				ticket,
 				lines: vec![line],
-				queued: queued.is_some()
+				queued: queued.is_some(),
+				wake: None
 			}
 		}
 		PendingStep::NoReply => {
@@ -580,6 +679,17 @@ enum SolveStep {
 	NoTurn,
 	Timeout,
 	HardLimit
+}
+
+impl SolveStep {
+	fn ending(self, check: &Check) -> (Choice, By, &'static str) {
+		match self {
+			Self::NoTurn => (check.choice, By::Unanswered, "solve_check_no_turn"),
+			Self::Timeout => (Choice::SelfResolved, By::Silence, "solve_check_timeout"),
+			Self::HardLimit =>
+				(Choice::SelfResolved, By::Silence, "solve_check_hard_limit"),
+		}
+	}
 }
 
 fn solve_step(
@@ -683,12 +793,7 @@ async fn solve_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
 	};
-	let (choice, by, reason) = match step {
-		SolveStep::NoTurn => (check.choice, By::Player, "solve_check_no_turn"),
-		SolveStep::Timeout => (Choice::SelfResolved, By::Check, "solve_check_timeout"),
-		SolveStep::HardLimit =>
-			(Choice::SelfResolved, By::Check, "solve_check_hard_limit"),
-	};
+	let (choice, by, reason) = step.ending(&check);
 	let solved = solve_check::resolve_with(
 		&txn,
 		cipher,
@@ -704,7 +809,8 @@ async fn solve_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	let swept = Swept {
 		ticket: solved.ticket,
 		lines: solved.lines,
-		queued: solved.queued
+		queued: solved.queued,
+		wake: solved.wake
 	};
 	Ok(swept.announce(state, &who).await)
 }
@@ -752,42 +858,25 @@ async fn choice_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 				.map(|joined| joined.with_timezone(&Utc))
 		})
 	};
-	let mut orphans = Vec::new();
-	let decided = choices::decide_as_new(
-		&txn,
-		&context,
-		choice,
-		SupportChoiceOutcome::TimeoutNew,
-		&mut orphans
-	)
-	.await?;
-	let settled = choices::settle(&txn, &context, orphans).await?;
+	let decided =
+		choices::decide_as_new(&txn, &context, choice, SupportChoiceOutcome::TimeoutNew)
+			.await?;
 	txn.commit().await?;
-	if let Decided::Refused(refused) = &decided {
-		choices::delete_dropped(state, &refused.dropped_keys).await;
-	}
-	choices::delete_dropped(state, &settled.dropped_keys).await;
-	let events = state.support_runtime.staff_events();
-	if let Decided::Opened(opened) = &decided {
-		if let Some(displaced) = &opened.displaced {
-			events.ticket_updated(displaced);
-		}
-		events.ticket_created(&opened.ticket);
-	}
-	events.settled(&settled);
-	if let Decided::Opened(opened) = &decided {
-		rules::spawn_for_rows(state, opened.ticket.id, &opened.rows);
-	}
-	rules::spawn_for_settled(state, &settled);
-	if let Some(user) = &who.user {
-		if let Decided::Opened(opened) = &decided {
-			if let Some(displaced) = &opened.displaced {
-				announce_ticket(state, user, displaced).await;
+	match &decided {
+		Decided::Refused(refused) =>
+			choices::delete_dropped(state, &refused.dropped_keys).await,
+		Decided::Opened(opened) => {
+			state
+				.support_runtime
+				.staff_events()
+				.ticket_created(&opened.ticket);
+			rules::spawn_for_rows(state, opened.ticket.id, &opened.rows);
+			if let Some(user) = &who.user {
+				announce_messages(state, user, &opened.ticket, opened.rows.clone())
+					.await;
+				announce_ticket(state, user, &opened.ticket).await;
 			}
-			announce_messages(state, user, &opened.ticket, opened.rows.clone()).await;
-			announce_ticket(state, user, &opened.ticket).await;
 		}
-		announce_settled(state, user, &settled).await;
 	}
 	Ok(true)
 }
@@ -840,10 +929,10 @@ async fn close_one(
 	let Some(who) = who(&txn, ticket.contact_id).await? else {
 		return Ok(false);
 	};
-	let (closed, orphans) = tickets::close(&txn, ticket, None, "auto_close").await?;
+	let (closed, orphans) =
+		tickets::close(&txn, ticket, None, None, "auto_close").await?;
 	let line = messages::system_line(&txn, cipher, closed.id, copy::CLOSED_LINE).await?;
-	let filled = slots::fill_freed(&txn, Some(cipher), who.contact.id).await?;
-	let enqueued = !orphans.is_empty() || !filled.is_empty();
+	let enqueued = !orphans.is_empty();
 	let context = Context {
 		cipher,
 		settings: &settings.support,
@@ -858,19 +947,14 @@ async fn close_one(
 	let events = state.support_runtime.staff_events();
 	events.settled(&settled);
 	rules::spawn_for_settled(state, &settled);
-	for ticket in &filled {
-		events.ticket_updated(ticket);
-	}
 	if let Some(user) = &who.user {
 		announce_settled(state, user, &settled).await;
-		for ticket in &filled {
-			announce_ticket(state, user, ticket).await;
-		}
 	}
 	let swept = Swept {
 		ticket: closed,
 		lines: vec![line],
-		queued: enqueued
+		queued: enqueued,
+		wake: None
 	};
 	Ok(swept.announce(state, &who).await)
 }
@@ -1001,17 +1085,8 @@ async fn delete_ticket(
 		return Ok(false);
 	};
 	let mut keys = stored_keys(&txn, ticket.id).await?;
-	let builds: Vec<String> = SupportTestBuilds::find()
-		.select_only()
-		.column(support_test_builds::Column::S3Key)
-		.filter(support_test_builds::Column::TicketId.eq(ticket.id))
-		.into_tuple()
-		.all(&txn)
-		.await?;
-	keys.extend(builds);
-	if !delete_objects(state, &keys).await.is_empty() {
-		return Ok(false);
-	}
+	keys.extend(test_builds::unshared_keys(&txn, vec![ticket.id]).await?);
+	queue_purges(&txn, &keys).await?;
 	let messages = message_ids(ticket.id);
 	SupportDeliveries::delete_many()
 		.filter(
@@ -1023,6 +1098,7 @@ async fn delete_ticket(
 		.await?;
 	SupportTickets::delete_by_id(ticket.id).exec(&txn).await?;
 	txn.commit().await?;
+	purge(state, &keys).await?;
 	Ok(false)
 }
 
@@ -1054,19 +1130,14 @@ async fn delete_attachments(
 		return Ok(false);
 	};
 	let keys = stored_keys(&txn, ticket.id).await?;
-	let failed = delete_objects(state, &keys).await;
+	queue_purges(&txn, &keys).await?;
 	let messages = message_ids(ticket.id);
-	let mut deleted = SupportAttachments::delete_many()
-		.filter(support_attachments::Column::MessageId.in_subquery(messages));
-	if !failed.is_empty() {
-		deleted = deleted.filter(
-			Condition::any()
-				.add(support_attachments::Column::S3Key.is_null())
-				.add(support_attachments::Column::S3Key.is_not_in(failed))
-		);
-	}
-	deleted.exec(&txn).await?;
+	SupportAttachments::delete_many()
+		.filter(support_attachments::Column::MessageId.in_subquery(messages))
+		.exec(&txn)
+		.await?;
 	txn.commit().await?;
+	purge(state, &keys).await?;
 	Ok(false)
 }
 
@@ -1153,11 +1224,23 @@ mod tests {
 	use super::{PendingStep, SolveStep, before, pending_step, solve_step};
 	use crate::api::support::{
 		settings::SupportClockSettings,
-		solve_check::{Check, Choice}
+		solve_check::{By, Check, Choice}
 	};
 
 	fn hours_ago(now: DateTime<Utc>, hours: i64) -> DateTime<Utc> {
 		now - TimeDelta::hours(hours)
+	}
+
+	#[test]
+	fn a_solved_check_the_clock_ends_is_never_the_players_own_press() {
+		let check = Check {
+			choice: Choice::Fixed,
+			asked_at: None,
+			started_at: None
+		};
+		for step in [SolveStep::NoTurn, SolveStep::Timeout, SolveStep::HardLimit] {
+			assert_ne!(step.ending(&check).1, By::Player);
+		}
 	}
 
 	#[test]

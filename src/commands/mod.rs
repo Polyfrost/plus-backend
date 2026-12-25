@@ -26,8 +26,8 @@ pub(crate) enum Subcommand {
 	Serve(#[bpaf(external(serve_args))] ServeArgs),
 	#[bpaf(command("provision-paynow"))]
 	ProvisionPaynow(#[bpaf(external(provision_paynow_args))] ProvisionPaynowArgs),
-	/// Re-read every PayNow order to fill in billing, tax and timestamp details
-	/// recorded before they were stored.
+	/// Re-read every PayNow order to fill in billing, tax, timestamp and refund
+	/// details recorded before they were stored.
 	#[bpaf(command("backfill-orders"))]
 	BackfillOrders(#[bpaf(external(backfill_orders_args))] BackfillOrdersArgs),
 	#[bpaf(command("reencrypt"))]
@@ -61,6 +61,8 @@ pub(crate) struct ReencryptArgs {
 	pub(crate) batch_size: u64,
 	#[bpaf(long("check"), switch)]
 	pub(crate) check: bool,
+	#[bpaf(long("seal-plaintext"), switch)]
+	pub(crate) seal_plaintext: bool,
 }
 
 #[derive(Clone, Debug, Bpaf)]
@@ -75,6 +77,19 @@ pub(crate) struct SupportGroupsArgs {
 	pub(crate) out: PathBuf,
 	#[bpaf(long("delete"), switch)]
 	pub(crate) delete: bool,
+	#[bpaf(
+		long("message-encryption-keys"),
+		argument::<String>("KEYS"),
+		map(Secret),
+		fallback_with(secret_or_empty("MESSAGE_ENCRYPTION_KEYS"))
+	)]
+	pub(crate) message_encryption_keys: Secret,
+	#[bpaf(
+		long("message-encryption-key-id"),
+		env("MESSAGE_ENCRYPTION_KEY_ID"),
+		fallback(String::new())
+	)]
+	pub(crate) message_encryption_key_id: String,
 }
 
 #[derive(Clone, Debug, Bpaf)]
@@ -165,6 +180,10 @@ pub(crate) struct ServeArgs {
 		fallback_with(default_bind_addrs)
 	)]
 	pub(crate) bind_addr: Vec<SocketAddr>,
+	/// Where to serve Prometheus metrics (`/metrics`). Off when unset; keep
+	/// it off the public port.
+	#[bpaf(long("metrics-addr"), env("METRICS_ADDR"), argument("ADDR"), optional)]
+	pub(crate) metrics_addr: Option<SocketAddr>,
 	/// The PayNow management API key used to create checkouts and products
 	#[bpaf(
 		long("paynow-api-key"),
@@ -202,6 +221,16 @@ pub(crate) struct ServeArgs {
 		fallback_with(env_required("DATABASE_URL", "--database-url"))
 	)]
 	pub(crate) database_url: String,
+	/// Upper bound on pooled database connections. Keep it at or below
+	/// pgbouncer's `default_pool_size` for this database, or the extra
+	/// connections only queue inside pgbouncer.
+	#[bpaf(
+		long("database-max-connections"),
+		env("DATABASE_MAX_CONNECTIONS"),
+		argument("COUNT"),
+		fallback(30)
+	)]
+	pub(crate) database_max_connections: u32,
 	/// Where to source client IPs from. By default, parsed IPs will simply be
 	/// the connecting remote IP address. However, other options like
 	/// RightmostXForwardedFor can be passed to change this behavior. When set
@@ -226,6 +255,15 @@ pub(crate) struct ServeArgs {
 	/// The public base url assets are served from
 	#[bpaf(long("s3-public-url"), env("S3_PUBLIC_URL"))]
 	pub(crate) s3_public_url: String,
+	/// 32 random bytes in base64 that sign login tokens. Keep it stable across
+	/// restarts, or every client has to log in through Mojang again at once.
+	#[bpaf(
+		long("token-key"),
+		argument::<String>("KEY"),
+		map(Secret),
+		fallback_with(secret_or_empty("TOKEN_KEY"))
+	)]
+	pub(crate) token_key: Secret,
 	/// Secret salt for hashing tracked-link visitors. Falls back to the old
 	/// `ADMIN_PASSWORD` so existing unique-visitor counts carry on.
 	#[bpaf(long("link-hash-salt"), argument("ARG"), fallback_with(link_hash_salt_env))]
@@ -353,6 +391,14 @@ pub(crate) struct ServeArgs {
 	)]
 	pub(crate) message_encryption_key_id: String,
 	#[bpaf(
+		long("allow-plaintext-messages"),
+		env("MESSAGE_ENCRYPTION_ALLOW_PLAINTEXT"),
+		argument::<String>("FLAG"),
+		map(|flag| flag == "1" || flag.eq_ignore_ascii_case("true")),
+		fallback(false)
+	)]
+	pub(crate) allow_plaintext_messages: bool,
+	#[bpaf(
 		long("support-public-url"),
 		env("SUPPORT_PUBLIC_URL"),
 		fallback(String::from("https://plus.polyfrost.org"))
@@ -365,11 +411,11 @@ pub(crate) struct ServeArgs {
 	)]
 	pub(crate) support_microsoft_client_id: String,
 	#[bpaf(
-		long("support-bot-user-ids"),
-		env("SUPPORT_BOT_USER_IDS"),
+		long("support-bot-user-id"),
+		env("SUPPORT_BOT_USER_ID"),
 		fallback(String::new())
 	)]
-	pub(crate) support_bot_user_ids: String,
+	pub(crate) support_bot_user_id: String,
 	#[bpaf(long("github-app-id"), env("GITHUB_APP_ID"), fallback(String::new()))]
 	pub(crate) github_app_id: String,
 	#[bpaf(
@@ -386,6 +432,38 @@ pub(crate) struct ServeArgs {
 		fallback_with(secret_or_empty("GITHUB_WEBHOOK_SECRET"))
 	)]
 	pub(crate) github_webhook_secret: Secret,
+	#[bpaf(
+		long("github-api-url"),
+		env("GITHUB_API_URL"),
+		fallback(String::from("https://api.github.com"))
+	)]
+	pub(crate) github_api_url: String,
+	#[bpaf(
+		long("github-web-url"),
+		env("GITHUB_WEB_URL"),
+		fallback(String::from("https://github.com"))
+	)]
+	pub(crate) github_web_url: String,
+	#[bpaf(
+		long("github-app-client-id"),
+		env("GITHUB_APP_CLIENT_ID"),
+		fallback(String::new())
+	)]
+	pub(crate) github_app_client_id: String,
+	#[bpaf(
+		long("github-app-client-secret"),
+		env("GITHUB_APP_CLIENT_SECRET"),
+		argument::<String>("SECRET"),
+		map(Secret),
+		fallback(Secret::default())
+	)]
+	pub(crate) github_app_client_secret: Secret,
+	#[bpaf(
+		long("issue-tracker-anthropic-url"),
+		env("ISSUE_TRACKER_ANTHROPIC_URL"),
+		fallback(String::from("https://api.anthropic.com"))
+	)]
+	pub(crate) issue_tracker_anthropic_url: String,
 	#[bpaf(
 		long("support-vapid-public-key"),
 		env("SUPPORT_VAPID_PUBLIC_KEY"),

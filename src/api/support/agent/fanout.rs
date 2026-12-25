@@ -26,9 +26,14 @@ use crate::api::{
 	settings::Settings,
 	support::{
 		SupportResult,
-		agent::{handoff::stop_gathering, pacing, turns::lock_ticket},
+		agent::{
+			handoff::{self, Handoff, hand_off, stop_gathering},
+			pacing,
+			turns::{asks_for_person, lock_ticket}
+		},
 		alerts,
 		copy,
+		guardrails::SELF_HARM,
 		history,
 		messages,
 		ownership::{self, Owner},
@@ -41,12 +46,17 @@ const RELEASE_BATCH: u64 = 500;
 
 pub(super) async fn failed_twice(
 	db: &impl ConnectionTrait,
-	ticket_id: Uuid
+	ticket_id: Uuid,
+	since: Option<DateTime<FixedOffset>>
 ) -> Result<bool, DbErr> {
-	let last: Vec<bool> = SupportAgentTurns::find()
+	let mut select = SupportAgentTurns::find()
 		.select_only()
 		.column(support_agent_turns::Column::Failed)
-		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
+		.filter(support_agent_turns::Column::TicketId.eq(ticket_id));
+	if let Some(since) = since {
+		select = select.filter(support_agent_turns::Column::StartedAt.gt(since));
+	}
+	let last: Vec<bool> = select
 		.filter(support_agent_turns::Column::EndedAt.is_not_null())
 		.filter(Expr::cust("NOT (outcome = 'error' AND NOT failed)"))
 		.order_by_desc(support_agent_turns::Column::EndedAt)
@@ -88,7 +98,8 @@ async fn breaker(state: &ApiState) -> SupportResult<()> {
 		.column(support_agent_turns::Column::Failed)
 		.filter(support_agent_turns::Column::EndedAt.is_not_null())
 		.filter(Expr::cust("NOT (outcome = 'error' AND NOT failed)"))
-		.filter(support_agent_turns::Column::ScreeningError.eq(false));
+		.filter(support_agent_turns::Column::ScreeningError.eq(false))
+		.filter(support_agent_turns::Column::SkipBreaker.eq(false));
 	if let Some(since) = enabled_since(db).await? {
 		select = select.filter(support_agent_turns::Column::EndedAt.gt(since));
 	}
@@ -188,6 +199,7 @@ pub(super) async fn release_all(state: &ApiState, reason: &'static str) {
 				mode == AgentMode::Off
 			} else {
 				mode != AgentMode::Send
+					|| settings.support_agent.needs_category(category.as_deref())
 			};
 			if wanted && let Err(error) = release_one(state, id, reason).await {
 				tracing::warn!(%id, %error, "couldn't release an agent ticket");
@@ -210,10 +222,35 @@ async fn release_one(state: &ApiState, id: Uuid, reason: &str) -> SupportResult<
 	if ticket.status == SupportTicketStatus::Closed {
 		return Ok(());
 	}
-	if ticket.assignment == Some(SupportAssignment::Agent) {
-		if mode != AgentMode::Off {
-			return Ok(());
-		}
+	let agent_owned = ticket.assignment == Some(SupportAssignment::Agent);
+	let keeps = if agent_owned {
+		mode != AgentMode::Off
+	} else {
+		ticket.info_gathering_since.is_none()
+			|| (mode == AgentMode::Send
+				&& !settings
+					.support_agent
+					.needs_category(ticket.category.as_deref()))
+	};
+	if keeps {
+		return Ok(());
+	}
+	if asks_for_person(&txn, cipher, &settings.support_agent, &ticket).await?
+		== Some(SELF_HARM)
+	{
+		let outcome = hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
+			reason: SELF_HARM,
+			note: None,
+			run_id: None,
+			turn_id: None,
+			extra: json!({ "by": "backend", "release": reason })
+		})
+		.await?;
+		txn.commit().await?;
+		handoff::after(state, &outcome).await;
+		return Ok(());
+	}
+	if agent_owned {
 		let note =
 			messages::system_note(&txn, cipher, ticket.id, copy::AGENT_RELEASED).await?;
 		let ticket = ownership::set_owner(
@@ -229,9 +266,6 @@ async fn release_one(state: &ApiState, id: Uuid, reason: &str) -> SupportResult<
 		let events = state.support_runtime.staff_events();
 		events.ticket_updated(&ticket);
 		events.message(&ticket, &note);
-		return Ok(());
-	}
-	if ticket.info_gathering_since.is_none() || mode == AgentMode::Send {
 		return Ok(());
 	}
 	let ticket = stop_gathering(&txn, ticket, reason, json!({})).await?;

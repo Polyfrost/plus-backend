@@ -54,7 +54,9 @@ use crate::{
 				pacing
 			},
 			contacts,
+			copy,
 			events,
+			messages,
 			settings::AgentScreening,
 			staff::views::open_json
 		}
@@ -522,6 +524,37 @@ pub(in crate::api) async fn screen(
 	Ok(result)
 }
 
+async fn hide_flagged_subject(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket: support_tickets::Model,
+	flags: &[Flag]
+) -> SupportResult<support_tickets::Model> {
+	let Some(first) = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::Internal.eq(false))
+		.order_by_asc(support_messages::Column::Id)
+		.one(db)
+		.await?
+	else {
+		return Ok(ticket);
+	};
+	let flagged = flags.iter().any(|flag| {
+		flag.item.source == MESSAGE && flag.item.key == first.id.to_string()
+	});
+	if !flagged
+		|| ticket.subject == copy::NEW_TICKET_SUBJECT
+		|| ticket.subject != messages::subject_from(&cipher.decrypt(&first.content)?)
+	{
+		return Ok(ticket);
+	}
+	let mut active: support_tickets::ActiveModel = ticket.into();
+	active.subject = Set(copy::NEW_TICKET_SUBJECT.to_owned());
+	active.updated_at = Set(Utc::now().fixed_offset());
+	Ok(active.update(db).await?)
+}
+
 async fn lock_ticket(
 	db: &impl ConnectionTrait,
 	id: Uuid
@@ -580,7 +613,8 @@ async fn record_flags(
 ) -> SupportResult<bool> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let screening = &settings.support_agent.screening;
+	let agent = &settings.support_agent;
+	let screening = &agent.screening;
 	let now = Utc::now();
 	let txn = state.database.begin().await?;
 	let Some(peek) = SupportTickets::find_by_id(ticket_id).one(&txn).await? else {
@@ -592,6 +626,7 @@ async fn record_flags(
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(false);
 	};
+	let ticket = hide_flagged_subject(&txn, cipher, ticket, &flags).await?;
 	let mut first = None;
 	for flag in &flags {
 		let row = SupportScreenings::find()
@@ -686,7 +721,7 @@ async fn record_flags(
 	let mut outcomes = Vec::new();
 	if let Some(flag) = first {
 		outcomes.push(
-			hand_off(&txn, cipher, ticket.clone(), Handoff {
+			hand_off(&txn, cipher, agent, ticket.clone(), Handoff {
 				reason: SCREENED,
 				note: None,
 				run_id: None,
@@ -718,7 +753,7 @@ async fn record_flags(
 			.await?;
 		for other in others {
 			outcomes.push(
-				hand_off(&txn, cipher, other, Handoff {
+				hand_off(&txn, cipher, agent, other, Handoff {
 					reason: SCREENED,
 					note: None,
 					run_id: None,

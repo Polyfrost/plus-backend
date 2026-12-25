@@ -7,6 +7,7 @@ mod alerts;
 mod attachments;
 mod away;
 mod bridge;
+mod cards;
 mod choices;
 mod contacts;
 mod count_comment;
@@ -33,6 +34,7 @@ mod link;
 mod localized;
 mod logs;
 mod macros;
+mod mclogs;
 mod messages;
 mod outage;
 mod outcomes;
@@ -53,14 +55,15 @@ mod requests;
 mod reviews;
 mod rules;
 mod screening;
-mod slots;
 mod snooze;
 mod solve_check;
 mod staff;
 mod stream;
 mod sweepers;
+mod switcher;
 mod test_builds;
 mod tickets;
+pub(in crate::api) mod tracker;
 mod versions;
 mod wait;
 mod webhooks;
@@ -76,7 +79,7 @@ use sha2::Sha256;
 
 pub(crate) use self::encrypted::COLUMNS as ENCRYPTED_COLUMNS;
 pub(in crate::api) use self::{
-	alerts::spawn_alert_watcher,
+	alerts::{raise_admin_alert, spawn_alert_watcher},
 	attachments::spawn_upload_sweeper,
 	error::{SupportError, SupportResult},
 	feed::spawn_feed_worker,
@@ -95,9 +98,17 @@ pub(in crate::api) use self::{
 		on_connection_opened
 	},
 	releases::spawn_release_checks,
+	staff::privacy::{
+		Deleted as SupportDeleted,
+		Removed as SupportRemoved,
+		Subject as SupportSubject,
+		finish as finish_support_erasure,
+		remove as remove_support_data
+	},
 	stream::{Ack as SupportBridgeAck, ServiceEvent as SupportBridgeEvent},
 	sweepers::spawn_support_sweepers,
 	test_builds::spawn_test_build_sender,
+	tracker::spawn_tracker,
 	wait::spawn_wait_estimator
 };
 use crate::{
@@ -119,7 +130,7 @@ struct RuntimeInner {
 	cipher: Option<MessageCipher>,
 	public_url: String,
 	microsoft_client_id: String,
-	bot_user_ids: [Option<String>; 3],
+	bot_user_id: Option<String>,
 	token_key: Vec<u8>,
 	links: link::LinkSessions,
 	discord_fetch: Client,
@@ -132,7 +143,8 @@ struct RuntimeInner {
 	usage_puller: agent::org_usage::UsagePuller,
 	backend_version: Option<String>,
 	replies: Cache<String, DateTime<Utc>>,
-	notices: Cache<String, ()>
+	notices: Cache<String, ()>,
+	tracker: tracker::TrackerRuntime
 }
 
 impl fmt::Debug for SupportRuntime {
@@ -158,18 +170,9 @@ impl SupportRuntime {
 				"MESSAGE_ENCRYPTION_KEYS is unset, so support tickets are switched off"
 			);
 		}
-		let mut bot_user_ids = [None, None, None];
-		for (slot, id) in args
-			.support_bot_user_ids
-			.split(',')
-			.map(str::trim)
-			.take(3)
-			.enumerate()
-		{
-			if !id.is_empty() {
-				bot_user_ids[slot] = Some(id.to_owned());
-			}
-		}
+		let bot_user_id = Some(args.support_bot_user_id.trim())
+			.filter(|id| !id.is_empty())
+			.map(str::to_owned);
 		let mut mac = Hmac::<Sha256>::new_from_slice(args.link_hash_salt.as_bytes())
 			.expect("hmac accepts keys of any length");
 		mac.update(b"polyfrost-support-tokens");
@@ -179,7 +182,7 @@ impl SupportRuntime {
 				cipher,
 				public_url: args.support_public_url.trim_end_matches('/').to_owned(),
 				microsoft_client_id: args.support_microsoft_client_id.clone(),
-				bot_user_ids,
+				bot_user_id,
 				token_key: mac.finalize().into_bytes().to_vec(),
 				links: link::LinkSessions::new(),
 				discord_fetch: ClientBuilder::new()
@@ -205,7 +208,8 @@ impl SupportRuntime {
 				replies: Cache::builder()
 					.time_to_live(Duration::from_secs(60 * 60))
 					.build(),
-				notices: Cache::builder().time_to_live(NOTICE_TTL).build()
+				notices: Cache::builder().time_to_live(NOTICE_TTL).build(),
+				tracker: tracker::TrackerRuntime::from_args(args)
 			})
 		})
 	}
@@ -220,11 +224,8 @@ impl SupportRuntime {
 		&self.inner.microsoft_client_id
 	}
 
-	pub(in crate::api) fn bot_user_id(&self, slot: i16) -> Option<&str> {
-		usize::try_from(slot - 1)
-			.ok()
-			.and_then(|index| self.inner.bot_user_ids.get(index))
-			.and_then(Option::as_deref)
+	pub(in crate::api) fn bot_user_id(&self) -> Option<&str> {
+		self.inner.bot_user_id.as_deref()
 	}
 
 	pub(in crate::api) fn token_key(&self) -> &[u8] { &self.inner.token_key }
@@ -264,6 +265,8 @@ impl SupportRuntime {
 	}
 
 	pub(in crate::api) fn notices(&self) -> &Cache<String, ()> { &self.inner.notices }
+
+	pub(in crate::api) fn tracker(&self) -> &tracker::TrackerRuntime { &self.inner.tracker }
 }
 
 pub(in crate::api) fn router() -> ApiRouter<ApiState> {
@@ -284,12 +287,14 @@ pub(in crate::api) fn router() -> ApiRouter<ApiState> {
 		.merge(outcomes::router())
 		.merge(known::router())
 		.merge(wait::router())
+		.merge(tracker::router())
 }
 
 pub(in crate::api) fn public_router() -> ApiRouter<ApiState> {
 	link::public_router()
 		.merge(test_builds::public_router())
 		.merge(webhooks::public_router())
+		.merge(tracker::public_router())
 }
 
 pub(in crate::api) use self::link::{

@@ -6,25 +6,31 @@ use std::{
 
 use chrono::{DateTime, FixedOffset, Utc};
 use entities::sea_orm_active_enums::{
-	BodySlot, PartyInviteStatus, PlayerStatus, SessionInviteStatus, SupportRequestStatus,
-	SupportResolution, SupportTicketStatus,
+	BodySlot, MessageDeletedBy, PartyInviteStatus, PlayerStatus, SessionInviteStatus,
+	SupportRequestStatus, SupportResolution, SupportTicketStatus,
 };
 use schemars::{JsonSchema, json_schema};
 use serde::{Deserialize, Serialize, ser::SerializeStruct as _};
 use uuid::Uuid;
 
 use crate::api::{
+	badges::RoleBadge,
+	state::{Activity, ActivityKind, CustomStatus},
 	support::{
 		SupportPacketMessage, SupportPacketNotice, SupportPacketRequest, SupportPacketTestBuild,
 	},
 	v0::bonuses::BonusRef,
 	v0::cosmetics::EmoteInfo,
+	v0::social::SocialSettingsView,
 	v0::websocket::colors::SlotColors,
-	v1::party::{
-		PartyError, Ping, PingReply, PingRequest,
-		models::{
-			HostedJoinResult, MemberState, Party, PartyInvite, PartyLeftReason,
-			PlayDestination, PlayEndReason, PlayReason, PlayResponse,
+	v1::{
+		ProfileSettings,
+		party::{
+			PartyError, Ping, PingReply, PingRequest,
+			models::{
+				HostedJoinResult, MemberState, Party, PartyInvite, PartyLeftReason,
+				PlayDestination, PlayEndReason, PlayReason, PlayResponse,
+			},
 		},
 	},
 };
@@ -49,6 +55,8 @@ pub enum WebsocketError {
 	CustomColorsNotAllowed(i32),
 	#[error("Invalid colours: {0}")]
 	InvalidColors(&'static str),
+	#[error("Invalid height: {0}")]
+	InvalidHeight(&'static str),
 	#[error("Too many players in one request (max {limit})")]
 	TooManyPlayersInRequest { limit: usize },
 	#[error("Invalid party state: {0}")]
@@ -75,6 +83,11 @@ pub enum WebsocketError {
 	SharedEmoteNotFound,
 	#[error("That player is not online")]
 	SharedEmotePartnerOffline,
+	#[error(
+		"You're signed in as this player to look only. Start again with changes \
+		 allowed to do this."
+	)]
+	ImpersonationReadOnly,
 	#[error(transparent)]
 	Party(PartyError),
 }
@@ -104,7 +117,7 @@ impl WebsocketError {
 		"own_session",
 		"host_not_in_party",
 		"host_offline",
-		"blocked",
+		"unavailable",
 		"already_in_session",
 		"already_invited_to_session",
 		"join_request_pending",
@@ -115,6 +128,8 @@ impl WebsocketError {
 		"shared_emote_pending",
 		"shared_emote_not_found",
 		"player_offline",
+		"cant_join_voice",
+		"impersonation_read_only",
 	];
 
 	/// Whether this error describes an internal failure whose message must not
@@ -146,7 +161,8 @@ impl WebsocketError {
 			| Self::InvalidPlayTogether(_)
 			| Self::InvalidEmoteAnchor
 			| Self::InvalidSharedEmote(_)
-			| Self::InvalidColors(_) => Self::ERROR_CODES[2],
+			| Self::InvalidColors(_)
+			| Self::InvalidHeight(_) => Self::ERROR_CODES[2],
 			Self::UnownedCosmetic(_)
 			| Self::UnownedEmote(_)
 			| Self::CustomColorsNotAllowed(_) => Self::ERROR_CODES[3],
@@ -158,6 +174,7 @@ impl WebsocketError {
 			Self::SharedEmotePending => Self::ERROR_CODES[20],
 			Self::SharedEmoteNotFound => Self::ERROR_CODES[21],
 			Self::SharedEmotePartnerOffline => Self::ERROR_CODES[22],
+			Self::ImpersonationReadOnly => Self::ERROR_CODES[24],
 			Self::Party(error) if error.is_internal() => Self::ERROR_CODES[1],
 			Self::Party(error) => error.code(),
 		}
@@ -235,6 +252,13 @@ pub enum ServerBoundPacket {
 		#[serde(default)]
 		request_id: Option<u64>,
 	},
+	/// `height` is in 1/64ths of a block, null going back to the designed height.
+	SetCosmeticHeight {
+		cosmetic_id: i32,
+		height: Option<i16>,
+		#[serde(default)]
+		request_id: Option<u64>,
+	},
 	SetPetPreferences {
 		interactions: PetPlayChoice,
 	},
@@ -253,6 +277,13 @@ pub enum ServerBoundPacket {
 	},
 	SetPartyState {
 		state: MemberState,
+	},
+	SetActivity {
+		kind: Option<ActivityKind>,
+		#[serde(default)]
+		server: Option<String>,
+		#[serde(default)]
+		detail: Option<String>,
 	},
 	StartPlayTogether {
 		destination: PlayDestination,
@@ -453,6 +484,11 @@ pub enum ClientBoundPacket {
 		saved_colors: Option<HashMap<i32, SlotColors>>,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		saved_colors_active: Option<Vec<i32>>,
+		/// Worn cosmetics moved off their designed height, in 1/64ths of a block.
+		heights: HashMap<Uuid, HashMap<i32, i16>>,
+		/// The requester's own heights, worn or not.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		saved_heights: Option<HashMap<i32, i16>>,
 		bonuses: HashMap<Uuid, Vec<BonusRef>>,
 		#[serde(default)]
 		pet_interactions_off: Vec<Uuid>,
@@ -462,6 +498,9 @@ pub enum ClientBoundPacket {
 		/// The subset of subscribed players to render a "uses PolyPlus" indicator for:
 		/// those running PolyPlus in game, plus those appearing offline whether connected or not.
 		badges: Vec<Uuid>,
+		/// The role icon beside each player's name, for those with one.
+		#[serde(default)]
+		role_badges: HashMap<Uuid, RoleBadge>,
 		rejected: Vec<Uuid>,
 		request_id: Option<u64>,
 		server_received_time: i64,
@@ -488,6 +527,17 @@ pub enum ClientBoundPacket {
 		player: Uuid,
 		cosmetic_id: i32,
 		colors: Option<SlotColors>,
+	},
+	/// The height now shared by all of `cosmetic_ids`.
+	PlayerHeightChanged {
+		player: Uuid,
+		cosmetic_ids: Vec<i32>,
+		height: Option<i16>,
+	},
+	CosmeticHeightSaved {
+		request_id: u64,
+		cosmetic_id: i32,
+		height: Option<i16>,
 	},
 	ParticleColorSaved {
 		request_id: u64,
@@ -569,6 +619,13 @@ pub enum ClientBoundPacket {
 	CatalogUpdated {
 		version: i64,
 	},
+	/// The recipient's Premium membership changed: joined, renewed, started
+	/// a trial, or lost it to a refund. Lapsing at `until` is not announced.
+	PremiumUpdated {
+		member: bool,
+		/// When the perks end unless renewed; null when not a member.
+		until: Option<DateTime<Utc>>,
+	},
 	FriendRequestReceived {
 		request_id: i32,
 		sender: Uuid,
@@ -584,13 +641,42 @@ pub enum ClientBoundPacket {
 	FriendRemoved {
 		player: Uuid,
 	},
+	FriendPresenceChanged {
+		player: Uuid,
+		status: PlayerStatus,
+		custom_status: Option<CustomStatus>,
+		activity: Option<Activity>,
+		at: DateTime<Utc>,
+		#[serde(skip_serializing_if = "std::ops::Not::not")]
+		quiet: bool,
+	},
+	FriendSettingsChanged {
+		friend: Uuid,
+		notify_online: bool,
+		best_friend: bool,
+	},
+	SocialSettingsChanged {
+		#[serde(flatten)]
+		settings: SocialSettingsView,
+	},
+	ProfileSettingsChanged {
+		#[serde(flatten)]
+		settings: ProfileSettings,
+	},
+	BlocksChanged {
+		player: Uuid,
+		blocked: bool,
+	},
 	GroupMessageReceived {
 		group_id: i32,
 		message_id: i64,
 		sender: Uuid,
 		content: String,
+		sent_at: DateTime<FixedOffset>,
 		session_invite_id: Option<i32>,
 		session_invite_status: Option<SessionInviteStatus>,
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		sent_by_staff: bool,
 	},
 	GroupMessageEdited {
 		group_id: i32,
@@ -601,10 +687,31 @@ pub enum ClientBoundPacket {
 	GroupMessageDeleted {
 		group_id: i32,
 		message_id: i64,
+		deleted_by: MessageDeletedBy,
 	},
 	GroupRenamed {
 		group_id: i32,
 		name: String,
+	},
+	GroupUnreadChanged {
+		group_id: i32,
+		unread: u64,
+		total: u64,
+		unmuted_total: u64,
+	},
+	GroupOwnerChanged {
+		group_id: i32,
+		owner: Uuid,
+		previous: Option<Uuid>,
+	},
+	GroupMemberLeft {
+		group_id: i32,
+		player: Uuid,
+		removed_by: Option<Uuid>,
+	},
+	GroupMuteChanged {
+		group_id: i32,
+		muted_until: Option<DateTime<FixedOffset>>,
 	},
 	GlobalChatMessageReceived {
 		message_id: i64,
@@ -631,6 +738,9 @@ pub enum ClientBoundPacket {
 	PartyLeft {
 		party_id: Uuid,
 		reason: PartyLeftReason,
+	},
+	PartyVoiceElsewhere {
+		active: bool,
 	},
 	PartyInviteReceived {
 		invite: PartyInvite,
@@ -707,7 +817,6 @@ pub enum ClientBoundPacket {
 		ticket_id: Uuid,
 		status: SupportTicketStatus,
 		resolution: Option<SupportResolution>,
-		slot: Option<i16>,
 		unread: u64,
 		escalated_at: Option<DateTime<FixedOffset>>,
 	},
@@ -765,6 +874,7 @@ impl ServerBoundPacket {
 			| Self::PlayEmote { request_id, .. }
 			| Self::SetParticleColor { request_id, .. }
 			| Self::SetCosmeticColors { request_id, .. }
+			| Self::SetCosmeticHeight { request_id, .. }
 			| Self::SharedEmoteRequest { request_id, .. } => *request_id,
 			_ => None,
 		}
@@ -775,6 +885,7 @@ impl ServerBoundPacket {
 mod tests {
 	use std::collections::{BTreeMap, HashMap};
 
+	use chrono::DateTime;
 	use entities::sea_orm_active_enums::{BodySlot, PlayerStatus};
 	use serde_json::{Value, json};
 	use uuid::Uuid;
@@ -835,11 +946,14 @@ mod tests {
 			colors: HashMap::new(),
 			saved_colors: None,
 			saved_colors_active: None,
+			heights: HashMap::new(),
+			saved_heights: None,
 			bonuses: HashMap::new(),
 			pet_interactions_off: Vec::new(),
 			pet_interactions_friends: HashMap::new(),
 			users: Vec::new(),
 			badges: Vec::new(),
+			role_badges: HashMap::new(),
 			rejected: Vec::new(),
 			request_id: None,
 			server_received_time: 1_700_000_000_100,
@@ -1105,6 +1219,9 @@ mod tests {
 		let saved = parse(r#"{"type":"SetCosmeticColors","cosmetic_id":5,"colors":{"fur":1},"active":false,"request_id":11}"#);
 		assert_eq!(saved.request_id(), Some(11));
 		assert!(matches!(saved, P::SetCosmeticColors { cosmetic_id: 5, ref colors, active: false, .. } if fur(colors) == Some(1)));
+		let height = parse(r#"{"type":"SetCosmeticHeight","cosmetic_id":5,"height":-12,"request_id":13}"#);
+		assert_eq!(height.request_id(), Some(13));
+		assert!(matches!(height, P::SetCosmeticHeight { cosmetic_id: 5, height: Some(-12), .. }));
 		let particle = parse(r#"{"type":"SetParticleColor","color":-48060}"#);
 		assert!(matches!(particle, P::SetParticleColor { color: Some(-48060), request_id: None }));
 		let particle = parse(r#"{"type":"SetParticleColor","color":null,"request_id":12}"#);
@@ -1172,6 +1289,13 @@ mod tests {
 				json!({ "type": "CatalogUpdated", "version": 1_762_790_400_000_i64 }),
 			),
 			(
+				ClientBoundPacket::PremiumUpdated {
+					member: true,
+					until: DateTime::from_timestamp(1_800_000_000, 0),
+				},
+				json!({ "type": "PremiumUpdated", "member": true, "until": "2027-01-15T08:00:00Z" }),
+			),
+			(
 				ClientBoundPacket::PlayerCosmeticEquipped {
 					player: a,
 					slot: BodySlot::EffectA,
@@ -1190,6 +1314,10 @@ mod tests {
 			(
 				ClientBoundPacket::CosmeticColorsSaved { request_id: 11, cosmetic_id: 5, colors: fur(), active: false },
 				json!({ "type": "CosmeticColorsSaved", "request_id": 11, "cosmetic_id": 5, "colors": { "fur": 0x12_3456 }, "active": false }),
+			),
+			(
+				ClientBoundPacket::PlayerHeightChanged { player: a, cosmetic_ids: vec![7, 8], height: Some(-4) },
+				json!({ "type": "PlayerHeightChanged", "player": a_s, "cosmetic_ids": [7, 8], "height": -4 }),
 			),
 			(
 				ClientBoundPacket::ParticleColorSaved { request_id: 12, color: None },
@@ -1282,6 +1410,7 @@ mod tests {
 	fn new_errors_have_known_codes() {
 		for (error, code) in [
 			(WebsocketError::InvalidColors("x"), "bad_request"),
+			(WebsocketError::InvalidHeight("x"), "bad_request"),
 			(WebsocketError::CustomColorsNotAllowed(1), "not_owned"),
 			(WebsocketError::InvalidEmoteAnchor, "bad_request"),
 			(WebsocketError::SharedEmotePending, "shared_emote_pending"),

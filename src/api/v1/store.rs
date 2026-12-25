@@ -18,9 +18,9 @@ use entities::{
 	asset,
 	asset_color_slot,
 	cosmetic_allowed_slot,
+	discount_redemption,
 	ownership_grant,
 	prelude::*,
-	product_settings,
 	sea_orm_active_enums::*,
 	transaction,
 	transaction_line,
@@ -46,7 +46,7 @@ use crate::{
 		ApiState,
 		permissions::{Require, RequireAny, perm},
 		v0::{
-			cosmetics::CachedAssetInfo,
+			cosmetics::{CachedAssetInfo, HeightRange},
 			players::lookup::resolve_username,
 			websocket::colors::allowed_slots
 		}
@@ -139,9 +139,12 @@ struct CatalogCosmetic {
 	variant_key: Option<String>,
 	/// The account whose linking grants this cosmetic for free.
 	unlock_link: Option<LinkProvider>,
+	/// Linking any account grants this cosmetic for free.
+	unlock_any_link: bool,
 	asset_id: Option<i32>,
 	slots: Vec<BodySlot>,
-	color_slots: Vec<CatalogColorSlot>
+	color_slots: Vec<CatalogColorSlot>,
+	height_range: Option<HeightRange>
 }
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
@@ -161,7 +164,8 @@ struct CatalogGroup {
 	id: i32,
 	name: String,
 	r#type: CosmeticType,
-	enabled: bool
+	enabled: bool,
+	height_range: Option<HeightRange>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -175,8 +179,6 @@ struct CatalogBundle {
 	base_price: Option<f32>,
 	cover_url: Option<String>,
 	cosmetic_ids: Vec<i32>,
-	/// Set on subscription plans: the billing interval.
-	subscription_months: Option<i32>,
 	created_at: String
 }
 
@@ -189,14 +191,6 @@ async fn catalog(
 	let cosmetics = Cosmetic::find().all(db).await?;
 	let groups = CosmeticGroup::find().all(db).await?;
 	let bundles = Bundles::find().all(db).await?;
-	let mut plans: HashMap<i32, i32> = ProductSettings::find()
-		.filter(product_settings::Column::BundleId.is_not_null())
-		.filter(product_settings::Column::SubscriptionMonths.is_not_null())
-		.all(db)
-		.await?
-		.into_iter()
-		.filter_map(|row| Some((row.bundle_id?, row.subscription_months?)))
-		.collect();
 
 	let asset_ids = cosmetics
 		.iter()
@@ -268,8 +262,10 @@ async fn catalog(
 						.and_then(|id| declared.get(&id).cloned())
 						.unwrap_or_default()
 				),
+				height_range: HeightRange::of(c.height_min, c.height_max),
 				variant_key: c.variant_key,
 				unlock_link: c.unlock_link,
+				unlock_any_link: c.unlock_any_link,
 				asset_id: c.asset_id,
 				id: c.id,
 				name: c.name,
@@ -293,7 +289,8 @@ async fn catalog(
 				id: g.id,
 				name: g.name,
 				r#type: g.r#type,
-				enabled: g.enabled
+				enabled: g.enabled,
+				height_range: HeightRange::of(g.height_min, g.height_max)
 			})
 			.collect(),
 		bundles: bundles
@@ -301,7 +298,6 @@ async fn catalog(
 			.map(|b| CatalogBundle {
 				cover_url: url(b.asset_id),
 				cosmetic_ids: contents.remove(&b.id).unwrap_or_default(),
-				subscription_months: plans.remove(&b.id),
 				id: b.id,
 				name: b.name,
 				description: b.description,
@@ -433,7 +429,17 @@ struct Order {
 	referral_code: Option<String>,
 	ordered_at: Option<String>,
 	completed_at: Option<String>,
-	lines: Vec<OrderLine>
+	lines: Vec<OrderLine>,
+	/// Every sale and coupon redeemed on it.
+	discounts: Vec<OrderDiscount>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct OrderDiscount {
+	id: i32,
+	name: String,
+	/// Null for a sale.
+	code: Option<String>
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -548,6 +554,24 @@ async fn orders(
 			.filter_map(|grant| Some((grant.transaction_id?, grant.cosmetic_id)))
 	);
 
+	let mut discounts = group(
+		DiscountRedemption::find()
+			.filter(discount_redemption::Column::TransactionId.is_in(rows.iter().map(|t| t.id)))
+			.find_also_related(Discount)
+			.order_by_asc(discount_redemption::Column::Id)
+			.all(db)
+			.await?
+			.into_iter()
+			.filter_map(|(redemption, discount)| {
+				let discount = discount?;
+				Some((redemption.transaction_id?, OrderDiscount {
+					id: discount.id,
+					name: discount.name,
+					code: discount.code
+				}))
+			})
+	);
+
 	let user_ids = rows
 		.iter()
 		.flat_map(|t| [Some(t.player_id), t.buyer])
@@ -591,6 +615,7 @@ async fn orders(
 					})
 					.collect()
 			},
+			discounts: discounts.remove(&t.id).unwrap_or_default(),
 			id: t.id,
 			provider: t.provider,
 			provider_transaction_id: t.provider_transaction_id,
@@ -695,9 +720,11 @@ mod tests {
 			created_at: "2026-11-25T12:00:00+00:00".to_owned(),
 			variant_key: Some("rainbow".to_owned()),
 			unlock_link: None,
+			unlock_any_link: false,
 			asset_id: Some(40),
 			slots: vec![BodySlot::Nameplate],
-			color_slots: color_slots(&CosmeticType::Nameplate, vec!["ink".to_owned()])
+			color_slots: color_slots(&CosmeticType::Nameplate, vec!["ink".to_owned()]),
+			height_range: None
 		};
 		let body = serde_json::to_value(row).unwrap();
 		assert_eq!((&body["variant_key"], &body["asset_id"], &body["enabled"]), (&json!("rainbow"), &json!(40), &json!(false)));

@@ -1,5 +1,5 @@
 use std::{
-	collections::HashSet,
+	collections::{HashMap, HashSet},
 	sync::{LazyLock, RwLock}
 };
 
@@ -8,6 +8,7 @@ use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
 		SupportAttachmentKind,
+		SupportAttachmentStorage,
 		SupportAuthorKind,
 		SupportChannel,
 		SupportRequestKind,
@@ -17,12 +18,9 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_attachments,
-	support_contacts,
-	support_deliveries,
 	support_messages,
 	support_requests,
-	support_tickets,
-	user
+	support_tickets
 };
 use schemars::JsonSchema;
 use sea_orm::{
@@ -30,31 +28,57 @@ use sea_orm::{
 	ConnectionTrait,
 	DbErr,
 	EntityTrait,
-	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
-	QuerySelect,
-	QueryTrait
+	QuerySelect
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
-	support::{player::SupportClient, tickets},
+	support::player::SupportClient,
 	v0::{
 		account::{ClientKind, TokenAccess},
-		websocket::structs::ClientBoundPacket
+		websocket::{send_to_impersonations, structs::ClientBoundPacket}
 	}
 };
 
-static LAUNCHERS: LazyLock<RwLock<HashSet<Uuid>>> =
-	LazyLock::new(|| RwLock::new(HashSet::new()));
+static LAUNCHERS: LazyLock<RwLock<HashMap<Uuid, HashSet<Uuid>>>> =
+	LazyLock::new(|| RwLock::new(HashMap::new()));
 
-fn is_launcher(connection_id: &Uuid) -> bool {
+fn has_launcher(owner: &Uuid) -> bool {
 	LAUNCHERS
 		.read()
-		.is_ok_and(|launchers| launchers.contains(connection_id))
+		.is_ok_and(|launchers| launchers.contains_key(owner))
+}
+
+fn is_launcher(owner: &Uuid, connection_id: &Uuid) -> bool {
+	LAUNCHERS.read().is_ok_and(|launchers| {
+		launchers
+			.get(owner)
+			.is_some_and(|owned| owned.contains(connection_id))
+	})
+}
+
+fn add_launcher(owner: Uuid, connection_id: Uuid) {
+	if let Ok(mut launchers) = LAUNCHERS.write() {
+		launchers.entry(owner).or_default().insert(connection_id);
+	}
+}
+
+fn remove_launcher(owner: &Uuid, connection_id: &Uuid) {
+	if !is_launcher(owner, connection_id) {
+		return;
+	}
+	if let Ok(mut launchers) = LAUNCHERS.write()
+		&& let Some(owned) = launchers.get_mut(owner)
+	{
+		owned.remove(connection_id);
+		if owned.is_empty() {
+			launchers.remove(owner);
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,18 +94,25 @@ pub struct PlayerAttachment {
 	pub file_name: String,
 	pub content_type: String,
 	pub size_bytes: i64,
-	pub gone: bool
+	pub gone: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub url: Option<String>
 }
 
 impl From<&support_attachments::Model> for PlayerAttachment {
 	fn from(value: &support_attachments::Model) -> Self {
+		let viewable = value.gone_at.is_none()
+			&& value.storage == SupportAttachmentStorage::Stored
+			&& value.s3_key.is_some()
+			&& value.content_type.starts_with("image/");
 		Self {
 			id: value.id,
 			kind: value.kind,
 			file_name: value.file_name.clone(),
 			content_type: value.content_type.clone(),
 			size_bytes: value.size_bytes,
-			gone: value.gone_at.is_some()
+			gone: value.gone_at.is_some(),
+			url: viewable.then(|| format!("/v1/support/attachments/{}/content", value.id))
 		}
 	}
 }
@@ -111,6 +142,7 @@ pub struct SupportPacketMessage {
 	pub merged_into_id: Option<Uuid>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub article: Option<PlayerArticle>,
+	pub offers_fix: bool,
 	pub created_at: DateTime<FixedOffset>
 }
 
@@ -191,7 +223,6 @@ pub(super) fn ticket_updated(
 		ticket_id: ticket.id,
 		status: ticket.status,
 		resolution: ticket.resolution,
-		slot: ticket.slot,
 		unread,
 		escalated_at: ticket.escalated_at
 	}
@@ -220,6 +251,9 @@ async fn send(
 	target: Target,
 	mut make: impl FnMut() -> ClientBoundPacket
 ) -> bool {
+	if target == Target::Client(SupportClient::Launcher) && !has_launcher(&owner) {
+		return false;
+	}
 	let connection_ids = state
 		.realtime
 		.connections_by_owner
@@ -237,11 +271,16 @@ async fn send(
 		let wanted = match target {
 			Target::Any => true,
 			Target::Client(SupportClient::Game) => connection.kind == ClientKind::Game,
-			Target::Client(SupportClient::Launcher) => is_launcher(&connection_id)
+			Target::Client(SupportClient::Launcher) =>
+				is_launcher(&owner, &connection_id),
 		};
 		if wanted && connection.access == TokenAccess::Player {
 			delivered |= connection.tx.send(make()).is_ok();
 		}
+	}
+	drop(connections);
+	if target == Target::Any {
+		send_to_impersonations(&state.realtime, owner, make).await;
 	}
 	delivered
 }
@@ -259,7 +298,8 @@ pub(super) async fn client_connected(state: &ApiState, owner: Uuid) -> bool {
 	connection_ids.iter().any(|connection_id| {
 		connections.get(connection_id).is_some_and(|connection| {
 			connection.access == TokenAccess::Player
-				&& (connection.kind == ClientKind::Game || is_launcher(connection_id))
+				&& (connection.kind == ClientKind::Game
+					|| is_launcher(&owner, connection_id))
 		})
 	})
 }
@@ -302,11 +342,8 @@ pub(in crate::api) async fn on_connection_opened(
 	if opened.access != TokenAccess::Player {
 		return;
 	}
-	let launcher = opened.declared_launcher && opened.kind == ClientKind::Other;
-	if launcher {
-		if let Ok(mut launchers) = LAUNCHERS.write() {
-			launchers.insert(opened.connection_id);
-		}
+	if opened.declared_launcher && opened.kind == ClientKind::Other {
+		add_launcher(owner, opened.connection_id);
 		let connected = state.realtime.in_game(&owner).await;
 		to_client(state, owner, SupportClient::Launcher, || {
 			ClientBoundPacket::SupportGameConnected { connected }
@@ -318,15 +355,6 @@ pub(in crate::api) async fn on_connection_opened(
 		})
 		.await;
 	}
-	if !launcher && opened.kind != ClientKind::Game {
-		return;
-	}
-	let state = state.clone();
-	tokio::spawn(async move {
-		if let Err(error) = start_pending_clocks(&state, owner).await {
-			tracing::warn!(error = %error, "couldn't start support reply clocks");
-		}
-	});
 }
 
 pub(in crate::api) async fn on_connection_closed(
@@ -335,10 +363,8 @@ pub(in crate::api) async fn on_connection_closed(
 	owner: Uuid,
 	game_ended: bool
 ) {
-	if let Ok(mut launchers) = LAUNCHERS.write() {
-		launchers.remove(&connection_id);
-	}
-	if game_ended && !state.realtime.in_game(&owner).await {
+	remove_launcher(&owner, &connection_id);
+	if game_ended && has_launcher(&owner) && !state.realtime.in_game(&owner).await {
 		to_client(state, owner, SupportClient::Launcher, || {
 			ClientBoundPacket::SupportGameConnected { connected: false }
 		})
@@ -367,30 +393,24 @@ pub(super) async fn latest_reply_id(
 		.await
 }
 
-async fn start_pending_clocks(state: &ApiState, owner: Uuid) -> Result<(), DbErr> {
-	let contacts = SupportContacts::find()
-		.select_only()
-		.column(support_contacts::Column::Id)
-		.inner_join(User)
-		.filter(user::Column::MinecraftUuid.eq(owner))
-		.into_query();
-	let pending = SupportTickets::find()
-		.filter(support_tickets::Column::ContactId.in_subquery(contacts))
-		.filter(support_tickets::Column::Status.eq(SupportTicketStatus::Pending))
-		.filter(support_tickets::Column::PendingSince.is_null())
-		.all(&state.database)
-		.await?;
-	for ticket in pending {
-		let Some(reply_id) = latest_reply_id(&state.database, ticket.id).await? else {
-			continue;
-		};
-		let on_discord = SupportDeliveries::find()
-			.filter(support_deliveries::Column::MessageId.eq(reply_id))
-			.count(&state.database)
-			.await? > 0;
-		if !on_discord {
-			tickets::start_pending_clock(&state.database, &ticket).await?;
-		}
+#[cfg(test)]
+mod tests {
+	use uuid::Uuid;
+
+	use super::{add_launcher, has_launcher, is_launcher, remove_launcher};
+
+	#[test]
+	fn an_owner_has_a_launcher_until_the_last_one_closes() {
+		let [owner, other, first, second] = [(); 4].map(|()| Uuid::now_v7());
+		add_launcher(owner, first);
+		add_launcher(owner, second);
+		assert!(is_launcher(&owner, &first));
+		assert!(!is_launcher(&other, &first));
+		remove_launcher(&owner, &first);
+		remove_launcher(&owner, &first);
+		assert!(!is_launcher(&owner, &first));
+		assert!(has_launcher(&owner));
+		remove_launcher(&owner, &second);
+		assert!(!has_launcher(&owner));
 	}
-	Ok(())
 }

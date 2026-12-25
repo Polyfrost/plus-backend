@@ -59,6 +59,7 @@ impl IntoResponse for SettingsError {
 pub(super) enum Kind {
 	Cosmetics,
 	Bundles,
+	Plans,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -94,10 +95,6 @@ struct SettingsBody {
 	/// it again extends it; a permanent copy is never affected.
 	#[serde(default)]
 	expires_after_days: Option<i32>,
-	/// Bundles only: sold as a subscription billing every this many months,
-	/// never discounted.
-	#[serde(default)]
-	subscription_months: Option<i32>,
 }
 
 fn enabled() -> bool {
@@ -224,12 +221,13 @@ async fn replace(
 		.filter(key.settings_filter())
 		.one(&txn)
 		.await?;
-	let (cosmetic_id, cosmetic_group_id, bundle_id) = key.columns();
+	let (cosmetic_id, cosmetic_group_id, bundle_id, plan_id) = key.columns();
 	let active = entities::product_settings::ActiveModel {
 		id: existing.map_or(ActiveValue::NotSet, |row| ActiveValue::Unchanged(row.id)),
 		cosmetic_id: Set(cosmetic_id),
 		cosmetic_group_id: Set(cosmetic_group_id),
 		bundle_id: Set(bundle_id),
+		plan_id: Set(plan_id),
 		available_from: Set(body.available_from),
 		available_until: Set(body.available_until),
 		stock_limit: Set(body.stock_limit),
@@ -240,7 +238,6 @@ async fn replace(
 		for_sale: Set(body.for_sale),
 		requires_all: Set(body.requires_all),
 		expires_after_days: Set(body.expires_after_days),
-		subscription_months: Set(body.subscription_months),
 	};
 	let model = active.save(&txn).await?.try_into_model()?;
 
@@ -287,6 +284,10 @@ pub(super) async fn key_of(
 			.one(&state.database)
 			.await?
 			.map(|bundle| Key::from(&bundle)),
+		Kind::Plans => SubscriptionPlan::find_by_id(id)
+			.one(&state.database)
+			.await?
+			.map(|plan| Key::from(&plan)),
 	}
 	.ok_or(SettingsError::NotFound)
 }
@@ -308,7 +309,6 @@ async fn validate(
 		body.customer_limit,
 		body.customer_limit_days,
 		body.expires_after_days,
-		body.subscription_months,
 	]
 		.into_iter()
 		.flatten()
@@ -341,9 +341,8 @@ async fn validate(
 
 /// What a subscription plan cannot also be.
 fn subscription_conflict(key: Key, body: &SettingsBody) -> Option<&'static str> {
-	body.subscription_months?;
-	if !matches!(key, Key::Bundle(_)) {
-		Some("Only a bundle can be a subscription")
+	if !matches!(key, Key::Plan(_)) {
+		None
 	} else if body.expires_after_days.is_some() {
 		Some("A subscription cannot also be a rental")
 	} else if !body.gifting_disabled {
@@ -362,20 +361,20 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn a_subscription_is_a_bundle_and_nothing_else() {
+	fn a_plan_is_sold_only_as_a_subscription() {
 		let conflict = |key, body| {
 			subscription_conflict(key, &from_value(body).expect("valid settings body"))
 		};
-		let plan = json!({ "subscription_months": 1, "gifting_disabled": true });
-		assert_eq!(conflict(Key::Bundle(1), plan.clone()), None);
-		assert!(conflict(Key::Cosmetic(1), plan).is_some());
+		let plan = json!({ "gifting_disabled": true });
+		assert_eq!(conflict(Key::Plan(1), plan), None);
+		assert_eq!(conflict(Key::Bundle(1), json!({ "stock_limit": 10 })), None);
 		for body in [
-			json!({ "subscription_months": 1, "gifting_disabled": true, "expires_after_days": 30 }),
-			json!({ "subscription_months": 1 }),
-			json!({ "subscription_months": 1, "gifting_disabled": true, "stock_limit": 10 }),
-			json!({ "subscription_months": 1, "gifting_disabled": true, "customer_limit": 1 }),
+			json!({ "gifting_disabled": true, "expires_after_days": 30 }),
+			json!({}),
+			json!({ "gifting_disabled": true, "stock_limit": 10 }),
+			json!({ "gifting_disabled": true, "customer_limit": 1 }),
 		] {
-			assert!(conflict(Key::Bundle(1), body).is_some());
+			assert!(conflict(Key::Plan(1), body).is_some());
 		}
 	}
 }

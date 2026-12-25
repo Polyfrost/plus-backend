@@ -14,6 +14,8 @@ pub struct Model {
 	pub enabled: bool,
 	pub created_at: DateTimeWithTimeZone,
 	pub updated_at: DateTimeWithTimeZone,
+	pub height_min: Option<i16>,
+	pub height_max: Option<i16>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

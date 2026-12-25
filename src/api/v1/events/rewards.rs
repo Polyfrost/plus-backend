@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration as StdDuration};
 
 use chrono::{Duration, Utc};
 use entities::{
@@ -11,6 +11,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::{sync::Semaphore, time::timeout};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -35,11 +36,15 @@ use crate::{
 /// so this alone is what keeps a code secret.
 const RANDOM_LENGTH: usize = 10;
 const MAX_PREFIX_LENGTH: usize = 12;
+/// Each push holds a pooled connection for as long as PayNow takes to answer.
+static COUPON_PUSHES: Semaphore = Semaphore::const_new(4);
+/// A player gets their code after this even if its push is still queued.
+const PUSH_WAIT: StdDuration = StdDuration::from_secs(5);
 
 /// What claiming a slot hands out. New kinds of reward are new variants.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum Reward {
+pub(in crate::api::v1) enum Reward {
 	/// Owned for good. A grouped cosmetic grants its whole group.
 	Cosmetic { cosmetic_id: i32 },
 	/// A single-use coupon generated for each player who claims it.
@@ -57,7 +62,7 @@ pub(super) enum Reward {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub(super) struct CouponReward {
+pub(in crate::api::v1) struct CouponReward {
 	/// Shown to the player and on the coupon list.
 	name: String,
 	/// Start of every generated code, e.g. `XMAS` for `XMAS-7KQ2M9TA`.
@@ -87,7 +92,7 @@ pub(super) struct CouponReward {
 /// What a player received from a claim, kept so they can see it again.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum Granted {
+pub(in crate::api::v1) enum Granted {
 	/// The whole group when the cosmetic belongs to one, emotes listed apart.
 	Cosmetic {
 		cosmetic_ids: Vec<i32>,
@@ -131,7 +136,7 @@ impl CouponReward {
 	}
 }
 
-pub(super) async fn validate(
+pub(in crate::api::v1) async fn validate(
 	db: &impl ConnectionTrait,
 	rewards: impl IntoIterator<Item = &Reward>,
 ) -> Result<(), EventError> {
@@ -177,7 +182,7 @@ pub(super) async fn validate(
 }
 
 /// Hands `reward` to `player` inside `txn`. Call [`deliver`] once it commits.
-pub(super) async fn grant(
+pub(in crate::api::v1) async fn grant(
 	txn: &DatabaseTransaction,
 	player: &user::Model,
 	reward: &Reward,
@@ -231,7 +236,7 @@ pub(super) async fn grant(
 
 /// What has to happen outside the database once a grant commits. Failures are
 /// logged rather than returned: the claim already stands.
-pub(super) async fn deliver(
+pub(in crate::api::v1) async fn deliver(
 	state: &ApiState,
 	player_uuid: Uuid,
 	reward: &Reward,
@@ -248,8 +253,15 @@ pub(super) async fn deliver(
 			notify(state, player_uuid, cosmetic_ids, emote_ids, false).await;
 		}
 		(Reward::Coupon(_), Granted::Coupon { discount_id, .. }) => {
-			if let Err(error) = push_coupon(state, *discount_id).await {
-				warn!(%error, discount_id, "event coupon not mirrored to PayNow");
+			// Spawned so neither a dropped request nor a long queue loses the push.
+			let (state, discount_id) = (state.clone(), *discount_id);
+			let push = tokio::spawn(async move {
+				if let Err(error) = push_coupon(&state, discount_id).await {
+					warn!(%error, discount_id, "event coupon not mirrored to PayNow");
+				}
+			});
+			if let Ok(Err(error)) = timeout(PUSH_WAIT, push).await {
+				warn!(%error, discount_id, "event coupon push did not finish");
 			}
 		}
 		_ => {}
@@ -257,6 +269,7 @@ pub(super) async fn deliver(
 }
 
 pub(super) async fn push_coupon(state: &ApiState, discount_id: i32) -> Result<(), SyncError> {
+	let _permit = COUPON_PUSHES.acquire().await;
 	push_locked(&state.database, &state.paynow.client, discount_id, None).await?;
 	Ok(())
 }

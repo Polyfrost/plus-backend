@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entities::{
 	bundles, cosmetic, prelude::*, product_requirement, product_settings,
-	sea_orm_active_enums::TransactionStatus, transaction, transaction_line,
+	sea_orm_active_enums::TransactionStatus, subscription_plan, transaction,
+	transaction_line,
 };
 use schemars::JsonSchema;
 use sea_orm::{
@@ -24,6 +25,8 @@ pub(crate) enum Key {
 	Cosmetic(i32),
 	Group(i32),
 	Bundle(i32),
+	/// A Premium subscription plan.
+	Plan(i32),
 }
 
 impl Key {
@@ -39,14 +42,16 @@ impl Key {
 			.map(Self::Cosmetic)
 			.or(row.cosmetic_group_id.map(Self::Group))
 			.or(row.bundle_id.map(Self::Bundle))
+			.or(row.plan_id.map(Self::Plan))
 	}
 
-	/// As `(cosmetic_id, cosmetic_group_id, bundle_id)`.
-	pub(crate) fn columns(self) -> (Option<i32>, Option<i32>, Option<i32>) {
+	/// As `(cosmetic_id, cosmetic_group_id, bundle_id, plan_id)`.
+	pub(crate) fn columns(self) -> (Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
 		match self {
-			Self::Cosmetic(id) => (Some(id), None, None),
-			Self::Group(id) => (None, Some(id), None),
-			Self::Bundle(id) => (None, None, Some(id)),
+			Self::Cosmetic(id) => (Some(id), None, None, None),
+			Self::Group(id) => (None, Some(id), None, None),
+			Self::Bundle(id) => (None, None, Some(id), None),
+			Self::Plan(id) => (None, None, None, Some(id)),
 		}
 	}
 
@@ -55,6 +60,7 @@ impl Key {
 			.map(Self::Cosmetic)
 			.or(line.cosmetic_group_id.map(Self::Group))
 			.or(line.bundle_id.map(Self::Bundle))
+			.or(line.plan_id.map(Self::Plan))
 	}
 
 	pub(crate) fn settings_filter(self) -> Condition {
@@ -62,6 +68,7 @@ impl Key {
 			Self::Cosmetic(id) => product_settings::Column::CosmeticId.eq(id),
 			Self::Group(id) => product_settings::Column::CosmeticGroupId.eq(id),
 			Self::Bundle(id) => product_settings::Column::BundleId.eq(id),
+			Self::Plan(id) => product_settings::Column::PlanId.eq(id),
 		})
 	}
 
@@ -70,6 +77,7 @@ impl Key {
 			Self::Cosmetic(id) => transaction_line::Column::CosmeticId.eq(id),
 			Self::Group(id) => transaction_line::Column::CosmeticGroupId.eq(id),
 			Self::Bundle(id) => transaction_line::Column::BundleId.eq(id),
+			Self::Plan(id) => transaction_line::Column::PlanId.eq(id),
 		})
 	}
 
@@ -91,6 +99,10 @@ impl Key {
 				.await?
 				.and_then(|row| row.store_product_id),
 			Self::Bundle(id) => Bundles::find_by_id(id)
+				.one(db)
+				.await?
+				.and_then(|row| row.store_product_id),
+			Self::Plan(id) => SubscriptionPlan::find_by_id(id)
 				.one(db)
 				.await?
 				.and_then(|row| row.store_product_id),
@@ -134,6 +146,17 @@ pub(crate) async fn clear_listing(
 				.exec(txn)
 				.await?;
 		}
+		Key::Plan(id) => {
+			SubscriptionPlan::update_many()
+				.col_expr(
+					subscription_plan::Column::StoreProductId,
+					Expr::cust("NULL"),
+				)
+				.col_expr(subscription_plan::Column::BasePrice, Expr::cust("NULL"))
+				.filter(subscription_plan::Column::Id.eq(id))
+				.exec(txn)
+				.await?;
+		}
 	}
 
 	// Its purchase requirements cascade with it.
@@ -148,6 +171,12 @@ pub(crate) async fn clear_listing(
 impl From<&bundles::Model> for Key {
 	fn from(bundle: &bundles::Model) -> Self {
 		Self::Bundle(bundle.id)
+	}
+}
+
+impl From<&subscription_plan::Model> for Key {
+	fn from(plan: &subscription_plan::Model) -> Self {
+		Self::Plan(plan.id)
 	}
 }
 
@@ -222,6 +251,7 @@ struct SoldCount {
 	cosmetic_id: Option<i32>,
 	cosmetic_group_id: Option<i32>,
 	bundle_id: Option<i32>,
+	plan_id: Option<i32>,
 	sold: i64,
 }
 
@@ -244,6 +274,7 @@ pub(crate) async fn sold(
 		.column(transaction_line::Column::CosmeticId)
 		.column(transaction_line::Column::CosmeticGroupId)
 		.column(transaction_line::Column::BundleId)
+		.column(transaction_line::Column::PlanId)
 		.column_as(transaction_line::Column::Id.count(), "sold")
 		.filter(transaction_line::Column::Status.eq(TransactionStatus::Completed))
 		.filter(
@@ -254,6 +285,7 @@ pub(crate) async fn sold(
 		.group_by(transaction_line::Column::CosmeticId)
 		.group_by(transaction_line::Column::CosmeticGroupId)
 		.group_by(transaction_line::Column::BundleId)
+		.group_by(transaction_line::Column::PlanId)
 		.into_model::<SoldCount>()
 		.all(db)
 		.await?
@@ -316,8 +348,6 @@ pub struct SettingsInfo {
 	pub requires_all: bool,
 	/// A rental: owned for this many days from purchase.
 	pub expires_after_days: Option<i32>,
-	/// Sold only as a subscription billing every this many months.
-	pub subscription_months: Option<i32>,
 }
 
 pub(crate) async fn infos(
@@ -346,7 +376,6 @@ pub(crate) async fn infos(
 				requires: settings.requirements,
 				requires_all: model.requires_all,
 				expires_after_days: model.expires_after_days,
-				subscription_months: model.subscription_months,
 			};
 			(key, info)
 		})
@@ -367,22 +396,16 @@ pub(crate) async fn push(
 	} else {
 		(None, Some(Utc::now().fixed_offset()))
 	};
-	let months = settings.subscription_months;
 	client
-		.update_product(
-			product_id,
-			&UpsertProduct {
-				enabled_at: Some(enabled_at.map(timestamp)),
-				enabled_until: Some(enabled_until.map(timestamp)),
-				is_gifting_disabled: Some(settings.gifting_disabled || months.is_some()),
-				is_coupons_disabled: Some(settings.coupons_disabled),
-				allow_one_time_purchase: Some(months.is_none()),
-				allow_subscription: Some(months.is_some()),
-				subscription_interval_value: months,
-				subscription_interval_scale: months.map(|_| "month"),
-				..Default::default()
-			},
-		)
+		.update_product(product_id, &UpsertProduct {
+			enabled_at: Some(enabled_at.map(timestamp)),
+			enabled_until: Some(enabled_until.map(timestamp)),
+			is_gifting_disabled: Some(
+				settings.gifting_disabled || settings.plan_id.is_some(),
+			),
+			is_coupons_disabled: Some(settings.coupons_disabled),
+			..Default::default()
+		})
 		.await
 }
 
@@ -407,7 +430,7 @@ mod tests {
 				for_sale: true,
 				requires_all,
 				expires_after_days: None,
-				subscription_months: None,
+				plan_id: None,
 			},
 			requirements,
 		}

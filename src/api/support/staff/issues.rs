@@ -20,7 +20,7 @@ use entities::{
 	support_tickets,
 	user
 };
-use regex::Regex;
+use regex::{Captures, Regex};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait,
@@ -45,9 +45,10 @@ use crate::{
 		support::{
 			SupportError,
 			contacts,
+			copy,
 			discord,
 			events,
-			github::CreatedIssue,
+			github::{CreatedIssue, GitHubError},
 			issue_sync::{self, FILING_WINDOW, GITHUB_ERROR},
 			messages,
 			player::{announce_messages, announce_ticket},
@@ -55,6 +56,7 @@ use crate::{
 			staff::{
 				TicketPath,
 				access::{ManageGate, Need, StaffGate, SupportStaff},
+				public_name,
 				tickets::solved_lines
 			},
 			tickets
@@ -254,18 +256,20 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			"Renders the issue body from the template fields, checks every field for \
 			 personal data, files it through the GitHub app with the `support` label \
 			 and the repo's own bug label (`bug` when it has none), and links the \
-			 ticket to the new `support_issues` row. Once \
-			 filed, an unsolved ticket resolves as `bug_filed` and the player is told \
-			 on Discord and in game. `repo` must be on `support.github_repos`. `422 \
-			 personal_data` names the field to fix. `409 issue_filing` while another \
-			 filing for the same ticket is still running. `503 github_not_configured` \
-			 while the GitHub app isn't set up. When GitHub refuses or is down, the \
-			 issue is saved as a draft (`draft_reason: github_error`), an open or \
-			 pending ticket moves to `on_hold`, and the route answers `502 \
-			 github_unavailable` with the draft's `issue_id`. When the issue is filed \
-			 but the ticket can't be updated, the route answers `500 \
-			 filed_not_recorded` with the issue's `issue_id`, `number` and `url`, so \
-			 the ticket can be resolved by hand. Requires `MANAGE_SUPPORT`."
+			 ticket to the new `support_issues` row. Once filed, an unsolved ticket \
+			 without unfinished tracked issues resolves as `bug_filed` and the player \
+			 is told on Discord and in game. One that stays unsolved reopens when only \
+			 an earlier draft held it. `repo` must be on `support.github_repos` or be a \
+			 support project's `github_repo`. `422 personal_data` names the field to \
+			 fix. `409 issue_filing` while another filing for the same ticket is still \
+			 running. `503 github_not_configured` while the GitHub app isn't set up. \
+			 When GitHub refuses or is down, the issue is saved as a draft \
+			 (`draft_reason: github_error`), an open or pending ticket moves to \
+			 `on_hold`, and the route answers `502 github_unavailable` with the draft's \
+			 `issue_id`. When the issue is filed but the ticket can't be updated, the \
+			 route answers `500 filed_not_recorded` with the issue's `issue_id`, \
+			 `number` and `url`, so the ticket can be resolved by hand. Requires \
+			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -282,20 +286,7 @@ pub(super) async fn file(
 	if !github.configured() {
 		return Err(IssueError::NotConfigured);
 	}
-	let settings = state.settings.get();
-	let requested = body.repo.trim();
-	let repo = settings
-		.support
-		.github_repos
-		.iter()
-		.find(|repo| repo.eq_ignore_ascii_case(requested))
-		.cloned()
-		.ok_or_else(|| {
-			SupportError::unprocessable(
-				"repo_not_allowed",
-				"That repository isn't on the support allowlist"
-			)
-		})?;
+	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
 
 	let db = &state.database;
@@ -338,7 +329,7 @@ pub(super) async fn file(
 		Err(error) => {
 			tracing::warn!(%error, repo, "filing a support issue on GitHub failed");
 			issue_sync::github_failed(&state).await;
-			filer.failed(pending).await
+			filer.failed(pending, &error).await
 		}
 	}
 }
@@ -475,7 +466,10 @@ pub(in crate::api::support) async fn insert_pending(
 		count_comment_id: Set(None),
 		count_comment_due_at: Set(None),
 		after_fix_at: Set(None),
-		body_ticket_id: Set(new.body_ticket_id)
+		body_ticket_id: Set(new.body_ticket_id),
+		retry_at: Set(
+			(new.draft_reason == Some(GITHUB_ERROR)).then(|| Utc::now().fixed_offset())
+		)
 	}
 	.insert(db)
 	.await
@@ -491,6 +485,7 @@ pub(in crate::api::support) async fn mark_filed(
 	active.number = Set(i32::try_from(created.number).ok());
 	active.url = Set(Some(created.html_url.clone()));
 	active.draft_reason = Set(None);
+	active.retry_at = Set(None);
 	active.filed_at = Set(Some(Utc::now().fixed_offset()));
 	active.update(db).await
 }
@@ -498,7 +493,7 @@ pub(in crate::api::support) async fn mark_filed(
 pub(super) async fn issue_event(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
-	actor: i32,
+	actor: Option<i32>,
 	issue: &support_issues::Model
 ) -> Result<(), DbErr> {
 	let action = if issue.state == SupportIssueState::Draft {
@@ -509,7 +504,7 @@ pub(super) async fn issue_event(
 	events::write(
 		db,
 		ticket_id,
-		Some(actor),
+		actor,
 		"issue",
 		json!({
 			"action": action,
@@ -534,7 +529,8 @@ struct Recorded {
 	issue: support_issues::Model,
 	ticket: support_tickets::Model,
 	user: Option<user::Model>,
-	lines: Vec<support_messages::Model>
+	lines: Vec<support_messages::Model>,
+	wake: Option<&'static str>
 }
 
 impl Filer<'_> {
@@ -576,6 +572,9 @@ impl Filer<'_> {
 		let runtime = &self.state.support_runtime;
 		runtime.stream().wake();
 		runtime.staff_events().ticket_updated(&recorded.ticket);
+		if let Some(wake) = recorded.wake {
+			runtime.agent_events().wake(&recorded.ticket, wake);
+		}
 		runtime
 			.staff_events()
 			.messages(&recorded.ticket, &recorded.lines);
@@ -598,31 +597,35 @@ impl Filer<'_> {
 		let ticket = locked_ticket(&txn, self.ticket_id).await?;
 		let (contact, user) = owner(&txn, &ticket).await?;
 		let issue = mark_filed(&txn, pending, created).await?;
-		issue_event(&txn, ticket.id, me, &issue).await?;
-		let (ticket, lines) =
-			resolve_filed(&txn, cipher, self.staff, &contact, ticket).await?;
+		issue_event(&txn, ticket.id, Some(me), &issue).await?;
+		let (ticket, lines, wake) =
+			resolve_filed(&txn, cipher, Some(self.staff), &contact, ticket).await?;
 		txn.commit().await?;
 		Ok(Recorded {
 			issue,
 			ticket,
 			user,
-			lines
+			lines,
+			wake
 		})
 	}
 
 	async fn failed(
 		&self,
-		pending: support_issues::Model
+		pending: support_issues::Model,
+		error: &GitHubError
 	) -> Result<(StatusCode, Json<IssueView>), IssueError> {
 		let me = self.staff.user.id;
 		let txn = self.state.database.begin().await?;
 		let ticket = locked_ticket(&txn, self.ticket_id).await?;
 		let (_, user) = owner(&txn, &ticket).await?;
 		let issue_id = pending.id;
+		let retry_at = issue_sync::retry_after(error, &pending);
 		let mut active: support_issues::ActiveModel = pending.into();
 		active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
+		active.retry_at = Set(retry_at);
 		let issue = active.update(&txn).await?;
-		issue_event(&txn, ticket.id, me, &issue).await?;
+		issue_event(&txn, ticket.id, Some(me), &issue).await?;
 		let held = hold(&txn, ticket, me).await?;
 		txn.commit().await?;
 
@@ -637,28 +640,52 @@ impl Filer<'_> {
 	}
 }
 
-pub(super) async fn resolve_filed(
+type Filed = (
+	support_tickets::Model,
+	Vec<support_messages::Model>,
+	Option<&'static str>
+);
+
+pub(in crate::api::support) async fn resolve_filed(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	staff: &SupportStaff,
+	staff: Option<&SupportStaff>,
 	contact: &support_contacts::Model,
 	ticket: support_tickets::Model
-) -> Result<(support_tickets::Model, Vec<support_messages::Model>), DbErr> {
+) -> Result<Filed, DbErr> {
 	let resolution = SupportResolution::BugFiled;
 	if ticket.status == SupportTicketStatus::Closed
 		|| (ticket.status == SupportTicketStatus::Resolved
 			&& ticket.resolution == Some(resolution))
 	{
-		return Ok((ticket, Vec::new()));
+		return Ok((ticket, Vec::new(), None));
 	}
+	let (actor, reason) = match staff {
+		Some(staff) => (Some(staff.user.id), "staff"),
+		None => (None, "issue_filed")
+	};
 	let ticket =
-		tickets::resolve(db, ticket, resolution, None, Some(staff.user.id), "staff")
-			.await?;
-	let name = contacts::display_name(&staff.user);
-	let (in_game, on_discord, rating) = solved_lines(resolution, &name);
+		match tickets::auto_resolve(db, ticket, resolution, None, actor, reason, false)
+			.await?
+		{
+			Ok(resolved) => resolved,
+			Err(kept) => {
+				let kept = issue_sync::end_hold(db, kept, actor).await?;
+				return Ok((kept.ticket, Vec::new(), kept.wake));
+			}
+		};
+	let (in_game, on_discord, rating) = match staff {
+		Some(staff) =>
+			solved_lines(resolution, &public_name::shown_name(db, &staff.user).await?),
+		None => (
+			copy::BUG_FILED_SOLVED.to_owned(),
+			copy::BUG_FILED_SOLVED,
+			true
+		)
+	};
 	let line = messages::system_line(db, cipher, ticket.id, &in_game).await?;
 	discord::solved_line(db, cipher, contact, &ticket, on_discord, rating).await?;
-	Ok((ticket, vec![line]))
+	Ok((ticket, vec![line], None))
 }
 
 pub(super) async fn locked_ticket(
@@ -832,7 +859,25 @@ fn scrub(text: &str) -> String {
 	let text = kept.join("\n");
 	let text = replace_all(&UUID, &text, "<uuid>");
 	let text = replace_all(&CONNECTING, &text, "${1}<server>");
-	replace_all(&HOST_PORT, &text, "<server>")
+	let Some(regex) = HOST_PORT.as_ref() else {
+		return text;
+	};
+	regex
+		.replace_all(&text, |found: &Captures<'_>| {
+			if source_line(&found[0]) {
+				found[0].to_owned()
+			} else {
+				"<server>".to_owned()
+			}
+		})
+		.into_owned()
+}
+
+fn source_line(text: &str) -> bool {
+	text.rsplit_once(':')
+		.is_some_and(|(file, _)| {
+			[".java", ".kt", ".scala"].iter().any(|end| file.ends_with(end))
+		})
 }
 
 pub(super) fn scrub_fields(fields: IssueFields) -> IssueFields {
@@ -1105,6 +1150,15 @@ mod tests {
 		assert!(scrubbed.contains("Connecting to <server>"));
 		assert!(scrubbed.contains("joined <server>"));
 		assert!(!scrubbed.contains("example"));
+	}
+
+	#[test]
+	fn the_pass_keeps_stack_frame_line_numbers() {
+		let frames = "at net.minecraft.client.Minecraft.run(Minecraft.java:842)\n\
+		              at org.polyfrost.Main.start(Main.kt:17)";
+		assert_eq!(scrub(frames), frames);
+		assert!(!personal(frames, &[]));
+		assert_eq!(scrub("lost play.example.org:25565"), "lost <server>");
 	}
 
 	#[test]

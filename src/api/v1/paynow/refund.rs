@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use entities::transaction_line;
 
-use crate::paynow::models::Order;
+use crate::paynow::models::Refund;
 
 /// Bail out rather than explore an unbounded number of subset sums.
 const MAX_SUBSET_STATES: usize = 4096;
@@ -18,7 +18,7 @@ pub(super) enum Attribution {
 
 /// `outstanding` is the lines not yet refunded.
 pub(super) fn attribute(
-	order: Option<&Order>,
+	refunds: &[Refund],
 	outstanding: &[transaction_line::Model],
 	amount_minor: i64,
 ) -> Attribution {
@@ -26,58 +26,28 @@ pub(super) fn attribute(
 		return Attribution::Undecidable;
 	}
 
-	if let Some(order) = order
-		&& let Some(lines) = from_reported_lines(order, outstanding)
-	{
-		return if lines.len() == outstanding.len() {
-			Attribution::Full
-		} else {
-			Attribution::Lines(lines)
-		};
-	}
-
 	let total: i64 = outstanding.iter().map(|line| line.total_minor).sum();
 	if amount_minor >= total {
 		return Attribution::Full;
+	}
+
+	let named: HashSet<&str> = refunds
+		.iter()
+		.filter_map(|refund| refund.order_line_id.as_deref())
+		.collect();
+	let lines: Vec<i64> = outstanding
+		.iter()
+		.filter(|line| named.contains(line.provider_line_id.as_str()))
+		.map(|line| line.id)
+		.collect();
+	if !lines.is_empty() {
+		return Attribution::Lines(lines);
 	}
 
 	match unique_subset(outstanding, amount_minor) {
 		Some(lines) => Attribution::Lines(lines),
 		None => Attribution::Undecidable,
 	}
-}
-
-/// Preferred path: the order says which lines were refunded.
-fn from_reported_lines(
-	order: &Order,
-	outstanding: &[transaction_line::Model],
-) -> Option<Vec<i64>> {
-	let by_provider_id: HashMap<&str, i64> = outstanding
-		.iter()
-		.map(|line| (line.provider_line_id.as_str(), line.id))
-		.collect();
-
-	let mut reported = false;
-	let mut refunded = Vec::new();
-	for line in &order.lines {
-		let is_refunded = match (line.refunded_amount, line.refund_status.as_deref()) {
-			(Some(amount), _) => {
-				reported = true;
-				amount > 0
-			}
-			(None, Some(status)) => {
-				reported = true;
-				status != "none" && status != "unknown"
-			}
-			(None, None) => continue,
-		};
-
-		if is_refunded && let Some(id) = by_provider_id.get(line.id.as_str()) {
-			refunded.push(*id);
-		}
-	}
-
-	(reported && !refunded.is_empty()).then_some(refunded)
 }
 
 /// The only combination summing to `target`, or nothing: two baskets costing
@@ -130,11 +100,13 @@ fn unique_subset(
 mod tests {
 	use chrono::Utc;
 	use entities::sea_orm_active_enums::TransactionStatus;
+	use serde_json::{from_value, json};
 
 	use super::*;
 
 	fn line(id: i64, total_minor: i64) -> transaction_line::Model {
 		transaction_line::Model {
+			plan_id: None,
 			id,
 			transaction_id: 1,
 			provider_line_id: format!("line-{id}"),
@@ -160,15 +132,32 @@ mod tests {
 	}
 
 	#[test]
+	fn a_refund_naming_its_line_is_attributed_to_it() {
+		let refunds: Vec<Refund> = from_value(json!([{
+			"id": "r1",
+			"status": "completed",
+			"amount": 500,
+			"order_line_id": "line-2",
+			"completed_at": "2026-12-01T00:00:00Z",
+		}]))
+		.expect("refunds parse");
+		let lines = [line(1, 500), line(2, 500)];
+		let Attribution::Lines(attributed) = attribute(&refunds, &lines, 500) else {
+			panic!("expected the named line");
+		};
+		assert_eq!(attributed, vec![2]);
+	}
+
+	#[test]
 	fn a_refund_covering_everything_is_full() {
 		let lines = [line(1, 500), line(2, 700)];
-		assert!(matches!(attribute(None, &lines, 1200), Attribution::Full));
+		assert!(matches!(attribute(&[], &lines, 1200), Attribution::Full));
 	}
 
 	#[test]
 	fn a_uniquely_identifiable_subset_is_attributed() {
 		let lines = [line(1, 500), line(2, 700), line(3, 900)];
-		let Attribution::Lines(attributed) = attribute(None, &lines, 900) else {
+		let Attribution::Lines(attributed) = attribute(&[], &lines, 900) else {
 			panic!("expected the 900 line to be identified");
 		};
 		assert_eq!(attributed, vec![3]);
@@ -178,7 +167,7 @@ mod tests {
 	fn an_ambiguous_amount_is_left_alone() {
 		let lines = [line(1, 500), line(2, 500)];
 		assert!(matches!(
-			attribute(None, &lines, 500),
+			attribute(&[], &lines, 500),
 			Attribution::Undecidable
 		));
 	}
@@ -187,7 +176,7 @@ mod tests {
 	fn an_amount_matching_no_subset_is_left_alone() {
 		let lines = [line(1, 500), line(2, 700)];
 		assert!(matches!(
-			attribute(None, &lines, 600),
+			attribute(&[], &lines, 600),
 			Attribution::Undecidable
 		));
 	}
@@ -197,7 +186,7 @@ mod tests {
 		// 700 could be the paid line alone or the paid line plus the free one.
 		let lines = [line(1, 0), line(2, 700), line(3, 900)];
 		assert!(matches!(
-			attribute(None, &lines, 700),
+			attribute(&[], &lines, 700),
 			Attribution::Undecidable
 		));
 	}
@@ -205,6 +194,6 @@ mod tests {
 	#[test]
 	fn covering_every_outstanding_line_is_still_full() {
 		let lines = [line(1, 0), line(2, 700)];
-		assert!(matches!(attribute(None, &lines, 700), Attribution::Full));
+		assert!(matches!(attribute(&[], &lines, 700), Attribution::Full));
 	}
 }

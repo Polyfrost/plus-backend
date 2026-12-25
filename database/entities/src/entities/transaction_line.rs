@@ -14,6 +14,7 @@ pub struct Model {
 	#[sea_orm(column_type = "Text")]
 	pub product_id: String,
 	pub bundle_id: Option<i32>,
+	pub plan_id: Option<i32>,
 	pub cosmetic_group_id: Option<i32>,
 	pub cosmetic_id: Option<i32>,
 	pub recipient_id: Option<i32>,

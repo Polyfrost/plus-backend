@@ -34,7 +34,7 @@ use crate::api::{
 		SupportResult,
 		agent::{
 			AgentCaller,
-			triage::{Triage, attachment_counts, quiet_window, triage}
+			triage::{Triage, attachment_counts, quiet_window, triage, waiting}
 		},
 		settings::AgentMode,
 		solve_check
@@ -224,24 +224,32 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `info_gathering_since` set, `whisper` for whispers on agent-owned tickets, \
 			 `solve_check` with the player's `choice` when a player presses Solved and \
 			 the check starts, on any ticket, `wake` with `reason` (`hand_back`, \
-			 `category_pick`, `snooze_end`, `release`, `resume` or `discarded`) when \
-			 the agent gets a ticket, a snooze or staff pause ends, or staff discard \
-			 the agent's draft or held reply, and `incident_updated` with \
-			 `incident_id` and `action` (`join`, `detach`, `fixed`, `fix_sent`, \
-			 `update`) for agent-owned tickets in an incident, and `audit` with \
-			 `event_id` and `kind` when the daily audit finds a problem on an \
-			 agent-owned ticket. Each carries `ticket_id`, `number` and, for messages, \
-			 `message_id`; read the content through the ticket route. A `message` also \
-			 carries `triage` (`run`, or `classify` for a short message the ACK/RUN \
-			 classifier should place) and `ready_at`, when the quiet window ends and a \
-			 turn may start. Plain acknowledgements send no event, except during a \
-			 Solved check. A greeting-only ticket sends no `ticket_created` and no \
-			 `message` while it's held; its next contact message arrives as \
-			 `message`. `resync` means events were dropped, \
-			 so read `/agent/support/work`. Only tickets whose effective mode isn't \
-			 `off` are sent. The token is checked again every minute, and the stream \
-			 ends when it's revoked or the agent is turned off. Needs an API token with \
-			 the `support_agent` scope and `SUPPORT_AGENT`, and `X-Agent-Run`."
+			 `category_pick`, `snooze_end`, `release`, `resume`, `discarded`, \
+			 `test_build_outcome` or `tracked_open`) when the agent gets a ticket, a \
+			 snooze or staff pause ends, staff discard the agent's draft or held reply, \
+			 a test build result reopens the ticket, or a tracked issue needs the agent \
+			 (`tracked_open`: a staff edit or a merge leaves one `open`, a ticket \
+			 reopens as it leaves an incident or its draft issue is filed, or something \
+			 automatic would have resolved a ticket with one `open`), and \
+			 `incident_updated` with `incident_id` and `action` (`join`, `detach`, \
+			 `fixed`, `fix_sent`, `update`) for agent-owned tickets in an incident, and \
+			 `audit` with `event_id` and `kind` when the daily audit finds a problem on \
+			 an agent-owned ticket. Each carries `ticket_id`, `number` and, for \
+			 messages, `message_id`; read the content through the ticket route. A \
+			 `message` also carries `triage` (`run`, or `classify` for a short message \
+			 the ACK/RUN classifier should place) and `ready_at`, when the quiet window \
+			 ends and a turn may start. A message that already looks complete (a \
+			 question mark, a file, a link, a pasted log or more than 12 words) has no \
+			 quiet window, so its `ready_at` is when it was sent, or 13 seconds \
+			 later per mclo.gs link, so the linked logs can be imported first. Plain \
+			 acknowledgements send no event, except during a Solved check. A \
+			 greeting-only ticket sends no `ticket_created` and no `message` while it's \
+			 held; its next contact message arrives as `message`. `resync` means events \
+			 were dropped, so read `/agent/support/work`. Only tickets whose effective \
+			 mode isn't `off` are sent. The token is checked again every minute, and \
+			 the stream ends when it's revoked or the agent is turned off. Needs an API \
+			 token with the `support_agent` scope and `SUPPORT_AGENT`, and \
+			 `X-Agent-Run`."
 		)
 		.tag("support-agent")
 }
@@ -262,7 +270,10 @@ fn wanted(state: &ApiState, event: &AgentEvent) -> bool {
 		!= AgentMode::Off
 }
 
-async fn placed(state: &ApiState, message_id: i64) -> SupportResult<Option<Triage>> {
+async fn placed(
+	state: &ApiState,
+	message_id: i64
+) -> SupportResult<Option<(Triage, Option<DateTime<FixedOffset>>)>> {
 	let cipher = state.support_runtime.cipher()?;
 	let Some(message) = SupportMessages::find_by_id(message_id)
 		.one(&state.database)
@@ -272,10 +283,11 @@ async fn placed(state: &ApiState, message_id: i64) -> SupportResult<Option<Triag
 	};
 	let files = attachment_counts(&state.database, vec![message_id]).await?;
 	let text = cipher.decrypt(&message.content)?;
-	Ok(Some(triage(
-		&text,
-		files.get(&message_id).copied().unwrap_or(0)
-	)))
+	let attached = files.get(&message_id).copied().unwrap_or(0);
+	let ready_at = waiting(&state.database, cipher, message.ticket_id, true)
+		.await?
+		.ready_at(&state.settings.get().support_agent);
+	Ok(Some((triage(&text, attached), ready_at)))
 }
 
 async fn shaped(state: &ApiState, event: AgentEvent) -> Option<Value> {
@@ -283,23 +295,28 @@ async fn shaped(state: &ApiState, event: AgentEvent) -> Option<Value> {
 	let Some((message_id, checking)) = event.triage else {
 		return Some(data);
 	};
-	let placed = match placed(state, message_id).await {
-		Ok(placed) => placed,
+	let (placed, ready_at) = match placed(state, message_id).await {
+		Ok(Some((placed, ready_at))) => (Some(placed), ready_at),
+		Ok(None) => (None, None),
 		Err(error) => {
 			tracing::warn!(%error, message_id, "couldn't triage a message for the agent");
-			Some(Triage::Run)
+			(Some(Triage::Run), None)
 		}
 	};
 	if placed == Some(Triage::Ack) && !checking {
 		return None;
 	}
-	let quiet = quiet_window(&state.settings.get().support_agent);
 	if let Value::Object(map) = &mut data {
 		map.insert("triage".to_owned(), json!(placed));
-		if let Some(at) = map.get("created_at").and_then(|at| {
-			serde_json::from_value::<DateTime<FixedOffset>>(at.clone()).ok()
-		}) {
-			map.insert("ready_at".to_owned(), json!(at + quiet));
+		let ready_at = ready_at.or_else(|| {
+			let at = serde_json::from_value::<DateTime<FixedOffset>>(
+				map.get("created_at")?.clone()
+			)
+			.ok()?;
+			Some(at + quiet_window(&state.settings.get().support_agent))
+		});
+		if let Some(ready_at) = ready_at {
+			map.insert("ready_at".to_owned(), json!(ready_at));
 		}
 	}
 	Some(data)

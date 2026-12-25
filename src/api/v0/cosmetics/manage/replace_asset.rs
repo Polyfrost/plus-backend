@@ -20,6 +20,7 @@ use serde::Serialize;
 use super::create::{UploadError, store_cosmetic_file};
 use crate::api::{
 	ApiState,
+	admin_audit,
 	permissions::{Require, perm},
 	v0::cosmetics::{
 		engine::BundleAnalysis, limits::REPLACE_ASSET_BODY_LIMIT, nameplate::EngineIssue,
@@ -76,7 +77,7 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 			"Uploads a new model, texture, or emote bundle for an existing cosmetic \
 			 (or a single variant), keeping its id, cover, ownership, and product. \
 			 The animated preview is dropped since it shows the old file; upload a \
-			 fresh cover with /set-cover. The previous asset is left in storage. \
+			 fresh cover and preview with /set-cover. The previous asset is left in storage. \
 			 Requires `MANAGE_COSMETICS`.",
 		)
 		.tag("cosmetics")
@@ -187,6 +188,7 @@ async fn endpoint(
 	}
 
 	let cosmetic_id = cosmetic_id.ok_or(ReplaceAssetError::InvalidId)?;
+	admin_audit::note_target("cosmetic_id", cosmetic_id);
 	let data = file_data.ok_or(UploadError::MissingFile)?;
 
 	let Some(cosmetic) = Cosmetic::find_by_id(cosmetic_id)

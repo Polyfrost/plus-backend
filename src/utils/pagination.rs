@@ -90,15 +90,18 @@ impl Page {
 	}
 }
 
+impl Page {
+	pub(crate) fn new(cursor: Option<Cursor>, limit: Option<u64>) -> Self {
+		Self {
+			cursor,
+			limit: limit.unwrap_or(default_page_size()).clamp(1, MAX_PAGE_SIZE),
+		}
+	}
+}
+
 impl From<CursorQuery> for Page {
 	fn from(query: CursorQuery) -> Self {
-		Self {
-			cursor: query.cursor,
-			limit: query
-				.limit
-				.unwrap_or(default_page_size())
-				.clamp(1, MAX_PAGE_SIZE),
-		}
+		Self::new(query.cursor, query.limit)
 	}
 }
 
@@ -175,6 +178,24 @@ where
 		items,
 		total_items: totals.number_of_items,
 		total_pages: totals.number_of_pages,
+	})
+}
+
+/// [`fetch_page`] for a total that is cheaper to count another way.
+pub(crate) async fn fetch_counted_page<'db, C, S>(
+	select: S,
+	db: &'db C,
+	query: PageQuery,
+	total_items: u64,
+) -> Result<NumberedPage<<S::Selector as SelectorTrait>::Item>, DbErr>
+where
+	C: ConnectionTrait,
+	S: PaginatorTrait<'db, C>,
+{
+	Ok(NumberedPage {
+		items: select.paginate(db, query.size()).fetch_page(query.index()).await?,
+		total_items,
+		total_pages: total_items.div_ceil(query.size()),
 	})
 }
 

@@ -14,8 +14,10 @@ use entities::{
 		SupportMessageDelivery
 	},
 	support_agent_turns,
+	support_contacts,
 	support_link_approvals,
 	support_messages,
+	support_requests,
 	support_test_builds,
 	support_tickets
 };
@@ -46,17 +48,24 @@ use crate::{
 				AgentTicketPath,
 				drafts::{self, draft_mode},
 				handoff::{self, Handoff, Outcome, hand_off},
+				requests,
+				require_category,
 				require_on,
 				tickets::checked_text,
-				turns::hold_turn
+				turns::hold_turn,
+				update
 			},
+			alerts,
 			contacts,
 			events,
 			guardrails::{self, Target},
 			held::LINK_APPROVAL,
 			kb::{article_for_link, cutoff, is_fresh},
-			macros::fill_player,
+			macros::{MacroActions, fill_player},
 			messages::{self, NewMessage},
+			persona,
+			player::announce_messages,
+			requests as ticket_requests,
 			settings::SupportAgentSettings,
 			staff::{
 				events::StaffEvent,
@@ -69,13 +78,19 @@ use crate::{
 
 pub(super) const HELD_REPLY: &str = "held_reply";
 const GUARDRAIL: &str = "guardrail";
+const APPLIED: &str = "applied";
+const WAITING: &str = "waiting";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct AgentReply {
 	turn_id: Uuid,
 	content: String,
 	macro_id: Option<Uuid>,
-	article_id: Option<Uuid>
+	article_id: Option<Uuid>,
+	#[serde(default)]
+	macro_resolve: bool,
+	#[serde(default)]
+	offers_fix: bool
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -85,16 +100,19 @@ pub(super) struct Replied {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	held: Option<&'static str>,
 	#[serde(skip_serializing_if = "Vec::is_empty")]
-	approval_ids: Vec<Uuid>
+	approval_ids: Vec<Uuid>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	macro_resolve: Option<&'static str>
 }
 
 pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 	op.id("supportAgentReply")
 		.summary("Reply to the player")
 		.description(
-			"One reply per turn (`409 already_replied`). In `send` mode the reply goes \
-			 to the player after the guardrails: a mention, a request for secrets, \
-			 money wording, or a build page that isn't this ticket's keeps the reply as \
+			"One reply per turn (`409 already_replied`). `409 category_first` in `send` \
+			 mode when the default mode is off and the ticket has no category yet. \
+			 In `send` mode the reply goes to the player after the guardrails: a mention, a request for secrets, \
+			 a promise of money, items or a refund, or a build page that isn't this ticket's keeps the reply as \
 			 an internal note and hands the ticket off (`409 guardrail`). A link off \
 			 the allowlist holds the reply for staff approval and answers `delivery: \
 			 held` with `held: link_approval` and `approval_ids`. In `shadow` and \
@@ -102,10 +120,22 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 the turn's later actions wait with it. `409 turn_stale` when the turn no \
 			 longer holds the ticket, `422 too_long` over the message limit. \
 			 `article_id` attaches a help article to the reply, kept on a draft until \
-			 it's sent; `422 stale_article` when the article is older than the fresh \
-			 cutoff. Without `article_id`, a `macro_id` whose Knowledgebase link points \
-			 at a fresh article attaches that article. `{{player}}` in `content` becomes \
-			 the player's name."
+			 it's sent; an article older than the fresh cutoff is left off and the \
+			 reply goes out without it. Without `article_id`, a `macro_id` whose \
+			 Knowledgebase link points at a fresh article attaches that article. \
+			 `{{player}}` in `content` becomes the player's name. `offers_fix` marks a \
+			 reply that gives the player a fix or a step that should solve the problem; \
+			 on Discord it carries the It's fixed and I fixed it myself buttons. Leave \
+			 it false for questions and requests. `macro_resolve: true` with a `macro_id` \
+			 whose only action is resolving resolves the ticket with the macro's \
+			 resolution in the same write as the reply (`macro_resolve: applied`). A \
+			 held reply or a draft carries the resolve and applies it only once it goes \
+			 out (`macro_resolve: waiting`); it's dropped with the reply. The resolve \
+			 passes the same checks as `updateSupportAgentTicket`, and the reply fails \
+			 with it. On Discord a reply of two to six lines goes out as one message \
+			 per line, spaced like typing: blank lines are dropped, a code block stays \
+			 whole and the buttons go on the last. A player with several open tickets \
+			 gets one message. It's still one reply, and one message in game."
 		)
 		.tag("support-agent")
 }
@@ -170,9 +200,11 @@ pub(super) fn guardrail_failed() -> SupportError {
 	)
 }
 
+#[expect(clippy::too_many_arguments, reason = "what the held reply is recorded with")]
 pub(super) async fn fail_guardrail(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: support_tickets::Model,
 	message_id: i64,
 	problem: &str,
@@ -187,7 +219,7 @@ pub(super) async fn fail_guardrail(
 		json!({ "problem": problem, "message_id": message_id, "turn_id": turn_id })
 	)
 	.await?;
-	hand_off(db, cipher, ticket, Handoff {
+	hand_off(db, cipher, agent, ticket, Handoff {
 		reason: GUARDRAIL,
 		note: None,
 		run_id,
@@ -269,6 +301,20 @@ async fn mark_replied(db: &impl ConnectionTrait, turn_id: Uuid) -> SupportResult
 	Ok(())
 }
 
+async fn tell_files(
+	state: &ApiState,
+	ticket: &support_tickets::Model,
+	contact: &support_contacts::Model,
+	added: &[support_requests::Model]
+) {
+	if let Err(error) =
+		ticket_requests::tell_discord(state, &state.database, ticket, contact, added)
+			.await
+	{
+		tracing::warn!(%error, "couldn't send a support request to Discord");
+	}
+}
+
 pub(super) async fn reply(
 	State(state): State<ApiState>,
 	caller: AgentCaller,
@@ -289,6 +335,7 @@ pub(super) async fn reply(
 		));
 	}
 	let mode = require_on(&settings, &held.ticket)?;
+	require_category(&settings, &held.ticket, mode)?;
 	let picked = match body.macro_id {
 		Some(macro_id) => Some(
 			SupportMacros::find_by_id(macro_id)
@@ -299,20 +346,30 @@ pub(super) async fn reply(
 		None => None
 	};
 	let fresh_since = cutoff(settings.support_kb.fresh_since);
+	let mut asked = None;
 	if let Some(article_id) = body.article_id {
 		let article = SupportKbArticles::find_by_id(article_id)
 			.one(&txn)
 			.await?
 			.ok_or_else(|| SupportError::invalid("Unknown help article"))?;
-		if !is_fresh(&article, fresh_since) {
-			return Err(SupportError::unprocessable(
-				"stale_article",
-				"That help article is out of date"
-			));
-		}
+		asked = Some(is_fresh(&article, fresh_since).then_some(article.id));
 	}
-	let article_id = match (body.article_id, picked.and_then(|found| found.kb_url)) {
-		(Some(id), _) => Some(id),
+	let resolve = match (&picked, body.macro_resolve) {
+		(Some(found), true) => Some(
+			update::macro_resolve(
+				&txn,
+				&settings,
+				&held.ticket,
+				&MacroActions::read(&found.actions)
+			)
+			.await?
+		),
+		(None, true) =>
+			return Err(SupportError::invalid("macro_resolve needs a macro_id")),
+		(_, false) => None
+	};
+	let article_id = match (asked, picked.and_then(|found| found.kb_url)) {
+		(Some(id), _) => id,
 		(None, Some(link)) => {
 			let articles = SupportKbArticles::find().all(&txn).await?;
 			article_for_link(&articles, &link)
@@ -327,6 +384,7 @@ pub(super) async fn reply(
 	let filled = fill_player(&body.content, &contact.display_name);
 	let content = checked_text(&filled, max_chars)?;
 	mark_replied(&txn, held.turn.id).await?;
+	let asked_files = requests::unannounced(&txn, &held.turn).await?;
 	let ticket = held.ticket;
 	let new_message = |internal: bool| NewMessage {
 		ticket_id: ticket.id,
@@ -336,6 +394,7 @@ pub(super) async fn reply(
 		macro_id: body.macro_id,
 		article_id,
 		agent_run_id: Some(caller.run_id),
+		offers_fix: body.offers_fix,
 		..Default::default()
 	};
 
@@ -346,6 +405,18 @@ pub(super) async fn reply(
 		active.draft_actions =
 			Set(Some(json!({ "turn_id": held.turn.id, "actions": [] })));
 		let message = active.update(&txn).await?;
+		if let Some(fields) = &resolve {
+			update::wait_with(
+				&txn,
+				cipher,
+				&settings,
+				ticket.clone(),
+				fields,
+				&message,
+				caller.run_id
+			)
+			.await?;
+		}
 		events::write(
 			&txn,
 			ticket.id,
@@ -364,7 +435,8 @@ pub(super) async fn reply(
 				message_id: message.id,
 				delivery: "draft",
 				held: None,
-				approval_ids: Vec::new()
+				approval_ids: Vec::new(),
+				macro_resolve: resolve.is_some().then_some(WAITING)
 			})
 		));
 	}
@@ -383,6 +455,7 @@ pub(super) async fn reply(
 			let outcome = fail_guardrail(
 				&txn,
 				cipher,
+				&settings.support_agent,
 				ticket,
 				message.id,
 				problem,
@@ -395,6 +468,7 @@ pub(super) async fn reply(
 				.support_runtime
 				.staff_events()
 				.message(outcome.ticket(), &message);
+			tell_files(&state, outcome.ticket(), &contact, &asked_files).await;
 			handoff::after(&state, &outcome).await;
 			Err(guardrail_failed())
 		}
@@ -405,39 +479,94 @@ pub(super) async fn reply(
 			let message = active.update(&txn).await?;
 			let approval_ids =
 				open_approvals(&txn, ticket.id, message.id, links, agent).await?;
+			if let Some(fields) = &resolve {
+				update::wait_with(
+					&txn,
+					cipher,
+					&settings,
+					ticket.clone(),
+					fields,
+					&message,
+					caller.run_id
+				)
+				.await?;
+			}
 			txn.commit().await?;
 			announce_approvals(&state, &ticket, &message, &approval_ids);
+			tell_files(&state, &ticket, &contact, &asked_files).await;
 			Ok((
 				StatusCode::ACCEPTED,
 				Json(Replied {
 					message_id: message.id,
 					delivery: "held",
 					held: Some(LINK_APPROVAL),
-					approval_ids
+					approval_ids,
+					macro_resolve: resolve.is_some().then_some(WAITING)
 				})
 			))
 		}
 		Check::Clean => {
-			let sent = send_reply(&txn, cipher, ticket, Reply {
+			let files_ask = ticket_requests::discord_ask(
+				&state,
+				&txn,
+				&ticket,
+				&contact,
+				&asked_files
+			)
+			.await?;
+			let split_lines = persona::splits_lines(agent, persona::name(&ticket));
+			let mut sent = send_reply(&txn, cipher, ticket, Reply {
 				author_kind: SupportAuthorKind::Agent,
 				author_user_id: None,
-				header: None,
+				card: None,
 				content,
 				macro_id: body.macro_id,
 				article_id,
 				agent_run_id: Some(caller.run_id),
-				keep_status: false
+				keep_status: false,
+				offers_fix: body.offers_fix,
+				files_ask,
+				split_lines
 			})
 			.await?;
+			let (lines, alert) = match resolve.clone() {
+				Some(fields) => {
+					let applied = update::apply(
+						&txn,
+						cipher,
+						&settings,
+						sent.ticket.clone(),
+						fields,
+						Some(caller.run_id)
+					)
+					.await?;
+					sent.ticket = applied.ticket;
+					(applied.lines, applied.alert)
+				}
+				None => (Vec::new(), None)
+			};
 			txn.commit().await?;
 			after_reply(&state, &sent).await;
+			if let Some(alert) = &alert {
+				alerts::announce(&state.support_runtime, alert);
+			}
+			if !lines.is_empty() {
+				state
+					.support_runtime
+					.staff_events()
+					.messages(&sent.ticket, lines.iter());
+				if let Some(user) = &sent.user {
+					announce_messages(&state, user, &sent.ticket, lines).await;
+				}
+			}
 			Ok((
 				StatusCode::CREATED,
 				Json(Replied {
 					message_id: sent.message.id,
 					delivery: "sent",
 					held: None,
-					approval_ids: Vec::new()
+					approval_ids: Vec::new(),
+					macro_resolve: resolve.is_some().then_some(APPLIED)
 				})
 			))
 		}

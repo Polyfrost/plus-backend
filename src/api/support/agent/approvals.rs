@@ -16,6 +16,7 @@ use entities::{
 		SupportMessageDelivery,
 		SupportTicketStatus
 	},
+	support_alerts,
 	support_link_approvals,
 	support_messages,
 	support_tickets
@@ -53,10 +54,12 @@ use crate::{
 				turns::{data_loss_after_delivery, lock_ticket, turn_at},
 				update
 			},
+			alerts,
 			events,
 			guardrails,
 			held::{self, LINK_APPROVAL},
 			history::{self, ReasonQuery},
+			persona,
 			player::{announce_messages, announce_ticket},
 			read_log::{self, Reach},
 			staff::{
@@ -119,6 +122,7 @@ enum Released {
 		sent: SentReply,
 		ticket: support_tickets::Model,
 		lines: Vec<support_messages::Model>,
+		alert: Option<Box<support_alerts::Model>>,
 		moved: bool,
 		handed: Option<Outcome>
 	},
@@ -126,6 +130,7 @@ enum Released {
 }
 
 async fn release(
+	state: &ApiState,
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	settings: &Settings,
@@ -176,7 +181,7 @@ async fn release(
 			return Ok(None);
 		}
 		let delivered =
-			drafts::deliver(db, cipher, settings, ticket, message, &content, actor)
+			drafts::deliver(state, db, settings, ticket, message, &content, actor)
 				.await?;
 		return Ok(Some(Released::Draft(Box::new(delivered))));
 	}
@@ -198,20 +203,29 @@ async fn release(
 	active.delivery = Set(SupportMessageDelivery::Sent);
 	active.created_at = Set(Utc::now().fixed_offset());
 	let message = active.update(db).await?;
+	let split_lines =
+		persona::splits_lines(&settings.support_agent, persona::name(&ticket));
 	let sent = deliver_held(db, cipher, ticket, message.clone(), Reply {
 		author_kind: SupportAuthorKind::Agent,
 		author_user_id: None,
-		header: None,
+		card: None,
 		content: &content,
 		macro_id: message.macro_id,
 		article_id: None,
 		agent_run_id: message.agent_run_id,
-		keep_status: false
+		keep_status: false,
+		offers_fix: message.offers_fix,
+		files_ask: None,
+		split_lines
 	})
 	.await?;
 	let mut ticket = sent.ticket.clone();
 	let mut lines = Vec::new();
+	let mut alert = None;
 	for fields in queued {
+		if drafts::passed_on(&sent.ticket, &ticket) {
+			break;
+		}
 		let applied = update::apply_queued(
 			db,
 			cipher,
@@ -223,10 +237,18 @@ async fn release(
 		.await?;
 		ticket = applied.ticket;
 		lines.extend(applied.lines);
+		alert = alert.or(applied.alert);
 	}
 	let moved = ticket.category != sent.ticket.category
 		|| ticket.project_ids != sent.ticket.project_ids;
-	let handed = data_loss_after_delivery(db, cipher, ticket.clone(), turn_id).await?;
+	let handed = data_loss_after_delivery(
+		db,
+		cipher,
+		&settings.support_agent,
+		ticket.clone(),
+		turn_id
+	)
+	.await?;
 	if let Some(outcome) = &handed {
 		ticket = outcome.ticket().clone();
 	}
@@ -234,6 +256,7 @@ async fn release(
 		sent,
 		ticket,
 		lines,
+		alert,
 		moved,
 		handed
 	}))
@@ -464,6 +487,7 @@ pub(super) async fn decide(
 	.await?;
 	let number = ticket.number;
 	let sent = release(
+		&state,
 		&txn,
 		cipher,
 		&settings,
@@ -537,6 +561,7 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 			sent,
 			ticket,
 			lines,
+			alert,
 			moved,
 			handed
 		}) => {
@@ -544,6 +569,9 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 			let staff = state.support_runtime.staff_events();
 			staff.ticket_updated(&ticket);
 			staff.messages(&ticket, lines.iter());
+			if let Some(alert) = &alert {
+				alerts::announce(&state.support_runtime, alert);
+			}
 			if !lines.is_empty()
 				&& let Some(user) = &sent.user
 			{
@@ -635,7 +663,7 @@ async fn expire_one(
 		json!({ "action": "expired", "message_id": message_id, "count": expired })
 	)
 	.await?;
-	let sent = release(&txn, cipher, settings, ticket, message_id, None).await?;
+	let sent = release(state, &txn, cipher, settings, ticket, message_id, None).await?;
 	txn.commit().await?;
 	let released = sent.is_some();
 	finish(state, ticket_id, sent).await;

@@ -18,12 +18,29 @@ pub struct Model {
 	pub log_summary: Option<Json>,
 	#[sea_orm(column_type = "JsonBinary")]
 	pub expected: Json,
+	#[sea_orm(column_type = "JsonBinary", nullable)]
+	pub matching_issue: Option<Json>,
 	pub created_by: Option<i32>,
 	pub created_at: DateTimeWithTimeZone,
 	pub expires_at: Option<DateTimeWithTimeZone>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {}
+pub enum Relation {
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::CreatedBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User
+}
+
+impl Related<super::user::Entity> for Entity {
+	fn to() -> RelationDef {
+		Relation::User.def()
+	}
+}
 
 impl ActiveModelBehavior for ActiveModel {}

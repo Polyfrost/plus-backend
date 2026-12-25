@@ -64,23 +64,28 @@ use self::{
 	notes::Release,
 	sources::{BundleIndex, Facts, ModrinthVersion, Sources, modrinth_out}
 };
-use crate::api::{
-	ApiState,
-	support::{
-		SupportError,
-		SupportResult,
-		alerts::{self, RELEASE_CHECKS_FAILING},
-		contacts,
-		copy,
-		events,
-		guardrails,
-		incidents,
-		snooze::{self, SnoozeRelease},
-		staff::views::open_json,
-		test_builds,
-		tickets,
-		versions::at_least
-	}
+use crate::{
+	api::{
+		ApiState,
+		support::{
+			SupportError,
+			SupportResult,
+			agent::tracked,
+			alerts::{self, RELEASE_CHECKS_FAILING},
+			contacts,
+			copy,
+			events,
+			guardrails,
+			incidents,
+			settings::SupportSettings,
+			snooze::{self, SnoozeRelease},
+			staff::views::open_json,
+			test_builds,
+			tickets,
+			versions::at_least
+		}
+	},
+	utils::encryption::MessageCipher
 };
 
 const TICK: Duration = Duration::from_secs(60);
@@ -209,7 +214,7 @@ fn latest_of(availability: &Availability) -> Option<String> {
 				.iter()
 				.fold(None, |best: Option<&str>, version| match best {
 					Some(best) if !at_least(&version.version_number, best) => Some(best),
-					_ => Some(version.version_number.as_str())
+					_ => Some(version.release())
 				}),
 		Availability::GitHub(tags) =>
 			tags.iter()
@@ -241,7 +246,7 @@ pub(in crate::api) async fn published(
 				.await
 				.map_err(|error| error.to_string())?
 				.into_iter()
-				.map(|version| (version.version_number, version.date_published))
+				.map(|version| (version.release().to_owned(), version.date_published))
 				.collect(),
 			SOURCE_GITHUB => sources
 				.github_dated(
@@ -477,6 +482,7 @@ pub(in crate::api) struct Fired {
 struct Pending {
 	watches: Vec<support_release_watches::Model>,
 	snoozes: Vec<(support_tickets::Model, SnoozeRelease)>,
+	tracked: Vec<(support_tickets::Model, i64, SnoozeRelease)>,
 	incidents: Vec<(support_incidents::Model, Vec<support_tickets::Model>)>,
 	tickets: HashMap<Uuid, support_tickets::Model>
 }
@@ -511,6 +517,29 @@ async fn pending(
 		.into_iter()
 		.filter_map(|ticket| SnoozeRelease::of(&ticket).map(|release| (ticket, release)))
 		.collect();
+	let waits = tracked::release_waits(db, project.id, None).await?;
+	let waiting: HashMap<Uuid, support_tickets::Model> = SupportTickets::find()
+		.filter(
+			support_tickets::Column::Id.is_in(
+				waits
+					.iter()
+					.map(|(_, ticket_id, _)| *ticket_id)
+					.collect::<HashSet<_>>()
+			)
+		)
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|ticket| (ticket.id, ticket))
+		.collect();
+	let tracked = waits
+		.into_iter()
+		.filter_map(|(id, ticket_id, release)| {
+			waiting
+				.get(&ticket_id)
+				.map(|ticket| (ticket.clone(), id, release))
+		})
+		.collect();
 	let fixed = SupportIncidents::find()
 		.filter(support_incidents::Column::ProjectId.eq(project.id))
 		.filter(support_incidents::Column::Status.eq(SupportIncidentStatus::Fixed))
@@ -544,6 +573,7 @@ async fn pending(
 	Ok(Pending {
 		watches,
 		snoozes,
+		tracked,
 		incidents,
 		tickets
 	})
@@ -583,8 +613,13 @@ impl Check<'_> {
 			Availability::Bundles => match (self.bundles, mod_id) {
 				(Some(index), Some(mod_id)) => {
 					let key = mod_id.to_lowercase();
-					if let Some(bundled) = self.bundle_refs.get(&key) {
-						return bundled::reached(bundled, index, facts, version);
+					// Feed builds decide once one fits the ticket; otherwise fall back
+					// to the lookup by id.
+					if let Some(bundled) = self.bundle_refs.get(&key)
+						&& let Some(reached) =
+							bundled::reached(bundled, index, facts, version)
+					{
+						return reached;
 					}
 					let mut candidates = vec![mod_id.to_owned()];
 					if let Some(refs) = self.mod_refs.get(&key) {
@@ -733,7 +768,7 @@ async fn check_all(state: &ApiState, checker: &mut Checker) {
 			if let Err(error) = bundled::sync(state, &feed).await {
 				tracing::warn!(error = %error, "couldn't sync the bundled mod IDs");
 			}
-			bundled::refs(&feed.mods)
+			bundled::refs(&feed)
 		}
 		Err(error) => {
 			tracing::warn!(error = %error, "couldn't fetch the bundled mod list");
@@ -786,6 +821,7 @@ async fn check_project(
 		.tickets
 		.values()
 		.chain(pending.snoozes.iter().map(|(ticket, _)| ticket))
+		.chain(pending.tracked.iter().map(|(ticket, ..)| ticket))
 		.chain(pending.incidents.iter().flat_map(|(_, tickets)| tickets))
 	{
 		facts.insert(ticket.id, facts_of(state, ticket));
@@ -847,6 +883,16 @@ async fn check_project(
 				fire_snooze(state, ticket.id, release, snooze::ENDED_BY_RELEASE).await
 		{
 			tracing::warn!(ticket = %ticket.id, error = %error, "a release snooze failed to end");
+		}
+	}
+	for (ticket, id, release) in &pending.tracked {
+		let ticket_facts = facts.get(&ticket.id).unwrap_or(&none);
+		if check.reached(ticket_facts, release.mod_id.as_deref(), &release.version)
+			&& let Err(error) =
+				fire_tracked(state, ticket.id, *id, release, None, snooze::ENDED_BY_RELEASE)
+					.await
+		{
+			tracing::warn!(ticket = %ticket.id, error = %error, "a tracked issue's release wait failed to end");
 		}
 	}
 	for (incident, attached) in &pending.incidents {
@@ -1174,6 +1220,31 @@ async fn fire_snooze(
 	Ok(true)
 }
 
+async fn fire_tracked(
+	state: &ApiState,
+	ticket_id: Uuid,
+	id: i64,
+	expected: &SnoozeRelease,
+	issue_id: Option<Uuid>,
+	reason: &'static str
+) -> SupportResult<bool> {
+	let cipher = state.support_runtime.cipher()?;
+	let txn = state.database.begin().await?;
+	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
+		return Ok(false);
+	};
+	let Some((key, release)) =
+		tracked::reopen_on_release(&txn, id, ticket.id, expected, issue_id).await?
+	else {
+		return Ok(false);
+	};
+	let ended =
+		snooze::end_tracked(&txn, cipher, ticket, &key, &release.version, reason).await?;
+	txn.commit().await?;
+	snooze::after_end(state, &ended).await;
+	Ok(true)
+}
+
 pub(in crate::api) fn fix_text(
 	incident: &support_incidents::Model,
 	project: Option<&support_projects::Model>
@@ -1207,8 +1278,49 @@ pub(in crate::api) async fn send_incident_fix(
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(false);
 	};
-	if ticket.incident_id != Some(incident.id) {
+	let Some(sent) = fix_ticket(
+		&txn,
+		cipher,
+		&settings.support,
+		incident,
+		project.as_ref(),
+		ticket
+	)
+	.await?
+	else {
 		return Ok(false);
+	};
+	txn.commit().await?;
+	let ticket = &sent.delivered.ticket;
+	after_deliver(state, &sent.delivered).await;
+	state.support_runtime.agent_events().incident_updated(
+		ticket,
+		incident.id,
+		"fix_sent"
+	);
+	snooze::wake_after(state, ticket, sent.wake, sent.moved).await;
+	Ok(true)
+}
+
+pub(in crate::api) struct FixSent {
+	pub(in crate::api) delivered: Delivered,
+	pub(in crate::api) moved: bool,
+	pub(in crate::api) wake: Option<&'static str>
+}
+
+/// Sends the incident's fix to the locked `ticket` once and resolves it. A
+/// ticket with unfinished tracked issues leaves the incident unresolved
+/// instead, so whoever works them still can.
+pub(in crate::api) async fn fix_ticket(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &SupportSettings,
+	incident: &support_incidents::Model,
+	project: Option<&support_projects::Model>,
+	ticket: support_tickets::Model
+) -> SupportResult<Option<FixSent>> {
+	if ticket.incident_id != Some(incident.id) {
+		return Ok(None);
 	}
 	let sent = SupportEvents::find()
 		.filter(support_events::Column::TicketId.eq(ticket.id))
@@ -1218,29 +1330,42 @@ pub(in crate::api) async fn send_incident_fix(
 			 support_events.data->>'incident_id' = $1",
 			[incident.id.to_string()]
 		))
-		.count(&txn)
+		.count(db)
 		.await?;
 	if sent > 0 {
-		return Ok(false);
+		return Ok(None);
 	}
-	let text = fix_text(incident, project.as_ref());
-	let mut delivered = deliver(&txn, cipher, &settings.support, ticket, &text).await?;
-	if !matches!(
+	let text = fix_text(incident, project);
+	let mut delivered = deliver(db, cipher, settings, ticket, &text).await?;
+	let live = !matches!(
 		delivered.ticket.status,
 		SupportTicketStatus::Resolved | SupportTicketStatus::Closed
-	) {
-		delivered.ticket = tickets::resolve(
-			&txn,
+	);
+	let mut moved = false;
+	let mut wake = None;
+	if live {
+		let resolved = tickets::auto_resolve(
+			db,
 			delivered.ticket.clone(),
 			SupportResolution::KnownIssue,
 			None,
 			None,
-			"incident_fix"
+			"incident_fix",
+			false
 		)
 		.await?;
+		delivered.ticket = match resolved {
+			Ok(resolved) => resolved,
+			Err(kept) => {
+				let left = incidents::leave(db, kept.ticket, None, "fix").await?;
+				moved = left.moved;
+				wake = left.wake;
+				left.ticket
+			}
+		};
 	}
 	events::write(
-		&txn,
+		db,
 		delivered.ticket.id,
 		None,
 		incidents::EVENT_KIND,
@@ -1251,14 +1376,11 @@ pub(in crate::api) async fn send_incident_fix(
 		})
 	)
 	.await?;
-	txn.commit().await?;
-	after_deliver(state, &delivered).await;
-	state.support_runtime.agent_events().incident_updated(
-		&delivered.ticket,
-		incident.id,
-		"fix_sent"
-	);
-	Ok(true)
+	Ok(Some(FixSent {
+		delivered,
+		moved,
+		wake
+	}))
 }
 
 fn shipped_match(
@@ -1311,6 +1433,19 @@ pub(in crate::api) async fn shipped(
 			fired.snoozes += 1;
 		}
 	}
+	for (ticket, id, release) in &pending.tracked {
+		if shipped_match(
+			bundles,
+			version,
+			mod_id,
+			&release.version,
+			release.mod_id.as_deref()
+		) && fire_tracked(state, ticket.id, *id, release, None, snooze::ENDED_BY_SHIPPED)
+			.await?
+		{
+			fired.snoozes += 1;
+		}
+	}
 	for (incident, attached) in &pending.incidents {
 		let Some(fixed) = incident.fixed_in_version.as_deref() else {
 			continue;
@@ -1335,12 +1470,11 @@ pub(in crate::api) async fn shipped(
 
 pub(in crate::api) async fn issue_shipped(
 	state: &ApiState,
+	project: &support_projects::Model,
 	issue: &support_issues::Model,
 	actor: i32
 ) -> SupportResult<Fired> {
-	let project_id = issue.project_id.ok_or_else(|| {
-		SupportError::conflict("no_project", "This issue has no project to ship")
-	})?;
+	let project_id = project.id;
 	let linked: Vec<Uuid> = SupportTicketIssues::find()
 		.filter(support_ticket_issues::Column::IssueId.eq(issue.id))
 		.all(&state.database)
@@ -1407,6 +1541,33 @@ pub(in crate::api) async fn issue_shipped(
 			}
 		}
 	}
+	for (id, ticket_id, release) in
+		tracked::release_waits(&state.database, project_id, Some(issue.id)).await?
+	{
+		// Without a fixed version, staff's word that the fix is out is all there is.
+		let reached = issue.fixed_in_version.as_deref().is_none_or(|version| {
+			shipped_match(
+				project.release_source == SOURCE_BUNDLES,
+				version,
+				issue.fixed_mod_id.as_deref(),
+				&release.version,
+				release.mod_id.as_deref()
+			)
+		});
+		if reached
+			&& fire_tracked(
+				state,
+				ticket_id,
+				id,
+				&release,
+				Some(issue.id),
+				snooze::ENDED_BY_SHIPPED
+			)
+			.await?
+		{
+			fired.snoozes += 1;
+		}
+	}
 	SupportNeedsYou::update_many()
 		.col_expr(
 			support_needs_you::Column::DoneAt,
@@ -1422,7 +1583,25 @@ pub(in crate::api) async fn issue_shipped(
 
 #[cfg(test)]
 mod tests {
-	use super::shipped_match;
+	use serde_json::{from_value, json};
+
+	use super::{Availability, latest_of, shipped_match};
+
+	#[test]
+	fn the_latest_modrinth_version_is_the_release() {
+		let versions = json!([
+			{
+				"version_number": "1.3.9+1.8.9-ornithe",
+				"game_versions": ["1.8.9"],
+				"loaders": ["ornithe"]
+			},
+			{ "version_number": "v1.3.8" }
+		]);
+		assert_eq!(
+			latest_of(&Availability::Modrinth(from_value(versions).unwrap())).as_deref(),
+			Some("1.3.9")
+		);
+	}
 
 	#[test]
 	fn shipped_versions_cover_older_targets_and_bundles_need_the_mod() {

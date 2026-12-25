@@ -100,6 +100,20 @@ pub(crate) struct UpsertProduct<'a> {
 	pub is_gifting_disabled: Option<bool>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub is_coupons_disabled: Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub trial: Option<ProductTrial<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ProductTrial<'a> {
+	pub enabled: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub period_value: Option<i32>,
+	/// `day`, `week`, `month` or `year`.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub period_scale: Option<&'a str>,
+	pub allow_repeat_trials: bool,
+	pub revoke_immediately_when_canceled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -228,11 +242,9 @@ pub(crate) struct OrderLine {
 	pub subscription_interval_value: Option<i32>,
 	#[serde(default)]
 	pub subscription_interval_scale: Option<String>,
-	/// Present on the order read back from the API, absent on the webhook.
+	/// Set on the line that started a trial, which pays nothing.
 	#[serde(default)]
-	pub refunded_amount: Option<i64>,
-	#[serde(default)]
-	pub refund_status: Option<String>,
+	pub trial_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +288,20 @@ pub(crate) struct Order {
 	pub lines: Vec<OrderLine>,
 	#[serde(default)]
 	pub applied_coupons: Vec<AppliedCoupon>,
+}
+
+/// The body of an `ON_TRIAL_*` webhook.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PayNowTrial {
+	pub id: String,
+	/// `created`, `active`, `canceled` or `completed`.
+	pub status: String,
+	pub product_id: String,
+	#[serde(default)]
+	pub customer: Option<Customer>,
+	/// Kept as text: a malformed timestamp must not fail the mirror.
+	#[serde(default)]
+	pub ends_at: Option<String>,
 }
 
 /// The body of an `ON_SUBSCRIPTION_*` webhook.
@@ -335,31 +361,39 @@ pub(crate) struct AppliedCoupon {
 	pub usage_amount: i64,
 }
 
+/// The body of an `ON_REFUND` webhook. Its `amount` is the original payment's,
+/// so what was refunded is read back from the API.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RefundEvent {
+	pub id: String,
+	pub order_id: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct Refund {
+	pub id: String,
+	pub status: String,
+	pub amount: i64,
+	/// Absent when the whole order was refunded.
 	#[serde(default)]
-	pub refund_amount: i64,
+	pub order_line_id: Option<String>,
+	#[serde(default)]
+	pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl Refund {
+	pub fn is_completed(&self) -> bool {
+		self.status.eq_ignore_ascii_case("completed")
+	}
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Payment {
 	pub order_id: Option<String>,
 	#[serde(default)]
-	pub refund_status: Option<String>,
-	#[serde(default)]
-	pub refunded_at: Option<DateTime<Utc>>,
-	#[serde(default)]
-	pub refunds: Vec<Refund>,
-	#[serde(default)]
 	pub chargeback_status: Option<String>,
 	#[serde(default)]
 	pub chargeback_at: Option<DateTime<Utc>>,
-}
-
-impl Payment {
-	pub fn refunded_total(&self) -> i64 {
-		self.refunds.iter().map(|refund| refund.refund_amount).sum()
-	}
 }
 
 #[derive(Debug, Deserialize)]

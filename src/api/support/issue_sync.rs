@@ -4,7 +4,7 @@ use std::{
 	time::{Duration, Instant}
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
@@ -16,6 +16,7 @@ use entities::{
 		SupportWatchSource
 	},
 	support_alerts,
+	support_events,
 	support_issues,
 	support_messages,
 	support_needs_you,
@@ -30,11 +31,13 @@ use sea_orm::{
 	ColumnTrait,
 	Condition,
 	ConnectionTrait,
+	DatabaseTransaction,
 	DbBackend,
 	DbErr,
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
+	QueryOrder,
 	QuerySelect,
 	QueryTrait,
 	Set,
@@ -52,12 +55,19 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
-		alerts::{self, FIXED_VERSION_UNANSWERED, GITHUB_FAILING, GITHUB_SUSPENDED},
+		agent::tracked,
+		alerts::{
+			self,
+			FIXED_VERSION_UNANSWERED,
+			GITHUB_FAILING,
+			GITHUB_SUSPENDED,
+			ISSUE_NOT_FILED
+		},
 		contacts,
 		copy,
 		count_comment,
 		events,
-		github::{Followed, IssueLookup, RemoteIssue},
+		github::{Followed, GitHubError, IssueLookup, RemoteIssue},
 		history,
 		incidents,
 		issue_edits,
@@ -65,6 +75,9 @@ use crate::api::{
 		player::announce_ticket,
 		push::{self, Audience, PushKind},
 		releases::{self, Delivered, SOURCE_NONE, WATCH_EVENT, after_deliver, deliver},
+		snooze,
+		staff::issue_admin::retry_filings,
+		tracker::{attach_later, force_later},
 		webhooks
 	}
 };
@@ -74,14 +87,19 @@ pub(super) const FIXED_VERSION: &str = "fixed_version";
 pub(super) const DUPLICATE_OF: &str = "duplicate_of";
 pub(super) const FILING_WINDOW: TimeDelta = TimeDelta::minutes(2);
 pub(super) const GITHUB_ERROR: &str = "github_error";
+const HELD_FOR_DRAFT: &str = "issue_draft";
 const GONE_DELETED: &str = "deleted";
 const GONE_TRANSFERRED: &str = "transferred_out";
 const TICK: Duration = Duration::from_secs(60);
 const HOURLY: Duration = Duration::from_secs(60 * 60);
+const FIRST_RETRY: TimeDelta = TimeDelta::minutes(2);
+const SLOWEST_RETRY: TimeDelta = TimeDelta::hours(6);
+pub(super) const RETRY_FOR: TimeDelta = TimeDelta::days(7);
 const RECENT_CLOSE: TimeDelta = TimeDelta::days(30);
 const REASK_AFTER: TimeDelta = TimeDelta::days(7);
 const ALERT_AFTER: TimeDelta = TimeDelta::days(14);
 const FAILURES_BEFORE_ALERT: u32 = 3;
+const LOCK_TRIES: u32 = 5;
 const CLOSING_COMMENT_WINDOW: TimeDelta = TimeDelta::minutes(2);
 const CLOSING_COMMENT_CHARS: usize = 1500;
 const DUPLICATE_QUERY: &str = concat!(
@@ -373,24 +391,48 @@ fn escape_untrusted(text: &str) -> String {
 		.replace('>', "&gt;")
 }
 
-pub(super) fn allowed_repo(state: &ApiState, repo: &str) -> Option<String> {
-	state
+pub(super) async fn allowed_repo(
+	state: &ApiState,
+	repo: &str
+) -> Result<Option<String>, DbErr> {
+	let repo = repo.trim();
+	let listed = state
 		.settings
 		.get()
 		.support
 		.github_repos
 		.iter()
-		.find(|allowed| allowed.eq_ignore_ascii_case(repo.trim()))
-		.cloned()
+		.find(|allowed| allowed.eq_ignore_ascii_case(repo))
+		.cloned();
+	if listed.is_some() || repo.is_empty() {
+		return Ok(listed);
+	}
+	let project = SupportProjects::find()
+		.filter(support_projects::Column::GithubRepo.is_not_null())
+		.filter(Expr::cust_with_values(
+			"lower(support_projects.github_repo) = lower($1)",
+			[repo.to_owned()]
+		))
+		.one(&state.database)
+		.await?;
+	Ok(project.and_then(|project| project.github_repo))
 }
 
-pub(super) fn tracker_attach(repo: &str, number: Option<i32>) {
-	tracing::trace!(
-		repo,
-		number,
-		"issue tracker attach skipped until the tracker ships"
-	);
+pub(super) async fn require_repo(state: &ApiState, repo: &str) -> SupportResult<String> {
+	allowed_repo(state, repo)
+		.await?
+		.ok_or_else(repo_not_allowed)
 }
+
+pub(super) fn repo_not_allowed() -> SupportError {
+	SupportError::unprocessable(
+		"repo_not_allowed",
+		"That repo isn't on the support allowlist. Add it in Support settings, or set \
+		 it as a project's repo."
+	)
+}
+
+pub(super) fn tracker_attach(repo: &str, number: Option<i32>) { attach_later(repo, number); }
 
 fn attach_row(row: &support_issues::Model) { tracker_attach(&row.repo, row.number); }
 
@@ -444,6 +486,45 @@ pub(super) async fn linked_tickets(
 		.filter(support_ticket_issues::Column::IssueId.eq(issue_id))
 		.all(db)
 		.await
+}
+
+/// Locks an issue and the tickets linked to it. Anything that writes to both
+/// goes through here: tickets are locked by id and before the issue, as the
+/// routes that start from a ticket do. A link added while this waited for the
+/// issue releases the locks and starts over, so no ticket is locked after it.
+pub(super) async fn lock_issue(
+	txn: &DatabaseTransaction,
+	id: Uuid
+) -> SupportResult<Option<(support_issues::Model, Vec<support_tickets::Model>)>> {
+	for _ in 0..LOCK_TRIES {
+		let attempt = txn.begin().await?;
+		let linked = SupportTicketIssues::find()
+			.select_only()
+			.column(support_ticket_issues::Column::TicketId)
+			.filter(support_ticket_issues::Column::IssueId.eq(id))
+			.into_query();
+		let mut tickets = SupportTickets::find()
+			.filter(support_tickets::Column::Id.in_subquery(linked))
+			.order_by_asc(support_tickets::Column::Id)
+			.lock_exclusive()
+			.all(&attempt)
+			.await?;
+		let Some(issue) = lock_row(&attempt, id).await? else {
+			return Ok(None);
+		};
+		let linked: HashSet<Uuid> = linked_tickets(&attempt, id)
+			.await?
+			.into_iter()
+			.map(|ticket| ticket.id)
+			.collect();
+		tickets.retain(|ticket| linked.contains(&ticket.id));
+		if tickets.len() == linked.len() {
+			attempt.commit().await?;
+			return Ok(Some((issue, tickets)));
+		}
+		attempt.rollback().await?;
+	}
+	Err(SupportError::Unavailable)
 }
 
 pub(super) async fn ask(
@@ -542,7 +623,8 @@ pub(super) async fn find_or_create(
 		count_comment_id: Set(None),
 		count_comment_due_at: Set(None),
 		after_fix_at: Set(None),
-		body_ticket_id: Set(None)
+		body_ticket_id: Set(None),
+		retry_at: Set(None)
 	}
 	.insert(db)
 	.await?;
@@ -565,7 +647,8 @@ pub(super) struct After {
 	notes: Vec<(support_tickets::Model, support_messages::Model)>,
 	fire: Vec<Uuid>,
 	rows: Vec<support_issues::Model>,
-	candidates: Vec<support_alerts::Model>
+	candidates: Vec<support_alerts::Model>,
+	moved: Vec<support_issues::Model>
 }
 
 impl After {
@@ -587,6 +670,9 @@ impl After {
 		}
 		for row in &self.rows {
 			attach_row(row);
+		}
+		for row in &self.moved {
+			force_later(&row.repo, row.number);
 		}
 		let issue_ids: Vec<Uuid> = self
 			.rows
@@ -1060,6 +1146,13 @@ pub(super) async fn move_tickets(
 			.filter(support_ticket_issues::Column::IssueId.eq(from.id))
 			.exec(db)
 			.await?;
+		db.execute(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			"UPDATE support_tracked_issues SET issue_id = $1 WHERE ticket_id = $2 AND \
+			 issue_id = $3",
+			[target.id.into(), link.ticket_id.into(), from.id.into()]
+		))
+		.await?;
 		events::write(
 			db,
 			link.ticket_id,
@@ -1104,6 +1197,8 @@ pub(super) async fn move_tickets(
 	}
 	after.rows.push(target.clone());
 	after.rows.push(from.clone());
+	after.moved.push(target.clone());
+	after.moved.push(from.clone());
 	Ok(from)
 }
 
@@ -1133,7 +1228,13 @@ async fn duplicate_target(
 		}
 	};
 	let target = duplicate_of(&data)?;
-	allowed_repo(state, &target.repo).map(|repo| Remote { repo, ..target })
+	match allowed_repo(state, &target.repo).await {
+		Ok(repo) => repo.map(|repo| Remote { repo, ..target }),
+		Err(error) => {
+			tracing::warn!(%error, repo = target.repo, "couldn't check a duplicate's repo");
+			None
+		}
+	}
 }
 
 async fn closing_reason(state: &ApiState, row: &support_issues::Model) -> Option<String> {
@@ -1249,7 +1350,7 @@ pub(super) async fn sync_state(
 		None
 	};
 	let txn = db.begin().await?;
-	let Some(row) = lock_row(&txn, row.id).await? else {
+	let Some((row, tickets)) = lock_issue(&txn, row.id).await? else {
 		return Ok(());
 	};
 	if row.gone_at.is_some() || row.state == next {
@@ -1264,7 +1365,6 @@ pub(super) async fn sync_state(
 		active.title = Set(title);
 	}
 	let row = active.update(&txn).await?;
-	let tickets = linked_tickets(&txn, row.id).await?;
 	state_events(&txn, &row, &tickets, previous).await?;
 	let mut after = After::default();
 	match next {
@@ -1366,7 +1466,7 @@ async fn gone(state: &ApiState, issue: &IssueRef, reason: &str) -> SupportResult
 	let Some(row) = find_row(&txn, issue).await? else {
 		return Ok(());
 	};
-	let Some(row) = lock_row(&txn, row.id).await? else {
+	let Some((row, tickets)) = lock_issue(&txn, row.id).await? else {
 		return Ok(());
 	};
 	if row.gone_at.is_some() {
@@ -1377,7 +1477,7 @@ async fn gone(state: &ApiState, issue: &IssueRef, reason: &str) -> SupportResult
 	active.gone_reason = Set(Some(reason.to_owned()));
 	let row = active.update(&txn).await?;
 	settle(&txn, row.id, &[]).await?;
-	for ticket in linked_tickets(&txn, row.id).await? {
+	for ticket in tickets {
 		events::write(
 			&txn,
 			ticket.id,
@@ -1527,6 +1627,25 @@ async fn suspension(state: &ApiState, suspended: bool) -> SupportResult<()> {
 	}
 }
 
+pub(super) fn retry_after(
+	error: &GitHubError,
+	issue: &support_issues::Model
+) -> Option<DateTime<FixedOffset>> {
+	error
+		.safe_to_retry()
+		.then(|| next_retry(issue.created_at, Utc::now().fixed_offset()))
+		.flatten()
+}
+
+/// Waits as long as the draft is old, so the gap doubles, and stops after a week.
+fn next_retry(
+	created_at: DateTime<FixedOffset>,
+	now: DateTime<FixedOffset>
+) -> Option<DateTime<FixedOffset>> {
+	let age = now - created_at;
+	(age < RETRY_FOR).then(|| now + age.clamp(FIRST_RETRY, SLOWEST_RETRY))
+}
+
 pub(super) async fn github_failed(state: &ApiState) {
 	let failures = state.support_runtime.github().note_failure();
 	if failures < FAILURES_BEFORE_ALERT {
@@ -1570,10 +1689,44 @@ pub(super) async fn hold(
 		held.id,
 		actor,
 		"status",
-		json!({ "from": from, "to": SupportTicketStatus::OnHold, "reason": "issue_draft" })
+		json!({ "from": from, "to": SupportTicketStatus::OnHold, "reason": HELD_FOR_DRAFT })
 	)
 	.await?;
 	Ok(held)
+}
+
+/// Ends the hold [`hold`] put on a ticket once none of its issues is a draft. A
+/// ticket held for anything else stays on hold.
+pub(super) async fn end_hold(
+	db: &impl ConnectionTrait,
+	kept: tracked::Reconciled,
+	actor: Option<i32>
+) -> Result<tracked::Reconciled, DbErr> {
+	let ticket = &kept.ticket;
+	let held = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket.id))
+		.filter(support_events::Column::Kind.eq("status"))
+		.order_by_desc(support_events::Column::Id)
+		.one(db)
+		.await?
+		.is_some_and(|event| event.data["reason"] == HELD_FOR_DRAFT);
+	if !held || ticket.incident_id.is_some() || has_draft(db, ticket.id).await? {
+		return Ok(kept);
+	}
+	snooze::end_hold(db, kept, actor, "issue_filed").await
+}
+
+pub(super) async fn has_draft(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	Ok(SupportTicketIssues::find()
+		.inner_join(SupportIssues)
+		.filter(support_ticket_issues::Column::TicketId.eq(ticket_id))
+		.filter(support_issues::Column::State.eq(SupportIssueState::Draft))
+		.count(db)
+		.await?
+		> 0)
 }
 
 enum Outcome {
@@ -1690,7 +1843,7 @@ async fn sweep_crashed_filings(state: &ApiState) -> SupportResult<()> {
 		.await?;
 	for row in stuck {
 		let txn = state.database.begin().await?;
-		let Some(row) = lock_row(&txn, row.id).await? else {
+		let Some((row, tickets)) = lock_issue(&txn, row.id).await? else {
 			continue;
 		};
 		if row.draft_reason.is_some() || row.number.is_some() {
@@ -1700,27 +1853,21 @@ async fn sweep_crashed_filings(state: &ApiState) -> SupportResult<()> {
 		active.draft_reason = Set(Some(GITHUB_ERROR.to_owned()));
 		let row = active.update(&txn).await?;
 		let mut held = Vec::new();
-		for ticket in linked_tickets(&txn, row.id).await? {
-			let ticket = SupportTickets::find_by_id(ticket.id)
-				.lock_exclusive()
-				.one(&txn)
-				.await?;
-			if let Some(ticket) = ticket {
-				events::write(
-					&txn,
-					ticket.id,
-					None,
-					EVENT_KIND,
-					json!({
-						"action": "draft",
-						"issue_id": row.id,
-						"repo": row.repo,
-						"draft_reason": GITHUB_ERROR,
-					})
-				)
-				.await?;
-				held.push(hold(&txn, ticket, None).await?);
-			}
+		for ticket in tickets {
+			events::write(
+				&txn,
+				ticket.id,
+				None,
+				EVENT_KIND,
+				json!({
+					"action": "draft",
+					"issue_id": row.id,
+					"repo": row.repo,
+					"draft_reason": GITHUB_ERROR,
+				})
+			)
+			.await?;
+			held.push(hold(&txn, ticket, None).await?);
 		}
 		txn.commit().await?;
 		for ticket in &held {
@@ -1729,6 +1876,19 @@ async fn sweep_crashed_filings(state: &ApiState) -> SupportResult<()> {
 		attach_row(&row);
 	}
 	Ok(())
+}
+
+async fn sweep_unfiled(state: &ApiState) -> SupportResult<()> {
+	let stuck = SupportIssues::find()
+		.filter(support_issues::Column::State.eq(SupportIssueState::Draft))
+		.filter(support_issues::Column::DraftReason.eq(GITHUB_ERROR))
+		.filter(support_issues::Column::GoneAt.is_null())
+		.one(&state.database)
+		.await?;
+	match stuck {
+		Some(_) => raise_once(state, ISSUE_NOT_FILED, json!({})).await,
+		None => clear_alerts(state, ISSUE_NOT_FILED).await
+	}
 }
 
 async fn sweep_questions(state: &ApiState) -> SupportResult<()> {
@@ -1838,6 +1998,12 @@ pub(in crate::api) fn spawn_issue_sync(state: ApiState) {
 			if let Err(error) = sweep_crashed_filings(&state).await {
 				tracing::warn!(%error, "the crashed issue filing sweep failed");
 			}
+			if let Err(error) = sweep_unfiled(&state).await {
+				tracing::warn!(%error, "the unfiled issue check failed");
+			}
+			if let Err(error) = retry_filings(&state).await {
+				tracing::warn!(%error, "retrying the failed GitHub filings failed");
+			}
 			if let Err(error) = issue_edits::retry_due(&state).await {
 				tracing::warn!(%error, "the GitHub issue edit retry failed");
 			}
@@ -1854,6 +2020,7 @@ pub(in crate::api) fn spawn_issue_sync(state: ApiState) {
 
 #[cfg(test)]
 mod tests {
+	use chrono::{TimeDelta, Utc};
 	use entities::sea_orm_active_enums::SupportIssueState;
 	use serde_json::json;
 
@@ -1864,6 +2031,7 @@ mod tests {
 		closed_state,
 		closing_refs,
 		duplicate_of,
+		next_retry,
 		parse
 	};
 
@@ -1872,6 +2040,16 @@ mod tests {
 			repo: repo.to_owned(),
 			number
 		}
+	}
+
+	#[test]
+	fn filing_retries_slow_down_and_stop_after_a_week() {
+		let now = Utc::now().fixed_offset();
+		let wait = |age| next_retry(now - age, now).map(|at| at - now);
+		assert_eq!(wait(TimeDelta::zero()), Some(TimeDelta::minutes(2)));
+		assert_eq!(wait(TimeDelta::minutes(30)), Some(TimeDelta::minutes(30)));
+		assert_eq!(wait(TimeDelta::days(2)), Some(TimeDelta::hours(6)));
+		assert_eq!(wait(TimeDelta::days(7)), None);
 	}
 
 	#[test]
@@ -2046,5 +2224,155 @@ mod tests {
 			"duplicateOf": null
 		}] } } } });
 		assert_eq!(duplicate_of(&empty), None);
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn moving_a_duplicates_tickets_waits_for_an_edit_without_a_deadlock() {
+		use std::time::Duration;
+
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{
+			ConnectionTrait,
+			Database,
+			DbBackend,
+			EntityTrait,
+			Statement,
+			TransactionTrait
+		};
+		use tokio::time::sleep;
+		use uuid::Uuid;
+
+		use super::{After, SupportIssues, lock_issue, move_tickets};
+		use crate::api::support::releases;
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let [contact, ticket, from, target] = [(); 4].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
+			 support_issues (id, repo, number, title, state) VALUES ('{from}', \
+			 'test/{from}', 1, 'Crash', 'closed_duplicate'), ('{target}', \
+			 'test/{from}', 2, 'Crash', 'open'); INSERT INTO support_ticket_issues \
+			 (ticket_id, issue_id) VALUES ('{ticket}', '{from}'); INSERT INTO \
+			 support_tracked_issues (ticket_id, key) VALUES ('{ticket}', 'crash')"
+		))
+		.await
+		.expect("test step");
+
+		let edit = db.begin().await.expect("test step");
+		releases::lock_ticket(&edit, ticket)
+			.await
+			.expect("test step");
+		let mover = tokio::spawn({
+			let db = db.clone();
+			async move {
+				let txn = db.begin().await.expect("test step");
+				let (from, _) = lock_issue(&txn, from)
+					.await
+					.expect("test step")
+					.expect("test step");
+				let target = SupportIssues::find_by_id(target)
+					.one(&txn)
+					.await
+					.expect("test step")
+					.expect("test step");
+				move_tickets(&txn, &from, &target, None, &mut After::default())
+					.await
+					.expect("test step");
+				txn.commit().await.expect("test step");
+			}
+		});
+		sleep(Duration::from_millis(300)).await;
+		edit.execute_unprepared(&format!(
+			"UPDATE support_tracked_issues SET issue_id = '{from}' WHERE ticket_id = \
+			 '{ticket}'"
+		))
+		.await
+		.expect("test step");
+		edit.commit().await.expect("test step");
+		mover.await.expect("test step");
+		let moved: Uuid = db
+			.query_one(Statement::from_sql_and_values(
+				DbBackend::Postgres,
+				"SELECT issue_id FROM support_tracked_issues WHERE ticket_id = $1",
+				[ticket.into()]
+			))
+			.await
+			.expect("test step")
+			.expect("test step")
+			.try_get("", "issue_id")
+			.expect("test step");
+		assert_eq!(moved, target);
+	}
+
+	#[tokio::test]
+	async fn a_link_added_while_waiting_for_the_issue_is_locked_too() {
+		use std::time::Duration;
+
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{ConnectionTrait, Database, TransactionTrait};
+		use tokio::time::sleep;
+		use uuid::Uuid;
+
+		use super::{lock_issue, lock_row};
+		use crate::api::support::releases;
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let [contact, first, second, issue] = [(); 4].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{first}', '{contact}', 'discord', 'open'), ('{second}', \
+			 '{contact}', 'discord', 'open'); INSERT INTO support_issues (id, repo, \
+			 number, title, state) VALUES ('{issue}', 'test/{issue}', 1, 'Crash', \
+			 'open'); INSERT INTO support_ticket_issues (ticket_id, issue_id) VALUES \
+			 ('{first}', '{issue}')"
+		))
+		.await
+		.expect("test step");
+
+		let link = db.begin().await.expect("test step");
+		releases::lock_ticket(&link, second)
+			.await
+			.expect("test step");
+		lock_row(&link, issue).await.expect("test step");
+		link.execute_unprepared(&format!(
+			"INSERT INTO support_ticket_issues (ticket_id, issue_id) VALUES \
+			 ('{second}', '{issue}')"
+		))
+		.await
+		.expect("test step");
+		let locker = tokio::spawn({
+			let db = db.clone();
+			async move {
+				let txn = db.begin().await.expect("test step");
+				let (_, tickets) = lock_issue(&txn, issue)
+					.await
+					.expect("test step")
+					.expect("test step");
+				let taken = db
+					.execute_unprepared(&format!(
+						"SELECT 1 FROM support_tickets WHERE id = '{second}' FOR UPDATE \
+						 NOWAIT"
+					))
+					.await
+					.is_err();
+				txn.commit().await.expect("test step");
+				(tickets.len(), taken)
+			}
+		});
+		sleep(Duration::from_millis(300)).await;
+		link.commit().await.expect("test step");
+		assert_eq!(locker.await.expect("test step"), (2, true));
 	}
 }

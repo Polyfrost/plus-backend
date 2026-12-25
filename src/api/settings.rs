@@ -2,6 +2,7 @@
 //! JSON file and cached in memory. Edits to the file apply on restart.
 
 use std::{
+	collections::BTreeMap,
 	fs,
 	io::{self, ErrorKind},
 	path::Path,
@@ -15,7 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{
-	support::settings::{SupportAgentSettings, SupportKbSettings, SupportSettings},
+	permissions::perm,
+	support::{
+		settings::{SupportAgentSettings, SupportKbSettings, SupportSettings},
+		tracker::settings::{IssueTrackerSettings, edit_versioned}
+	},
 	v1::MAX_UNCOMPRESSED_BYTES,
 };
 
@@ -27,13 +32,44 @@ const MAX_DURATION_SECS: u64 = 10 * 365 * DAY_SECS;
 #[serde(default)]
 pub(crate) struct Settings {
 	pub(crate) cluster_sharing: ClusterSharing,
+	pub(crate) premium: Premium,
 	pub(crate) chat: Chat,
 	pub(crate) outfits: Outfits,
 	pub(crate) referrals: Referrals,
 	pub(crate) perf: Perf,
+	pub(crate) social: Social,
+	pub(crate) text_filter: TextFilter,
 	pub(crate) support: SupportSettings,
 	pub(crate) support_agent: SupportAgentSettings,
 	pub(crate) support_kb: SupportKbSettings,
+	pub(crate) admin: Admin,
+	pub(crate) issue_tracker: IssueTrackerSettings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Admin {
+	pub(crate) alerts: AdminAlerts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct AdminAlerts {
+	pub(crate) token_bit_count: u32,
+	pub(crate) token_bits: u64,
+	pub(crate) bulk_revoke_players: usize,
+	pub(crate) bulk_revoke_grants: usize,
+}
+
+impl Default for AdminAlerts {
+	fn default() -> Self {
+		Self {
+			token_bit_count: 4,
+			token_bits: perm::MANAGE_PLAYERS | perm::MANAGE_STORE | perm::MANAGE_DISCOUNTS,
+			bulk_revoke_players: 10,
+			bulk_revoke_grants: 50,
+		}
+	}
 }
 
 /// What players may sync and share. Served to every player.
@@ -81,6 +117,38 @@ impl Default for ClusterSharing {
 	}
 }
 
+/// OneClient Premium perks that are not rewards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Premium {
+	/// Replace the matching `cluster_sharing` limits for members.
+	pub(crate) cluster_sharing: SubscriberSharing,
+	/// The role whose badge members show in game, as if they held it.
+	pub(crate) badge_role_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct SubscriberSharing {
+	pub(crate) max_payload_bytes: u64,
+	pub(crate) max_account_bytes: i64,
+	pub(crate) max_synced_instances: u64,
+	pub(crate) max_public_shares: u64,
+	pub(crate) max_collaborators: u64,
+}
+
+impl Default for SubscriberSharing {
+	fn default() -> Self {
+		Self {
+			max_payload_bytes: 200 * 1024 * 1024,
+			max_account_bytes: 10 * 1024 * 1024 * 1024,
+			max_synced_instances: 10,
+			max_public_shares: 25,
+			max_collaborators: 25,
+		}
+	}
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub(crate) struct Chat {
@@ -88,6 +156,8 @@ pub(crate) struct Chat {
 	pub(crate) max_message_length: usize,
 	/// Between one player's messages to a Special Chat target.
 	pub(crate) special_chat_cooldown_secs: u64,
+	pub(crate) edit_window_secs: u64,
+	pub(crate) deleted_content_retention_secs: u64,
 }
 
 impl Default for Chat {
@@ -95,6 +165,64 @@ impl Default for Chat {
 		Self {
 			max_message_length: 4000,
 			special_chat_cooldown_secs: 3 * DAY_SECS,
+			edit_window_secs: 15 * 60,
+			deleted_content_retention_secs: 30 * DAY_SECS,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct Social {
+	pub(crate) max_friends: u64,
+	pub(crate) online_debounce_secs: u64,
+	pub(crate) boot_grace_secs: u64,
+	pub(crate) encounters_enabled: bool,
+	pub(crate) encounter_threshold_secs: u64,
+	pub(crate) encounters_kept: u64,
+	pub(crate) encounter_retention_secs: u64,
+	pub(crate) activity_networks: BTreeMap<String, String>,
+}
+
+impl Default for Social {
+	fn default() -> Self {
+		Self {
+			max_friends: 1000,
+			online_debounce_secs: 90,
+			boot_grace_secs: 3 * 60,
+			encounters_enabled: true,
+			encounter_threshold_secs: 3 * 60,
+			encounters_kept: 100,
+			encounter_retention_secs: 30 * DAY_SECS,
+			activity_networks: [
+				("hypixel.net", "Hypixel"),
+				("cubecraft.net", "CubeCraft"),
+				("wynncraft.com", "Wynncraft"),
+				("minehut.com", "Minehut"),
+				("manacube.com", "ManaCube"),
+				("minemen.club", "Minemen"),
+				("pvp.land", "PvP Land"),
+				("2b2t.org", "2b2t"),
+			]
+			.into_iter()
+			.map(|(host, name)| (host.to_owned(), name.to_owned()))
+			.collect(),
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct TextFilter {
+	pub(crate) blocked_words: Vec<String>,
+	pub(crate) block_links: bool,
+}
+
+impl Default for TextFilter {
+	fn default() -> Self {
+		Self {
+			blocked_words: Vec::new(),
+			block_links: true,
 		}
 	}
 }
@@ -146,22 +274,46 @@ impl Default for Perf {
 }
 
 impl Settings {
+	pub(crate) fn sharing_limits(&self, subscribed: bool) -> ClusterSharing {
+		let mut limits = self.cluster_sharing.clone();
+		if subscribed {
+			let perks = &self.premium.cluster_sharing;
+			limits.max_payload_bytes = perks.max_payload_bytes;
+			limits.max_account_bytes = perks.max_account_bytes;
+			limits.max_synced_instances = perks.max_synced_instances;
+			limits.max_public_shares = perks.max_public_shares;
+			limits.max_collaborators = perks.max_collaborators;
+		}
+		limits
+	}
+
 	fn validate(&self) -> Result<(), SettingsError> {
 		let sharing = &self.cluster_sharing;
+		let perks = &self.premium.cluster_sharing;
 		let durations = [
 			sharing.public_share_ttl_secs,
 			sharing.write_window_secs,
 			sharing.tombstone_retention_secs,
 			self.chat.special_chat_cooldown_secs,
+			self.chat.edit_window_secs,
+			self.chat.deleted_content_retention_secs,
 			self.referrals.redeem_window_secs,
+			self.social.online_debounce_secs,
+			self.social.boot_grace_secs,
+			self.social.encounter_threshold_secs,
+			self.social.encounter_retention_secs,
 		];
 		let rules = [
 			(
-				(1..=MAX_UNCOMPRESSED_BYTES).contains(&sharing.max_payload_bytes),
-				"cluster_sharing.max_payload_bytes must be between 1 byte and the 256 MiB uncompressed archive limit",
+				(1..=MAX_UNCOMPRESSED_BYTES).contains(&sharing.max_payload_bytes)
+					&& (1..=MAX_UNCOMPRESSED_BYTES).contains(&perks.max_payload_bytes),
+				"max_payload_bytes must be between 1 byte and the 256 MiB uncompressed \
+				 archive limit",
 			),
 			(
-				sharing.max_account_bytes > 0 && sharing.large_write_bytes >= 0,
+				sharing.max_account_bytes > 0
+					&& perks.max_account_bytes > 0
+					&& sharing.large_write_bytes >= 0,
 				"Byte limits must not be negative",
 			),
 			(
@@ -178,6 +330,32 @@ impl Settings {
 			),
 			(self.outfits.max_outfits > 0, "outfits.max_outfits must be positive"),
 			(
+				self.admin.alerts.token_bit_count > 0
+					&& self.admin.alerts.bulk_revoke_players > 0
+					&& self.admin.alerts.bulk_revoke_grants > 0,
+				"admin.alerts thresholds must be positive",
+			),
+			(
+				self.social.encounter_threshold_secs > 0,
+				"social.encounter_threshold_secs must be positive",
+			),
+			(
+				self.social.activity_networks.iter().all(|(host, name)| {
+					!host.is_empty()
+						&& !host.starts_with('.')
+						&& *host == host.to_ascii_lowercase()
+						&& !name.trim().is_empty()
+				}),
+				"social.activity_networks needs lowercase hosts without a leading dot and a name for each",
+			),
+			(
+				self.text_filter
+					.blocked_words
+					.iter()
+					.all(|word| !word.trim().is_empty()),
+				"text_filter.blocked_words must not hold empty entries",
+			),
+			(
 				durations.iter().all(|&secs| secs <= MAX_DURATION_SECS),
 				"Durations must be at most 10 years",
 			),
@@ -189,6 +367,7 @@ impl Settings {
 			.validate()
 			.and_then(|()| self.support_agent.validate())
 			.and_then(|()| self.support_kb.validate())
+			.and_then(|()| self.issue_tracker.validate())
 			.map_err(|message| SettingsError::Invalid(message.to_owned()))
 	}
 }
@@ -251,7 +430,10 @@ impl SharedSettings {
 		&self,
 		patch: Value,
 	) -> Result<(Arc<Settings>, Arc<Settings>), SettingsError> {
-		self.update_with(|value| merge(value, patch), |_, _| Ok::<_, SettingsError>(()))
+		self.update_with(
+			|value| edit_versioned(value, false, |value| merge(value, patch)),
+			|_, _| Ok::<_, SettingsError>(()),
+		)
 	}
 
 	pub(crate) fn update_with<E: From<SettingsError>>(
@@ -355,6 +537,18 @@ mod tests {
 		.expect("valid patch");
 		assert!(settings.cluster_sharing.enabled);
 		assert!(!settings.perf.profiles_enabled);
+	}
+
+	#[test]
+	fn subscribers_get_their_own_quotas() {
+		let settings = patched(
+			&Settings::default(),
+			json!({ "premium": { "cluster_sharing": { "max_synced_instances": 20 } } }),
+		)
+		.expect("valid patch");
+		assert_eq!(settings.sharing_limits(false).max_synced_instances, 2);
+		assert_eq!(settings.sharing_limits(true).max_synced_instances, 20);
+		assert_eq!(settings.sharing_limits(true).writes_per_window, 240);
 	}
 
 	#[test]

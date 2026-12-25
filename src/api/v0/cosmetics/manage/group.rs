@@ -164,7 +164,7 @@ async fn endpoint(
 ) -> Result<StatusCode, GroupError> {
 	use entities::{
 		cosmetic, cosmetic_allowed_slot, cosmetic_group, cosmetic_group_allowed_slot,
-		discount_target, prelude::*, product_region_price, product_settings, transaction_line,
+		discount_target, player_cosmetic_height, prelude::*, product_region_price, product_settings, transaction_line,
 	};
 
 	let name = body.group.trim().to_string();
@@ -195,6 +195,8 @@ async fn endpoint(
 		name: Set(name),
 		r#type: Set(cosmetic.r#type.clone()),
 		enabled: Set(cosmetic.enabled),
+		height_min: Set(cosmetic.height_min),
+		height_max: Set(cosmetic.height_max),
 		..Default::default()
 	}
 	.insert(&txn)
@@ -236,6 +238,12 @@ async fn endpoint(
 		.filter(discount_target::Column::CosmeticId.eq(cosmetic.id))
 		.exec(&txn)
 		.await?;
+	PlayerCosmeticHeight::update_many()
+		.col_expr(player_cosmetic_height::Column::CosmeticGroupId, Expr::value(group.id))
+		.col_expr(player_cosmetic_height::Column::CosmeticId, no_cosmetic.clone())
+		.filter(player_cosmetic_height::Column::CosmeticId.eq(cosmetic.id))
+		.exec(&txn)
+		.await?;
 	// Past sales too, so stock and per-customer limits keep counting them.
 	TransactionLine::update_many()
 		.col_expr(transaction_line::Column::CosmeticGroupId, Expr::value(group.id))
@@ -249,6 +257,8 @@ async fn endpoint(
 	// Grouped rows stay enabled; the group carries visibility.
 	active.enabled = Set(true);
 	active.variant_name = Set(body.variant_name);
+	active.height_min = Set(None);
+	active.height_max = Set(None);
 	active.update(&txn).await?;
 
 	txn.commit().await?;

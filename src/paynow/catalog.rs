@@ -12,6 +12,10 @@ pub(crate) fn bundle_slug(bundle_id: i32) -> String {
 	format!("bundle-{bundle_id}")
 }
 
+pub(crate) fn plan_slug(plan_id: i32) -> String {
+	format!("plan-{plan_id}")
+}
+
 pub(crate) fn tag_slug(tag_id: i32) -> String {
 	format!("tag-{tag_id}")
 }

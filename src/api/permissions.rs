@@ -1,6 +1,8 @@
 //! Role based access: every role carries u64 permission flags, and a player
 //! holds the union of their roles' flags.
 
+use std::collections::HashMap;
+
 use aide::OperationInput;
 use axum::{
 	extract::FromRequestParts,
@@ -12,6 +14,7 @@ use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Que
 
 use crate::api::{
 	ApiState,
+	admin_audit::{self, Actor, Via},
 	api_tokens::{OPENAPI_SECURITY_NAME, TOKEN_HEADER},
 	rate_limit::{ClientAddress, address_key},
 	v0::account::{AuthenticatedPlayer, TokenAccess, has_player_credential},
@@ -56,7 +59,10 @@ pub(crate) mod perm {
 	pub(crate) const ASSIGN_SUPPORT: u64 = 1 << 20;
 	pub(crate) const SUPPORT_DEV: u64 = 1 << 21;
 	pub(crate) const SUPPORT_AGENT: u64 = 1 << 22;
+	pub(crate) const MODERATE_CHAT: u64 = 1 << 23;
 	pub(crate) const VIEW_REPORTS: u64 = 1 << 24;
+	pub(crate) const VIEW_ISSUES: u64 = 1 << 25;
+	pub(crate) const MANAGE_ISSUES: u64 = 1 << 26;
 
 	/// Everything that works from the catalogue, which may therefore read it.
 	pub(crate) const CATALOG_READERS: u64 = MANAGE_STORE
@@ -119,6 +125,34 @@ pub(crate) fn may_manage_member(actor: &[role::Model], target: &[role::Model]) -
 	union(target) & perm::ADMINISTRATOR == 0 && top(target) < top(actor)
 }
 
+pub(crate) const OUTRANKED: &str = "You can only edit players ranked below you";
+
+/// Whether `caller` may edit every one of these players: themselves, or
+/// anyone ranked below them.
+pub(crate) async fn outranks_all(
+	db: &impl ConnectionTrait,
+	caller: &Caller,
+	player_ids: &[i32],
+) -> Result<bool, DbErr> {
+	let (own_id, own_roles) = match caller {
+		Caller::Player(actor) => (Some(actor.id), roles_of(db, actor.id).await?),
+		Caller::Key { role, .. } => (None, Vec::from_iter(role.clone())),
+	};
+	let mut roles: HashMap<i32, Vec<role::Model>> = HashMap::new();
+	for (held, role) in UserRole::find()
+		.filter(user_role::Column::UserId.is_in(player_ids.iter().copied()))
+		.find_also_related(Role)
+		.all(db)
+		.await?
+	{
+		roles.entry(held.user_id).or_default().extend(role);
+	}
+	Ok(player_ids
+		.iter()
+		.filter(|id| Some(**id) != own_id)
+		.all(|id| may_manage_member(&own_roles, roles.get(id).map_or(&[], Vec::as_slice))))
+}
+
 /// Flags an API token may never hold: each would let a service grant itself
 /// more, and role management is for people in the hierarchy.
 pub(crate) const KEY_FORBIDDEN: u64 =
@@ -130,14 +164,18 @@ pub enum Caller {
 	/// A player signed in to the dashboard.
 	Player(user::Model),
 	/// An external service, by its API token.
-	Key { id: i32, label: String },
+	Key {
+		id: i32,
+		label: String,
+		role: Option<role::Model>,
+	},
 }
 
 impl std::fmt::Display for Caller {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			Self::Player(player) => write!(f, "player {}", player.minecraft_uuid),
-			Self::Key { id, label } => write!(f, "api token {id} ({label})"),
+			Self::Key { id, label, .. } => write!(f, "api token {id} ({label})"),
 		}
 	}
 }
@@ -188,7 +226,7 @@ impl<const P: u64> FromRequestParts<ApiState> for Require<P> {
 /// A dashboard player, or a service's API token, holding any flag in `P`: for
 /// reads several otherwise unrelated permissions depend on.
 #[derive(Debug)]
-pub struct RequireAny<const P: u64>;
+pub struct RequireAny<const P: u64>(pub Caller);
 
 impl<const P: u64> OperationInput for RequireAny<P> {
 	fn operation_input(
@@ -214,7 +252,7 @@ impl<const P: u64> FromRequestParts<ApiState> for RequireAny<P> {
 		if !has(granted, perm::ADMINISTRATOR) && granted & P == 0 {
 			return Err(denied(&caller));
 		}
-		Ok(Self)
+		Ok(Self(caller))
 	}
 }
 
@@ -232,6 +270,7 @@ pub(in crate::api) async fn authenticate(
 	state: &ApiState,
 	required: u64,
 ) -> Result<(Caller, u64), Response> {
+	admin_audit::note_gated();
 	// A key only counts when no player credential is sent, so a service
 	// that forwards a player's token alongside its own acts as the player.
 	if !has_player_credential(parts)
@@ -270,18 +309,18 @@ async fn key_caller(
 	let Some(resolved) = state.api_tokens.resolve(key, address_key(ip)).await else {
 		return Err((StatusCode::UNAUTHORIZED, "Invalid or revoked API token").into_response());
 	};
+	admin_audit::note_actor(Actor::Token(resolved.id), Via::Api);
 	if required & KEY_FORBIDDEN != 0 {
 		return Err(forbidden("API token does not have permission"));
 	}
 
-	// Masked even though creation refuses them, so a hand-edited row cannot
-	// smuggle in ADMINISTRATOR's bypass.
 	Ok((
 		Caller::Key {
 			id: resolved.id,
 			label: resolved.label.clone(),
+			role: resolved.role.clone(),
 		},
-		resolved.permissions & !KEY_FORBIDDEN,
+		resolved.permissions(),
 	))
 }
 
@@ -320,6 +359,7 @@ mod tests {
 
 	fn role(position: i32, permissions: u64) -> entities::role::Model {
 		entities::role::Model {
+			badge_asset_id: None,
 			id: position,
 			name: format!("r{position}"),
 			color: None,

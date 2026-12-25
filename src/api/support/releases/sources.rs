@@ -1,4 +1,5 @@
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
 	io::{Cursor, Read},
 	time::Duration
@@ -50,6 +51,28 @@ pub(super) struct ModrinthVersion {
 	pub(super) game_versions: Vec<String>,
 	#[serde(default)]
 	pub(super) loaders: Vec<String>
+}
+
+impl ModrinthVersion {
+	/// The number without the `+{mc}-{loader}` or `+{loader}` that tells a release's
+	/// files apart.
+	pub(super) fn release(&self) -> &str {
+		let number = self.version_number.trim();
+		number
+			.rsplit_once('+')
+			.filter(|(_, file)| {
+				// other mods put their own version after the `+`, so only cut what
+				// Modrinth lists for this file.
+				let (minecraft, loader) = file
+					.rsplit_once('-')
+					.map_or((None, *file), |(minecraft, loader)| (Some(minecraft), loader));
+				self.loaders.iter().any(|known| known == loader)
+					&& minecraft.is_none_or(|minecraft| {
+						self.game_versions.iter().any(|known| known == minecraft)
+					})
+			})
+			.map_or(number, |(release, _)| release)
+	}
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -121,18 +144,31 @@ pub(super) struct BundledMod {
 
 #[derive(Debug, Default)]
 pub(super) struct BundleIndex {
-	packs: HashMap<(String, String), Vec<BundledMod>>,
+	pub(super) packs: HashMap<(String, String), Vec<BundledMod>>,
 	slugs: HashMap<String, String>
 }
 
 impl BundleIndex {
-	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+	fn project_id(&self, project: &str) -> String {
 		let lowered = project.to_lowercase();
-		let project = match self.slugs.get(&lowered) {
-			Some(id) => id.as_str(),
-			None if project.contains('/') => lowered.as_str(),
-			None => project
-		};
+		match self.slugs.get(&lowered) {
+			Some(id) => id.clone(),
+			None if project.contains('/') => lowered,
+			None => project.to_owned()
+		}
+	}
+
+	/// Any pack the facts fit ships the project, whatever its version.
+	pub(super) fn ships(&self, facts: &Facts, project: &str) -> bool {
+		let project = self.project_id(project);
+		self.packs
+			.iter()
+			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
+			.any(|(_, mods)| mods.iter().any(|bundled| bundled.project == project))
+	}
+
+	pub(super) fn has(&self, facts: &Facts, project: &str, target: &str) -> bool {
+		let project = self.project_id(project);
 		self.packs
 			.iter()
 			.filter(|((minecraft, loader), _)| facts.fits(minecraft, loader))
@@ -204,6 +240,9 @@ pub(super) struct FeedBuild {
 	pub(super) loader: Option<String>,
 	#[serde(default)]
 	pub(super) url: Option<String>,
+	/// The packwiz id the bundle index lists this file under; see `read_index`.
+	#[serde(default)]
+	pub(super) id: Option<String>,
 	#[serde(default, rename = "modIds")]
 	pub(super) mod_ids: Vec<String>
 }
@@ -239,7 +278,7 @@ pub(super) struct GitHubRelease {
 	pub(super) html_url: Option<String>
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PackVersion {
 	Modrinth(String),
 	Tag(String)
@@ -269,6 +308,18 @@ pub(super) fn version_ref(url: &str) -> Option<(String, String)> {
 	(!project.is_empty() && !version.is_empty()).then_some((project, version))
 }
 
+/// Older Modrinth file URLs carry the version number where newer ones carry the ID.
+/// One such value in a lookup by ID makes Modrinth refuse the whole batch.
+fn pack_version(segment: String) -> PackVersion {
+	let id = segment.len() == 8 && segment.bytes().all(|byte| byte.is_ascii_alphanumeric());
+	if id {
+		return PackVersion::Modrinth(segment);
+	}
+	PackVersion::Tag(
+		urlencoding::decode(&segment).map_or_else(|_| segment.clone(), Cow::into_owned)
+	)
+}
+
 pub(super) fn github_ref(url: &str) -> Option<(String, String)> {
 	let rest = url
 		.strip_prefix("https://github.com/")
@@ -283,6 +334,15 @@ pub(super) fn github_ref(url: &str) -> Option<(String, String)> {
 	parts.next()?;
 	(!owner.is_empty() && !repo.is_empty() && !tag.is_empty())
 		.then(|| (format!("{owner}/{repo}").to_lowercase(), tag))
+}
+
+/// The project a bundle index file is keyed by: its packwiz id for a Modrinth
+/// download, as `read_index` does, so feed builds and the index agree.
+pub(super) fn index_project(url: &str, id: Option<&str>) -> Option<String> {
+	match (version_ref(url), id) {
+		(Some(_), Some(id)) => Some(id.to_owned()),
+		_ => bundle_project(url)
+	}
 }
 
 pub(super) fn bundle_project(url: &str) -> Option<String> {
@@ -313,9 +373,9 @@ fn read_index(bytes: Vec<u8>) -> Result<Vec<PackMod>, SourceError> {
 		.filter_map(|file| {
 			file.downloads.iter().find_map(|url| {
 				version_ref(url)
-					.map(|(project, version_id)| PackMod {
+					.map(|(project, version)| PackMod {
 						project: file.id.clone().unwrap_or(project),
-						version: PackVersion::Modrinth(version_id)
+						version: pack_version(version)
 					})
 					.or_else(|| {
 						github_ref(url).map(|(project, tag)| PackMod {
@@ -483,18 +543,20 @@ impl Sources {
 						.collect()
 				)
 				.await?;
+				// A version Modrinth didn't name stays in with no number, so the pack
+				// still ships the mod but never counts as having a fix.
 				let named = mods
 					.into_iter()
-					.filter_map(|entry| {
+					.map(|entry| {
 						let version = match entry.version {
 							PackVersion::Modrinth(id) =>
-								self.version_numbers.get(&id)?.clone(),
+								self.version_numbers.get(&id).cloned().unwrap_or_default(),
 							PackVersion::Tag(tag) => tag
 						};
-						Some(BundledMod {
+						BundledMod {
 							version,
 							project: entry.project
-						})
+						}
 					})
 					.collect();
 				index
@@ -567,11 +629,15 @@ mod tests {
 	use serde_json::json;
 
 	use super::{
+		super::super::logs::parse,
 		BundleIndex,
 		BundledMod,
 		Facts,
 		ModrinthVersion,
+		PackVersion,
+		index_project,
 		modrinth_out,
+		pack_version,
 		version_ref
 	};
 
@@ -636,6 +702,20 @@ mod tests {
 	}
 
 	#[test]
+	fn version_numbers_in_old_urls_are_not_looked_up_as_ids() {
+		assert_eq!(
+			pack_version("sONVk6J8".to_owned()),
+			PackVersion::Modrinth("sONVk6J8".to_owned())
+		);
+		for segment in ["1.1.1+1.17", "1.1.1%2B1.17"] {
+			assert_eq!(
+				pack_version(segment.to_owned()),
+				PackVersion::Tag("1.1.1+1.17".to_owned())
+			);
+		}
+	}
+
+	#[test]
 	fn bundles_match_the_players_pack() {
 		let mut index = BundleIndex::default();
 		index
@@ -658,5 +738,42 @@ mod tests {
 			..facts
 		};
 		assert!(!index.has(&other, "abc", "1.0.0"));
+	}
+
+	#[test]
+	fn log_only_ornithe_tickets_match_the_ornithe_bundle() {
+		let mut index = BundleIndex::default();
+		index
+			.packs
+			.insert(("1.8.9".to_owned(), "ornithe".to_owned()), vec![BundledMod {
+				project: "betterhurtcam".to_owned(),
+				version: "1.15.3".to_owned()
+			}]);
+		let log = "[main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
+		           0.16.14\n[main/INFO]: Loading 2 mods:\n\t- betterhurtcam 1.15.2\n\t- \
+		           osl 0.16.3\n";
+		let parsed = parse(log, "latest.log");
+		let summary = json!({
+			"minecraft_version": parsed.minecraft_version,
+			"loader": parsed.loader
+		});
+		let facts = Facts::of(None, Some(&summary));
+		assert!(index.has(&facts, "betterhurtcam", "1.15.3"));
+		assert!(!index.has(&facts, "betterhurtcam", "1.15.4"));
+	}
+
+	#[test]
+	fn feed_builds_key_by_the_packwiz_id() {
+		let modrinth = "https://cdn.modrinth.com/data/DQKdq5re/versions/LkOyvGps/a.jar";
+		let github = "https://github.com/Polyfrost/AutoText/releases/download/0.1.2/a.jar";
+		assert_eq!(
+			index_project(modrinth, Some("betterhurtcam")).as_deref(),
+			Some("betterhurtcam")
+		);
+		assert_eq!(index_project(modrinth, None).as_deref(), Some("DQKdq5re"));
+		assert_eq!(
+			index_project(github, Some("polyfrost-autotext")).as_deref(),
+			Some("polyfrost/autotext")
+		);
 	}
 }

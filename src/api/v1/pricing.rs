@@ -289,12 +289,13 @@ async fn set_override(
 		.filter(product_region_price::Column::PaynowRegionId.eq(&region))
 		.one(&state.database)
 		.await?;
-	let (cosmetic_id, cosmetic_group_id, bundle_id) = key.columns();
+	let (cosmetic_id, cosmetic_group_id, bundle_id, plan_id) = key.columns();
 	product_region_price::ActiveModel {
 		id: existing.map_or(ActiveValue::NotSet, |row| ActiveValue::Unchanged(row.id)),
 		cosmetic_id: Set(cosmetic_id),
 		cosmetic_group_id: Set(cosmetic_group_id),
 		bundle_id: Set(bundle_id),
+		plan_id: Set(plan_id),
 		paynow_region_id: Set(region),
 		price_minor: Set(body.price_minor),
 	}

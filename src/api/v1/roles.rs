@@ -10,11 +10,12 @@ use aide::{
 };
 use axum::{
 	Json,
+	body::{Body, to_bytes},
 	extract::{Path, Query, State},
 	http::StatusCode,
 	response::IntoResponse,
 };
-use entities::{cosmetic, prelude::*, role, user, user_role};
+use entities::{api_token, cosmetic, prelude::*, role, user, user_role};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait, ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
@@ -22,14 +23,18 @@ use sea_orm::{
 	sea_query::OnConflict,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
 	api::{
 		ApiState,
-		permissions::{self, Require, RequirePlayer, perm},
+		admin_alerts::{self, POWERFUL},
+		admin_audit::{self, HighRisk},
+		permissions::{self, KEY_FORBIDDEN, Require, RequireAny, RequirePlayer, perm},
 		v0::{
 			account::AuthenticatedPlayer,
+			collections::{StoreAssetError, store_asset},
 			cosmetics::{
 				grant::{notify, split_emotes},
 				owned_ids,
@@ -58,6 +63,10 @@ pub enum RoleError {
 		 permissions you have"
 	)]
 	Hierarchy,
+	#[error("A badge is a PNG body, at most 256 KiB")]
+	InvalidBadge,
+	#[error("Unable to store the badge: {0}")]
+	Storage(#[from] StoreAssetError),
 	#[error("Unable to query database: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
 }
@@ -67,13 +76,14 @@ impl IntoResponse for RoleError {
 		// Not `admin_error_response`: `/v1/me` answers any player.
 		crate::api::error_response(
 			match self {
-				Self::InvalidName | Self::InvalidColor | Self::InvalidPermissions => {
-					StatusCode::BAD_REQUEST
-				}
+				Self::InvalidName
+				| Self::InvalidColor
+				| Self::InvalidPermissions
+				| Self::InvalidBadge => StatusCode::BAD_REQUEST,
 				Self::NameTaken => StatusCode::CONFLICT,
 				Self::NotFound => StatusCode::NOT_FOUND,
 				Self::Hierarchy => StatusCode::FORBIDDEN,
-				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Database(_) | Self::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
 			},
 			self,
 		)
@@ -91,6 +101,9 @@ pub struct RoleInfo {
 	/// u64 permission flags as a decimal string, since JSON numbers lose
 	/// precision above 2^53.
 	permissions: String,
+	/// The monochrome in-game icon, tinted with `color`; served at
+	/// `/v0/asset/{id}`.
+	badge_asset_id: Option<i32>,
 }
 
 impl From<role::Model> for RoleInfo {
@@ -101,6 +114,7 @@ impl From<role::Model> for RoleInfo {
 			name: value.name,
 			color: value.color,
 			position: value.position,
+			badge_asset_id: value.badge_asset_id,
 		}
 	}
 }
@@ -160,6 +174,23 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/roles", post_with(self::create, doc("createRole", "Create a role")))
 		.api_route("/roles/{id}", put_with(self::update, doc("updateRole", "Replace a role")))
 		.api_route("/roles/{id}", delete_with(self::delete, doc("deleteRole", "Delete a role")))
+		.api_route(
+			"/roles/{id}/badge",
+			put_with(
+				self::set_badge,
+				doc(
+					"setRoleBadge",
+					"Upload a role's in-game badge as a PNG body",
+				),
+			),
+		)
+		.api_route(
+			"/roles/{id}/badge",
+			delete_with(
+				self::remove_badge,
+				doc("removeRoleBadge", "Remove a role's badge"),
+			),
+		)
 		.api_route(
 			"/roles/{id}/members",
 			get_with(self::members, doc("listRoleMembers", "List a role's members")),
@@ -255,6 +286,42 @@ async fn refresh_wardrobe(state: &ApiState, player: &user::Model) -> Result<(), 
 	Ok(())
 }
 
+async fn note_wider_tokens(
+	state: &ApiState,
+	role: &role::Model,
+	gained: u64,
+) -> Result<(), RoleError> {
+	if gained & !KEY_FORBIDDEN == 0
+		|| !admin_alerts::wide_token(
+			&state.settings.get().admin.alerts,
+			permissions::flags(role) & !KEY_FORBIDDEN,
+		) {
+		return Ok(());
+	}
+	let labels: Vec<String> = ApiToken::find()
+		.filter(api_token::Column::RoleId.eq(role.id))
+		.filter(api_token::Column::RevokedAt.is_null())
+		.order_by_asc(api_token::Column::Id)
+		.all(&state.database)
+		.await?
+		.into_iter()
+		.map(|token| token.label)
+		.collect();
+	if !labels.is_empty() {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::API_TOKEN,
+			object: format!("role:{}", role.id),
+			details: json!({
+				"role_id": role.id,
+				"role": role.name,
+				"label": labels.join(", "),
+				"permissions": permissions::flags(role).to_string(),
+			}),
+		});
+	}
+	Ok(())
+}
+
 async fn find_role(state: &ApiState, id: i32) -> Result<role::Model, RoleError> {
 	Role::find_by_id(id)
 		.one(&state.database)
@@ -287,7 +354,7 @@ async fn me(
 #[tracing::instrument(level = "debug", skip(state, _auth))]
 async fn list(
 	State(state): State<ApiState>,
-	_auth: Require<{ perm::MANAGE_ROLES }>,
+	_auth: RequireAny<{ perm::MANAGE_ROLES | perm::MANAGE_API_TOKENS }>,
 ) -> Result<Json<Vec<RoleInfo>>, RoleError> {
 	Ok(Json(
 		Role::find()
@@ -320,6 +387,7 @@ async fn create(
 	.exec_with_returning(&state.database)
 	.await
 	.map_err(name_taken)?;
+	admin_audit::note_target("role_id", created.id);
 
 	tracing::info!(id = created.id, name = %created.name, by = %actor.minecraft_uuid, "Created a role");
 
@@ -340,6 +408,8 @@ async fn update(
 	guard(&state, &actor, body.position, flags).await?;
 
 	let toggled = equips_any(permissions::flags(&existing)) != equips_any(flags);
+	let gained = flags & !permissions::flags(&existing);
+	let added = gained & POWERFUL;
 	let mut active: role::ActiveModel = existing.into();
 	active.name = Set(body.name);
 	active.color = Set(body.color);
@@ -348,9 +418,26 @@ async fn update(
 	let updated = active.update(&state.database).await.map_err(name_taken)?;
 
 	tracing::info!(id, name = %updated.name, by = %actor.minecraft_uuid, "Updated a role");
+	state.api_tokens.resolved.invalidate_all();
+	note_wider_tokens(&state, &updated, gained).await?;
 
-	if toggled {
-		refresh_wardrobes(&state, role_members(&state, id).await?);
+	if toggled || added != 0 {
+		let members = role_members(&state, id).await?;
+		if added != 0 && !members.is_empty() {
+			admin_audit::note_alert(HighRisk {
+				action: admin_alerts::ROLE_POWERED,
+				object: format!("role:{id}"),
+				details: json!({
+					"role_id": id,
+					"role": updated.name,
+					"added": added.to_string(),
+					"members": members.len(),
+				}),
+			});
+		}
+		if toggled {
+			refresh_wardrobes(&state, members);
+		}
 	}
 
 	Ok(Json(updated.into()))
@@ -371,10 +458,75 @@ async fn delete(
 		Vec::new()
 	};
 	Role::delete_by_id(id).exec(&state.database).await?;
+	state.api_tokens.resolved.invalidate_all();
 	refresh_wardrobes(&state, affected);
 	tracing::info!(id, name = %existing.name, by = %actor.minecraft_uuid, "Deleted a role");
 
 	Ok(StatusCode::NO_CONTENT)
+}
+
+const BADGE_LIMIT: usize = 256 * 1024;
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+#[tracing::instrument(level = "debug", skip(state, body))]
+async fn set_badge(
+	State(state): State<ApiState>,
+	RequirePlayer(actor): RequirePlayer<{ perm::MANAGE_ROLES }>,
+	Path(id): Path<i32>,
+	body: Body,
+) -> Result<Json<RoleInfo>, RoleError> {
+	let existing = find_role(&state, id).await?;
+	guard(
+		&state,
+		&actor,
+		existing.position,
+		permissions::flags(&existing),
+	)
+	.await?;
+
+	let badge = to_bytes(body, BADGE_LIMIT)
+		.await
+		.ok()
+		.filter(|data| data.starts_with(PNG_MAGIC))
+		.ok_or(RoleError::InvalidBadge)?;
+
+	let asset_id = store_asset(
+		&state,
+		&badge,
+		Some("image/png".to_owned()),
+		"png",
+		"badges",
+	)
+	.await?;
+	let mut active: role::ActiveModel = existing.into();
+	active.badge_asset_id = Set(Some(asset_id));
+	let updated = active.update(&state.database).await?;
+	tracing::info!(id, by = %actor.minecraft_uuid, "Set a role badge");
+
+	Ok(Json(updated.into()))
+}
+
+#[tracing::instrument(level = "debug", skip(state))]
+async fn remove_badge(
+	State(state): State<ApiState>,
+	RequirePlayer(actor): RequirePlayer<{ perm::MANAGE_ROLES }>,
+	Path(id): Path<i32>,
+) -> Result<Json<RoleInfo>, RoleError> {
+	let existing = find_role(&state, id).await?;
+	guard(
+		&state,
+		&actor,
+		existing.position,
+		permissions::flags(&existing),
+	)
+	.await?;
+
+	let mut active: role::ActiveModel = existing.into();
+	active.badge_asset_id = Set(None);
+	let updated = active.update(&state.database).await?;
+	tracing::info!(id, by = %actor.minecraft_uuid, "Removed a role badge");
+
+	Ok(Json(updated.into()))
 }
 
 #[tracing::instrument(level = "debug", skip(state, _auth))]
@@ -434,7 +586,7 @@ async fn assign(
 	// Players who never logged in can still be given a role ahead of time.
 	let player = User::get_or_create(&state.database, player).await?;
 	guard_member(&state, &actor, &player).await?;
-	UserRole::insert(user_role::ActiveModel {
+	let inserted = UserRole::insert(user_role::ActiveModel {
 		user_id: Set(player.id),
 		role_id: Set(id),
 	})
@@ -444,9 +596,21 @@ async fn assign(
 			.to_owned(),
 	)
 	.exec_without_returning(&state.database)
-	.await?;
+	.await?
+		> 0;
 
 	tracing::info!(role = %role.name, player = %player.minecraft_uuid, by = %actor.minecraft_uuid, "Assigned a role");
+	if inserted && permissions::flags(&role) & POWERFUL != 0 {
+		admin_audit::note_alert(HighRisk {
+			action: admin_alerts::ROLE_GIVEN,
+			object: format!("role:{id}:{}", player.minecraft_uuid),
+			details: json!({
+				"role_id": id,
+				"role": role.name,
+				"player": player.minecraft_uuid,
+			}),
+		});
+	}
 	if equips_any(permissions::flags(&role)) {
 		refresh_wardrobes(&state, vec![player]);
 	}

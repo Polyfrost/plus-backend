@@ -57,6 +57,7 @@ use crate::{
 			SupportError,
 			SupportResult,
 			agent::fanout,
+			cards::Card,
 			choices::Settled,
 			contacts,
 			copy,
@@ -65,6 +66,7 @@ use crate::{
 			intake::Landing,
 			logs,
 			macros::{self, Changes, MacroActions},
+			mclogs,
 			player::{announce_messages, announce_ticket},
 			projects,
 			realtime,
@@ -313,6 +315,13 @@ impl Matcher {
 
 	pub(in crate::api) fn reads_log_mods(&self) -> bool { !self.log_mods.is_empty() }
 
+	pub(in crate::api) fn category_only(&self) -> bool {
+		!self.categories.is_empty()
+			&& self.keywords.is_none()
+			&& self.signatures.is_none()
+			&& self.log_mods.is_empty()
+	}
+
 	pub(in crate::api) fn allows_category(&self, category: Option<&str>) -> bool {
 		self.categories.is_empty()
 			|| category.is_some_and(|category| {
@@ -556,10 +565,13 @@ fn outcome_of(event: &support_events::Model) -> Option<&str> {
 
 const ACTED: [&str; 3] = ["sent", "set", "accepted"];
 
+const CATEGORY_ONLY: &str = "category_only";
+
 #[derive(Default)]
 struct Fired {
 	acted: HashSet<Uuid>,
-	seen: HashSet<Uuid>
+	seen: HashSet<Uuid>,
+	category_reply_sent: bool
 }
 
 impl Fired {
@@ -579,6 +591,11 @@ async fn fired_rules(db: &impl ConnectionTrait, ticket_id: Uuid) -> Result<Fired
 		fired.seen.insert(rule_id);
 		if outcome_of(&event).is_some_and(|outcome| ACTED.contains(&outcome)) {
 			fired.acted.insert(rule_id);
+		}
+		if outcome_of(&event) == Some("sent")
+			&& event.data.get(CATEGORY_ONLY).and_then(Value::as_bool) == Some(true)
+		{
+			fired.category_reply_sent = true;
 		}
 	}
 	Ok(fired)
@@ -650,14 +667,8 @@ pub(in crate::api) async fn accept(
 		}
 		if resolution.is_none()
 			&& let Some(rule) = SupportRules::find_by_id(pending.rule_id).one(db).await?
-			&& let Some(set) =
-				rule.set.and_then(|value| from_value::<RuleSet>(value).ok())
-			&& let Some(found) = set.resolution
-			&& (found != SupportResolution::ThirdPartyMod
-				|| from_value::<RuleMatch>(rule.r#match)
-					.is_ok_and(|matching| !matching.log_mods.is_empty()))
 		{
-			resolution = Some((found, set.resolution_detail));
+			resolution = accepted_resolution(&rule);
 		}
 		bump(db, pending.rule_id, support_rules::Column::Accepted).await?;
 		events::write(
@@ -676,6 +687,17 @@ pub(in crate::api) async fn accept(
 	Ok(resolution)
 }
 
+pub(in crate::api) fn accepted_resolution(
+	rule: &support_rules::Model
+) -> Option<(SupportResolution, Option<String>)> {
+	let set = from_value::<RuleSet>(rule.set.clone()?).ok()?;
+	let found = set.resolution?;
+	(found != SupportResolution::ThirdPartyMod
+		|| from_value::<RuleMatch>(rule.r#match.clone())
+			.is_ok_and(|matching| !matching.log_mods.is_empty()))
+	.then_some((found, set.resolution_detail))
+}
+
 async fn first_contact_message(
 	db: &impl ConnectionTrait,
 	message: &support_messages::Model
@@ -692,6 +714,7 @@ async fn first_contact_message(
 
 async fn run_each(state: &ApiState, ticket_id: Uuid, message_ids: Vec<i64>) {
 	for message_id in message_ids {
+		mclogs::attach(state, ticket_id, message_id).await;
 		let intake = match logs::on_message(state, ticket_id, message_id).await {
 			Ok(intake) => intake,
 			Err(error) => {
@@ -795,15 +818,27 @@ async fn uncategorized_messages(
 		.await
 }
 
+/// Only the rules depend on the category. The rest of a message's intake
+/// already ran, and running it again would count its crash twice.
+pub(in crate::api) async fn run_for_first_category(state: &ApiState, ticket_id: Uuid) {
+	let ids = match uncategorized_messages(&state.database, ticket_id).await {
+		Ok(ids) => ids,
+		Err(error) => {
+			tracing::warn!(error = %error, "couldn't find a ticket's messages for the rules");
+			return;
+		}
+	};
+	for id in ids {
+		if let Err(error) = run_on_message(state, ticket_id, id, None).await {
+			tracing::warn!(error = %error, "couldn't run the support rules on a message");
+		}
+	}
+}
+
 pub(in crate::api) fn spawn_for_first_message(state: &ApiState, ticket_id: Uuid) {
 	let state = state.clone();
 	tokio::spawn(async move {
-		match uncategorized_messages(&state.database, ticket_id).await {
-			Ok(ids) => run_each(&state, ticket_id, ids).await,
-			Err(error) => {
-				tracing::warn!(error = %error, "couldn't find a ticket's messages for the rules");
-			}
-		}
+		run_for_first_category(&state, ticket_id).await;
 		incidents::recheck(&state, ticket_id, None).await;
 	});
 }
@@ -962,9 +997,11 @@ async fn act(
 	}) {
 		return Ok(None);
 	}
-	let automatic =
-		rule.mode == SupportRuleMode::AutoReply && owner_of(&ticket).is_none();
 	let fired = fired_rules(&txn, ticket.id).await?;
+	let category_only = compiled.matcher.category_only();
+	let automatic = rule.mode == SupportRuleMode::AutoReply
+		&& owner_of(&ticket).is_none()
+		&& !(category_only && fired.category_reply_sent);
 	let untouched = trigger.left.is_some_and(|left| {
 		left.status == ticket.status && left.updated_at == ticket.updated_at
 	});
@@ -1015,12 +1052,15 @@ async fn act(
 				let reply = send_reply(&txn, cipher, ticket, Reply {
 					author_kind: SupportAuthorKind::Auto,
 					author_user_id: None,
-					header: Some(format!("-# {}", copy::AUTOMATIC_REPLY)),
+					card: Some(Card::auto()),
 					content: &content,
 					macro_id: Some(found.id),
 					article_id: None,
 					agent_run_id: None,
-					keep_status: true
+					keep_status: true,
+					offers_fix: false,
+					files_ask: None,
+					split_lines: false
 				})
 				.await?;
 				macros::count_use(&txn, found.id).await?;
@@ -1050,6 +1090,9 @@ async fn act(
 			applied.ticket.resolution,
 			applied.ticket.resolution_detail.clone()
 		);
+	let resolved = changed
+		&& changes.resolution.is_some()
+		&& applied.ticket.status == SupportTicketStatus::Resolved;
 	events::write(
 		&txn,
 		applied.ticket.id,
@@ -1063,6 +1106,12 @@ async fn act(
 			"macro_id": found.as_ref().map(|found| found.id),
 			"message_id": trigger_id,
 			"reply_id": sent.as_ref().map(|sent| sent.message.id),
+			"resolved": resolved,
+			"resolved_as": resolved.then_some(applied.ticket.resolution).flatten(),
+			"resolved_detail": resolved
+				.then(|| applied.ticket.resolution_detail.clone())
+				.flatten(),
+			CATEGORY_ONLY: category_only,
 		})
 	)
 	.await?;
@@ -1088,6 +1137,9 @@ async fn act(
 	}
 	runtime.stream().wake();
 	runtime.staff_events().ticket_updated(&applied.ticket);
+	if let Some(wake) = applied.wake {
+		runtime.agent_events().wake(&applied.ticket, wake);
+	}
 	requests::announce(state, &applied.ticket, &applied.requests).await;
 	runtime
 		.staff_events()

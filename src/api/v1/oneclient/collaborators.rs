@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-	SyncError,
+	SyncError, limits_of,
 	records::{PUBLIC, RecordPath, find_code, is_collaborator, parse_code, storage},
 };
 use crate::api::{
@@ -201,10 +201,8 @@ async fn add(
 	Json(body): Json<AddRequest>,
 ) -> Result<(StatusCode, Json<CollaboratorView>), SyncError> {
 	let record = owned_share(&state, player.id, &path.id).await?;
-	let settings = state.settings.get();
-	storage(&state)?
-		.check_write(player.id, 0, &settings.cluster_sharing)
-		.await?;
+	let limits = limits_of(&state, player.id).await?;
+	storage(&state)?.check_write(player.id, 0, &limits).await?;
 	let added = resolve_player(&state, &body.username).await?;
 	if added.id == player.id {
 		return Err(SyncError::InvalidRequest(
@@ -217,7 +215,7 @@ async fn add(
 			.filter(oneclient_share_collaborator::Column::RecordId.eq(record.id))
 			.count(&state.database)
 			.await?;
-		let max = settings.cluster_sharing.max_collaborators;
+		let max = limits.max_collaborators;
 		if count >= max {
 			return Err(SyncError::LimitReached(format!(
 				"A share can have at most {max} collaborators"

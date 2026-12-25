@@ -1,7 +1,10 @@
 use aide::{axum::routing::post_with, transform::TransformOperation};
 use axum::{Json, extract::State};
+use entities::{prelude::*, user};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+	ColumnTrait, EntityTrait, QueryFilter, sea_query::extension::postgres::PgFunc,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -11,7 +14,7 @@ use super::{
 };
 use crate::{
 	api::{ApiState, v0::account::AuthenticatedPlayer},
-	database::DatabaseUserExt,
+	database::{DELETED_USER, DELETED_USER_NAME, DatabaseUserExt},
 };
 
 const MAX_IDS: usize = 100;
@@ -21,7 +24,8 @@ fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Resolve player UUIDs to usernames")
 		.description(
 			"Batch-resolves up to 100 Minecraft UUIDs to their last-known \
-			 username. UUIDs with no known username (never logged in) or that \
+			 username. The nil UUID, which messages from erased players carry, \
+			 resolves to `Deleted User`. UUIDs with no known username (never logged in) or that \
 			 don't exist are simply omitted from the response.",
 		)
 		.tag("players")
@@ -54,16 +58,20 @@ async fn endpoint(
 	AuthenticatedPlayer(_player): AuthenticatedPlayer,
 	Json(mut body): Json<ResolveRequest>,
 ) -> Result<Json<ResolveResponse>, PlayerError> {
-	use entities::{prelude::*, user};
-
 	body.ids.truncate(MAX_IDS);
+	let mut players = Vec::with_capacity(body.ids.len());
+	if body.ids.contains(&DELETED_USER) {
+		players.push(ResolvedPlayer {
+			id: DELETED_USER,
+			username: DELETED_USER_NAME.to_owned(),
+		});
+	}
 
 	let rows = User::find()
-		.filter(user::Column::MinecraftUuid.is_in(body.ids))
+		.filter(user::Column::MinecraftUuid.into_expr().eq(PgFunc::any(body.ids)))
 		.all(&state.database)
 		.await?;
 
-	let mut players = Vec::with_capacity(rows.len());
 	for row in rows {
 		match row.username {
 			Some(username) => players.push(ResolvedPlayer {

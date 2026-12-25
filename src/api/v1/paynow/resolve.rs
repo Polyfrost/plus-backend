@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use entities::{bundles, bundles_cosmetics, cosmetic, prelude::*};
+use entities::{bundles, bundles_cosmetics, cosmetic, prelude::*, subscription_plan};
 use sea_orm::{DbErr, prelude::*, sea_query::Query};
 use tracing::error;
 
@@ -27,6 +27,8 @@ pub(super) enum Product {
 		bundle: bundles::Model,
 		cosmetics: Vec<cosmetic::Model>,
 	},
+	/// Premium, billed every so often. Its perks are granted apart.
+	Plan(subscription_plan::Model),
 }
 
 impl Product {
@@ -35,6 +37,7 @@ impl Product {
 			Product::CosmeticGroup { cosmetics, .. }
 			| Product::Bundle { cosmetics, .. } => cosmetics,
 			Product::Cosmetic(cosmetic) => std::slice::from_ref(cosmetic),
+			Product::Plan(_) => &[],
 		}
 	}
 
@@ -43,12 +46,14 @@ impl Product {
 			Product::CosmeticGroup { group_id, .. } => Key::Group(*group_id),
 			Product::Cosmetic(cosmetic) => Key::Cosmetic(cosmetic.id),
 			Product::Bundle { bundle, .. } => Key::from(bundle),
+			Product::Plan(plan) => Key::from(plan),
 		}
 	}
 
 	pub(super) fn name(&self) -> String {
 		match self {
 			Product::Bundle { bundle, .. } => bundle.name.clone(),
+			Product::Plan(plan) => plan.name.clone(),
 			_ => self
 				.cosmetics()
 				.first()
@@ -67,6 +72,7 @@ impl Product {
 				cosmetics.first().and_then(|cosmetic| cosmetic.base_price)
 			}
 			Product::Cosmetic(cosmetic) => cosmetic.base_price,
+			Product::Plan(plan) => plan.base_price,
 		};
 
 		major.map(|major| prices.list_minor(self.key(), to_cents(major)))
@@ -90,6 +96,7 @@ impl Product {
 				None,
 			),
 			Product::Cosmetic(cosmetic) => (cosmetic.collection, None, None),
+			Product::Plan(_) => (None, None, None),
 		};
 
 		Sellable {
@@ -191,6 +198,27 @@ pub(super) async fn resolve_products(
 			product_id,
 			Product::Bundle { bundle, cosmetics },
 		);
+	}
+
+	let mut plans = SubscriptionPlan::find().filter(
+		subscription_plan::Column::StoreProductId.is_in(product_ids.iter().cloned()),
+	);
+	if enabled_only {
+		plans = plans.filter(subscription_plan::Column::Enabled.eq(true));
+	}
+	for plan in plans.all(db).await? {
+		let Some(product_id) = plan.store_product_id.clone() else {
+			continue;
+		};
+		if resolved.contains_key(&product_id) {
+			error!(
+				product = %product_id,
+				plan = plan.id,
+				"Product id claimed by both a plan and another product; ignoring the plan"
+			);
+			continue;
+		}
+		resolved.insert(product_id, Product::Plan(plan));
 	}
 
 	Ok(resolved)

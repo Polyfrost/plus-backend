@@ -19,15 +19,22 @@ use uuid::Uuid;
 use super::{
 	grant::{self, GrantContext, Grants},
 	refund::{Attribution, attribute},
+	trials::{self, TRIAL_ACTIVATED, TRIAL_CANCELED, TRIAL_COMPLETED},
 };
 use crate::{
 	api::{
 		ApiState,
-		v0::websocket::{send_to_owner_connections, structs::ClientBoundPacket, unequip_revoked},
+		v0::websocket::{
+			send_to_owner_connections, structs::ClientBoundPacket, unequip_revoked,
+		},
+		v1::premium::spawn_refresh,
 	},
 	database::{DatabaseTransactionExt, DatabaseUserExt, OrderCharge, parse_time},
 	paynow::{
-		models::{Customer, Order, OrderLine, PayNowSubscription, Payment, WebhookEnvelope},
+		models::{
+			Customer, Order, OrderLine, PayNowSubscription, Payment, RefundEvent,
+			WebhookEnvelope,
+		},
 		webhook::verify,
 	},
 	store::{
@@ -69,7 +76,7 @@ pub(super) async fn endpoint(
 			Err(status) => return status,
 		},
 		"ON_REFUND" => match decode(&envelope) {
-			Ok(payment) => handle_refund(&state, &envelope.event_id, payment).await,
+			Ok(event) => handle_refund(&state, &envelope.event_id, event).await,
 			Err(status) => return status,
 		},
 		"ON_CHARGEBACK" => match decode(&envelope) {
@@ -87,6 +94,13 @@ pub(super) async fn endpoint(
 				Ok(subscription) => {
 					handle_subscription(&state, &envelope.event_id, event, subscription).await
 				}
+				Err(status) => return status,
+			}
+		}
+		event @ (TRIAL_ACTIVATED | TRIAL_COMPLETED | TRIAL_CANCELED) => {
+			match decode(&envelope) {
+				Ok(trial) =>
+					trials::handle(&state, &envelope.event_id, event, trial).await,
 				Err(status) => return status,
 			}
 		}
@@ -119,13 +133,15 @@ fn decode<T: serde::de::DeserializeOwned>(
 	})
 }
 
-type Handled = Result<Option<(Grants, bool)>, DbErr>;
+pub(super) type Handled = Result<Option<(Grants, bool)>, DbErr>;
 
 const SUBSCRIPTION_ACTIVATED: &str = "ON_SUBSCRIPTION_ACTIVATED";
 const SUBSCRIPTION_RENEWED: &str = "ON_SUBSCRIPTION_RENEWED";
 const SUBSCRIPTION_CANCELED: &str = "ON_SUBSCRIPTION_CANCELED";
 
-async fn handle_order(state: &ApiState, event_id: &str, order: Order) -> Handled {
+async fn handle_order(state: &ApiState, event_id: &str, mut order: Order) -> Handled {
+	// The trial webhooks grant a trial; its checkout is no paid cycle.
+	order.lines.retain(|line| line.trial_id.is_none());
 	if !order.status.eq_ignore_ascii_case("completed") {
 		debug!(order = %order.id, status = %order.status, "Ignoring non-completed order");
 		return Ok(None);
@@ -226,6 +242,7 @@ async fn handle_order(state: &ApiState, event_id: &str, order: Order) -> Handled
 			)
 			.await?;
 
+			let member = subscription.is_some().then_some(user.id);
 			if let Some((subscription_id, product_id, interval)) = subscription {
 				let linked = subscriptions::link_order(
 					txn,
@@ -249,7 +266,6 @@ async fn handle_order(state: &ApiState, event_id: &str, order: Order) -> Handled
 					player,
 					transaction: &transaction,
 					currency,
-					completed_at,
 				},
 				&order.lines,
 			)
@@ -267,14 +283,17 @@ async fn handle_order(state: &ApiState, event_id: &str, order: Order) -> Handled
 				.await?;
 			}
 
-			Ok(Some(grants))
+			Ok(Some((grants, member)))
 		})
 	})
 	.await?;
 
-	let Some(grants) = grants else {
+	let Some((grants, member)) = grants else {
 		return Ok(None);
 	};
+	if let Some(player_id) = member {
+		spawn_refresh(state, player_id);
+	}
 
 	info!(
 		"Granted PayNow order for {} player(s): {} cosmetics, {} emotes",
@@ -286,9 +305,8 @@ async fn handle_order(state: &ApiState, event_id: &str, order: Order) -> Handled
 	Ok(Some((grants, false)))
 }
 
-async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Handled {
-	let Some(transaction) = find_transaction(state, payment.order_id.as_deref()).await?
-	else {
+async fn handle_refund(state: &ApiState, event_id: &str, event: RefundEvent) -> Handled {
+	let Some(transaction) = find_transaction(state, Some(&event.order_id)).await? else {
 		return Ok(None);
 	};
 
@@ -298,41 +316,21 @@ async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Ha
 		.all(&state.database)
 		.await?;
 
-	let refunded_total = payment.refunded_total().max(0);
+	let mut refunds = state
+		.paynow
+		.client
+		.order_refunds(&event.order_id)
+		.await
+		.map_err(|error| DbErr::Custom(format!("Unable to read refunds: {error}")))?;
+	refunds.retain(|refund| refund.is_completed() || refund.id == event.id);
+
+	let refunded_total: i64 = refunds.iter().map(|refund| refund.amount).sum();
 	let newly_refunded = (refunded_total - transaction.refunded_minor).max(0);
+	let covers_order = transaction
+		.amount_minor
+		.is_some_and(|amount| refunded_total >= amount);
 
-	// Costs a round trip, so only when the amount leaves room for doubt.
-	let order = if newly_refunded
-		>= outstanding.iter().map(|line| line.total_minor).sum::<i64>()
-	{
-		None
-	} else {
-		match state
-			.paynow
-			.client
-			.order(&transaction_order_id(&transaction))
-			.await
-		{
-			Ok(order) => Some(order),
-			Err(error) => {
-				warn!("Unable to read the refunded order back from PayNow: {error}");
-				None
-			}
-		}
-	};
-
-	// Stated outright when the whole payment went back.
-	let fully_refunded = payment.refund_status.as_deref().is_some_and(|status| {
-		["refunded", "full", "fully_refunded"]
-			.iter()
-			.any(|known| status.eq_ignore_ascii_case(known))
-	});
-
-	let attribution = if fully_refunded {
-		Attribution::Full
-	} else {
-		attribute(order.as_ref(), &outstanding, newly_refunded)
-	};
+	let attribution = attribute(&refunds, &outstanding, newly_refunded);
 	let (line_ids, status) = match attribution {
 		Attribution::Full => (
 			outstanding.iter().map(|line| line.id).collect::<Vec<_>>(),
@@ -349,7 +347,11 @@ async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Ha
 		}
 	};
 
-	let refunded_at = payment.refunded_at.unwrap_or_else(Utc::now);
+	let refunded_at = refunds
+		.iter()
+		.filter_map(|refund| refund.completed_at)
+		.max()
+		.unwrap_or_else(Utc::now);
 	let event_id = event_id.to_string();
 	let transaction_id = transaction.id;
 	let buyer_id = transaction.buyer.unwrap_or(transaction.player_id);
@@ -369,12 +371,13 @@ async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Ha
 				.count(txn)
 				.await?;
 
-			let transaction_status =
-				if remaining == 0 && status == TransactionStatus::Refunded {
-					TransactionStatus::Refunded
-				} else {
-					TransactionStatus::PartiallyRefunded
-				};
+			let transaction_status = if covers_order
+				|| (remaining == 0 && status == TransactionStatus::Refunded)
+			{
+				TransactionStatus::Refunded
+			} else {
+				TransactionStatus::PartiallyRefunded
+			};
 
 			finish_refund(
 				txn,
@@ -394,6 +397,7 @@ async fn handle_refund(state: &ApiState, event_id: &str, payment: Payment) -> Ha
 	// Refunding does not stop PayNow billing, and re-granting, the next cycle.
 	if grants.is_some() {
 		stop_subscription(state, transaction.subscription_id).await;
+		refresh_premium(state, &transaction);
 	}
 
 	Ok(grants.map(|grants| (grants, true)))
@@ -448,6 +452,7 @@ async fn handle_chargeback(
 
 	if grants.is_some() {
 		stop_subscription(state, subscription_id).await;
+		refresh_premium(state, &transaction);
 	}
 
 	Ok(grants.map(|grants| (grants, true)))
@@ -477,6 +482,7 @@ async fn handle_chargeback_closed(
 
 	let event_id = event_id.to_string();
 	let buyer_id = transaction.buyer.unwrap_or(transaction.player_id);
+	let (player_id, subscribed) = (transaction.player_id, transaction.subscription_id.is_some());
 	let restored_status = if transaction.refunded_minor > 0 {
 		TransactionStatus::PartiallyRefunded
 	} else {
@@ -502,6 +508,9 @@ async fn handle_chargeback_closed(
 		})
 	})
 	.await?;
+	if grants.is_some() && subscribed {
+		spawn_refresh(state, player_id);
+	}
 
 	Ok(grants.map(|grants| (grants, false)))
 }
@@ -528,17 +537,17 @@ async fn handle_subscription(
 	let event_id = event_id.to_string();
 	let canceled = event_type == SUBSCRIPTION_CANCELED;
 	let event_type = event_type.to_string();
-	run(state, move |txn| {
+	let player_id = run(state, move |txn| {
 		Box::pin(async move {
 			if !claim_event(txn, &event_id, &event_type).await? {
 				return Ok(None);
 			}
 
 			let user = User::get_or_create(txn, player).await?;
-			let bundle_id = subscriptions::bundle_of(txn, &body.product_id).await?;
+			let plan_id = subscriptions::plan_of(txn, &body.product_id).await?;
 			let mirrored = subscriptions::mirror(
 				txn,
-				mirror_of(body, user.id, bundle_id, canceled, Utc::now()),
+				mirror_of(body, user.id, plan_id, canceled, Utc::now()),
 			)
 			.await?;
 			debug!(
@@ -547,11 +556,14 @@ async fn handle_subscription(
 				"Mirrored PayNow subscription"
 			);
 
-			Ok(Some(()))
+			Ok(Some(user.id))
 		})
 	})
 	.await?;
 
+	if let Some(player_id) = player_id {
+		spawn_refresh(state, player_id);
+	}
 	Ok(None)
 }
 
@@ -571,7 +583,7 @@ fn subscription_of(order: &Order) -> Option<(&str, &OrderLine)> {
 fn mirror_of(
 	body: PayNowSubscription,
 	player_id: i32,
-	bundle_id: Option<i32>,
+	plan_id: Option<i32>,
 	canceled: bool,
 	now: DateTime<Utc>,
 ) -> Mirror {
@@ -586,7 +598,7 @@ fn mirror_of(
 	Mirror {
 		provider_subscription_id: body.id,
 		player_id,
-		bundle_id,
+		plan_id,
 		product_id: body.product_id,
 		status: body.status,
 		billing_cycle_sequence: body.billing_cycle_sequence,
@@ -595,6 +607,12 @@ fn mirror_of(
 		cancel_at_period_end,
 		canceled_at,
 		cancel_reason: body.cancel_reason,
+	}
+}
+
+fn refresh_premium(state: &ApiState, transaction: &transaction::Model) {
+	if transaction.subscription_id.is_some() {
+		spawn_refresh(state, transaction.player_id);
 	}
 }
 
@@ -628,7 +646,7 @@ async fn stop_subscription(state: &ApiState, subscription_id: Option<i32>) {
 
 /// False when already handled. Kept inside the caller's transaction so a
 /// failed grant rolls the claim back and PayNow's retry is not swallowed.
-async fn claim_event(
+pub(super) async fn claim_event(
 	txn: &impl ConnectionTrait,
 	event_id: &str,
 	event_type: &str,

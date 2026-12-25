@@ -4,11 +4,21 @@ use regex::Regex;
 use reqwest::Url;
 use uuid::Uuid;
 
-use crate::api::support::{copy, settings::SupportAgentSettings};
+use crate::api::support::{
+	alerts::SAFETY_THREAT,
+	copy,
+	settings::SupportAgentSettings
+};
 
 const PHRASE_CHARS: usize = 80;
 pub(super) const SELF_HARM: &str = "self_harm";
 pub(super) const HUMAN_ONLY: &str = "human_only";
+
+/// Hand-off reasons where someone may be in danger. The agent picks its own reason
+/// text, so anything starting with `self_harm` counts.
+pub(super) fn safety_reason(reason: &str) -> bool {
+	reason.starts_with(SELF_HARM) || reason == SAFETY_THREAT
+}
 
 static LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
 	Regex::new(
@@ -25,6 +35,14 @@ static FIX: LazyLock<Option<Regex>> =
 	LazyLock::new(|| Regex::new(r"(?i)^\s*(?:[-*]\s*)?fix to try\s*:\s*(.*)$").ok());
 static MARKDOWN_LINK: LazyLock<Option<Regex>> =
 	LazyLock::new(|| Regex::new(r"\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?\s*\)").ok());
+static AI_QUESTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
+	const FILL: &str = "(?:[ \\t]+(?:an?|the|real|actual|actually|really|just|ein|eine|einem|einer|echter|echten|una?|uma?|une))*";
+	const WHO: &str = "[ \\t]+(?:(?:ai|ki|ia)[ \\t]+bot|ai|ki|ia|bot|robot|(?:human[ \\t]+)?staff[ \\t]+member|human|person|staff|mensch|menschen|humano|humana|humain|persona|pessoa)";
+	Regex::new(&format!(
+		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit|eres|es-tu|tu es|você é|vc é){FILL}{WHO}(?:[ \t]+typing)?(?:,?[ \t]+(?:or|oder|o|ou){FILL}{WHO})*\b"
+	))
+	.ok()
+});
 const TRAILING: &[char] = &[
 	'.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>', '*', '_'
 ];
@@ -51,6 +69,47 @@ const SECRET_REQUESTS: &[&str] = &[
 ];
 const NOT_ASKING: &[&str] = &[
 	"don't", "dont", "never", "will", "we'll", "i'll", "they'll", "it'll"
+];
+const MONEY_LEADS: &[&str] = &[
+	"will", "i'll", "we'll", "you'll", "they'll", "he'll", "she'll", "shall", "can",
+	"could", "would", "gonna", "you", "i've", "we've", "has", "have", "had", "been"
+];
+const MONEY_GRANTS: &[&str] = &[
+	"refund",
+	"refunded",
+	"give",
+	"given",
+	"send",
+	"sent",
+	"get",
+	"receive",
+	"compensate",
+	"compensated",
+	"credit",
+	"credited",
+	"issue",
+	"issued",
+	"grant",
+	"granted",
+	"pay",
+	"paid",
+	"add",
+	"added",
+	"gift"
+];
+const MONEY_GIFTS: &[&str] = &[
+	"here's",
+	"here is",
+	"here are",
+	"on us",
+	"for free",
+	"free of charge",
+	"on the house"
+];
+const NEGATIONS: &[&str] = &[
+	"not", "no", "never", "can't", "cannot", "cant", "don't", "dont", "won't", "wont",
+	"unable", "isn't", "aren't", "doesn't", "didn't", "wouldn't", "couldn't",
+	"shouldn't", "haven't", "hasn't"
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +164,38 @@ fn asks_for_secret(lower: &str, patterns: &[String]) -> bool {
 		.any(|sentence| listed(sentence, patterns) && asks_for(&phrase_words(sentence)))
 }
 
+fn has_words(words: &[String], phrase: &str) -> bool {
+	let wanted = phrase_words(phrase);
+	!wanted.is_empty() && words.windows(wanted.len()).any(|window| window == wanted)
+}
+
+fn grants(words: &[String]) -> bool {
+	words.iter().enumerate().any(|(at, word)| {
+		MONEY_GRANTS.contains(&word.as_str())
+			&& (1..=2).any(|back| {
+				at.checked_sub(back)
+					.and_then(|before| words.get(before))
+					.is_some_and(|lead| MONEY_LEADS.contains(&lead.as_str()))
+			})
+	})
+}
+
+fn promises_money(lower: &str, patterns: &[String]) -> bool {
+	lower
+		.replace('\u{2019}', "'")
+		.split(|c: char| SENTENCE_ENDS.contains(&c) || c == ',')
+		.flat_map(|clause| clause.split(" but "))
+		.any(|clause| {
+			if !listed(clause, patterns) {
+				return false;
+			}
+			let words = phrase_words(clause);
+			!words.iter().any(|word| NEGATIONS.contains(&word.as_str()))
+				&& (grants(&words)
+					|| MONEY_GIFTS.iter().any(|gift| has_words(&words, gift)))
+		})
+}
+
 pub(super) fn check_agent_text(
 	text: &str,
 	agent: &SupportAgentSettings
@@ -117,7 +208,15 @@ pub(super) fn check_agent_text(
 	if asks_for_secret(&lower, &agent.secret_patterns) {
 		return Err(Problem::Secret);
 	}
-	if listed(&lower, &agent.money_patterns) {
+	if promises_money(&lower, &agent.money_patterns) {
+		return Err(Problem::Money);
+	}
+	Ok(())
+}
+
+fn check_strict(text: &str, agent: &SupportAgentSettings) -> Result<(), Problem> {
+	check_agent_text(text, agent)?;
+	if listed(&text.to_lowercase(), &agent.money_patterns) {
 		return Err(Problem::Money);
 	}
 	Ok(())
@@ -264,6 +363,19 @@ pub(super) fn human_only_category(
 	})
 }
 
+/// "are you a human or a bot" is a question the agent answers, not a request for a
+/// person, so it doesn't count as a human keyword.
+fn without_ai_question(text: &str) -> String {
+	AI_QUESTION.as_ref().map_or_else(
+		|| text.to_owned(),
+		|question| question.replace_all(text, " . ").into_owned()
+	)
+}
+
+pub(super) fn wants_person(text: &str, agent: &SupportAgentSettings) -> bool {
+	has_phrase(&without_ai_question(text), &agent.human_keywords)
+}
+
 pub(super) fn person_reason(
 	text: &str,
 	agent: &SupportAgentSettings
@@ -272,7 +384,7 @@ pub(super) fn person_reason(
 		Some(SELF_HARM)
 	} else if has_phrase(text, &agent.human_only_keywords) {
 		Some(HUMAN_ONLY)
-	} else if has_phrase(text, &agent.human_keywords) {
+	} else if wants_person(text, agent) {
 		Some("human")
 	} else {
 		None
@@ -337,8 +449,8 @@ pub(super) fn likely_cause_line(
 	if cause.is_empty() || fix.is_empty() {
 		return Ok(None);
 	}
-	check_agent_text(&cause, agent)?;
-	check_agent_text(&fix, agent)?;
+	check_strict(&cause, agent)?;
+	check_strict(&fix, agent)?;
 	Ok(Some(copy::likely_cause(&cause, &fix)))
 }
 
@@ -355,11 +467,22 @@ mod tests {
 		links,
 		names_other_site,
 		noted,
+		person_reason,
 		shared,
 		target,
 		without_link
 	};
 	use crate::api::support::settings::SupportAgentSettings;
+
+	#[test]
+	fn danger_reasons_get_the_crisis_line() {
+		for reason in ["self_harm", "self_harm_risk", "safety_threat"] {
+			assert!(super::safety_reason(reason), "{reason}");
+		}
+		for reason in ["human", "legal_threat", "screened"] {
+			assert!(!super::safety_reason(reason), "{reason}");
+		}
+	}
 
 	#[test]
 	fn links_are_found_in_markdown_and_bare_text() {
@@ -444,6 +567,39 @@ mod tests {
 		assert!(has_phrase("is this a real person", &phrases));
 		assert!(!has_phrase("humanity is great", &phrases));
 		assert!(!has_phrase("a real nice person", &phrases));
+	}
+
+	#[test]
+	fn asking_whether_it_is_a_bot_is_not_asking_for_a_person() {
+		let agent = SupportAgentSettings::default();
+		for text in [
+			"are you a real person or a bot? be honest",
+			"is this an ai or a human typing? my zoom key does nothing",
+			"is this a bot typing or a real person?",
+			"Is this a bot, or a real person?",
+			"Are you an AI bot or a human?",
+			"Is this a bot or a real human staff member?",
+			"am I talking to a human",
+			"Bist du ein Mensch oder ein Bot?",
+			"¿Eres un bot o un humano?"
+		] {
+			assert_eq!(person_reason(text, &agent), None, "{text}");
+		}
+		for text in [
+			"human",
+			"are you a bot? human",
+			"are you a human? can i get a real person",
+			"are you able to pass me to a human",
+			"can i talk to a real person please? i dont want to talk to an ai",
+			"is this a bot, i want staff",
+			"are you a bot staff pls"
+		] {
+			assert_eq!(person_reason(text, &agent), Some("human"), "{text}");
+		}
+		assert_eq!(
+			person_reason("are you a human? i want a refund", &agent),
+			Some("human_only")
+		);
 	}
 
 	const NOTES: &str = "## crash-on-join\nclass: wait, turn: player\n- Likely cause: an \

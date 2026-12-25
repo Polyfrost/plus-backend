@@ -47,6 +47,7 @@ use crate::{
 		ApiState,
 		support::{
 			SupportResult,
+			agent::tracked,
 			alerts::{self, INCIDENT_FIX_UNREACHED},
 			contacts,
 			copy,
@@ -58,9 +59,11 @@ use crate::{
 			player::{SupportPlayer, announce_messages, announce_ticket},
 			releases::{self, fix_sent_filter, lock_ticket},
 			rules::{self, Facts, Mods, RuleMatch},
+			snooze,
 			solve_check,
 			staff::views::open_json,
-			tickets::{self, Release}
+			tickets::{self, Release},
+			tracker::{attach_later, touch_incident_issues}
 		}
 	},
 	utils::encryption::MessageCipher
@@ -308,7 +311,7 @@ async fn join_with(
 			),
 			_ => (incident.public_message.clone(), json!([]))
 		};
-		discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+		discord::say(db, cipher, &route.discord_user_id, Say {
 			message_id: Some(message.id),
 			components,
 			..Say::text(Some(ticket.id), &content)
@@ -338,25 +341,43 @@ pub(in crate::api) async fn detach(
 	ticket: support_tickets::Model,
 	actor: Option<i32>,
 	by: &str
-) -> Result<support_tickets::Model, DbErr> {
-	let Some(incident_id) = ticket.incident_id else {
-		return Ok(ticket);
-	};
-	let previous = ticket.status;
-	let reopen = previous == SupportTicketStatus::OnHold
-		&& ticket.snoozed_until.is_none()
-		&& ticket.snooze_release.is_none();
-	let now = Utc::now().fixed_offset();
-	let unowned = ticket.assignment.is_none();
+) -> SupportResult<tracked::Reconciled> {
 	let person_owned = matches!(
 		ticket.assignment,
 		Some(SupportAssignment::Claimed | SupportAssignment::Assigned)
 	);
+	let had_incident = ticket.incident_id.is_some();
+	let mut left = leave(db, ticket, actor, by).await?;
+	if had_incident && person_owned {
+		left.ticket = ownership::release(
+			db,
+			left.ticket,
+			actor,
+			"release",
+			Some("incident_detach")
+		)
+		.await?;
+	}
+	Ok(left)
+}
+
+/// Takes the ticket out of its incident. `tracked::reconcile` reopens and wakes
+/// it for an `open` tracked issue; otherwise it reopens and wakes the agent
+/// unless it still waits on a snooze or a tracked release. Who owns it doesn't
+/// change.
+pub(in crate::api) async fn leave(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	actor: Option<i32>,
+	by: &str
+) -> SupportResult<tracked::Reconciled> {
+	let Some(incident_id) = ticket.incident_id else {
+		return Ok(tracked::Reconciled::unchanged(ticket));
+	};
+	let now = Utc::now().fixed_offset();
+	let unowned = ticket.assignment.is_none();
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	active.incident_id = Set(None);
-	if reopen {
-		active.status = Set(SupportTicketStatus::Open);
-	}
 	if unowned {
 		active.up_for_grabs_since = Set(Some(now));
 	}
@@ -370,24 +391,34 @@ pub(in crate::api) async fn detach(
 		json!({ "action": DETACH, "incident_id": incident_id, "by": by })
 	)
 	.await?;
-	if reopen {
-		events::write(
-			db,
-			ticket.id,
-			actor,
-			"status",
-			json!({ "from": previous, "to": SupportTicketStatus::Open, "reason": "incident_detach" })
-		)
-		.await?;
+	let left = tracked::reconcile(db, ticket, actor, Some(tracked::WAKE_OPEN)).await?;
+	Ok(snooze::end_hold(db, left, actor, "incident_detach").await?)
+}
+
+pub(in crate::api) fn touch_tracker(url: Option<&str>) {
+	if let Some((repo, number)) = url.and_then(issue_ref) {
+		attach_later(&repo, i32::try_from(number).ok());
 	}
-	if person_owned {
-		return ownership::release(db, ticket, actor, "release", Some("incident_detach"))
-			.await;
+}
+
+pub(in crate::api) async fn touch_incident(state: &ApiState, incident_id: Uuid) {
+	touch_incident_issues(state, incident_id).await;
+	match SupportIncidents::find_by_id(incident_id)
+		.one(&state.database)
+		.await
+	{
+		Ok(incident) => touch_tracker(
+			incident
+				.and_then(|incident| incident.github_issue_url)
+				.as_deref()
+		),
+		Err(error) =>
+			tracing::warn!(error = %error, "couldn't load an incident for the issue tracker"),
 	}
-	Ok(ticket)
 }
 
 pub(in crate::api) async fn after_join(state: &ApiState, joined: &Joined) {
+	touch_incident(state, joined.incident_id).await;
 	let runtime = &state.support_runtime;
 	if joined.discord {
 		runtime.stream().wake();
@@ -416,9 +447,12 @@ pub(in crate::api) async fn after_join(state: &ApiState, joined: &Joined) {
 
 pub(in crate::api) async fn after_detach(
 	state: &ApiState,
-	ticket: &support_tickets::Model,
+	detached: &tracked::Reconciled,
 	incident_id: Uuid
 ) {
+	touch_incident(state, incident_id).await;
+	let ticket = &detached.ticket;
+	snooze::wake_after(state, ticket, detached.wake, false).await;
 	let runtime = &state.support_runtime;
 	runtime.staff_events().ticket_updated(ticket);
 	runtime
@@ -644,7 +678,7 @@ pub(in crate::api) async fn offer_banner(
 	let Some(incident) = banner_for(db, ticket, text).await? else {
 		return Ok(false);
 	};
-	discord::say(db, cipher, route.slot, &route.discord_user_id, Say {
+	discord::say(db, cipher, &route.discord_user_id, Say {
 		components: banner_components(ticket.id, incident.id),
 		..Say::text(Some(ticket.id), &banner_text(&incident))
 	})
@@ -817,7 +851,6 @@ pub(in crate::api) enum Pressed {
 pub(in crate::api) async fn press(
 	state: &ApiState,
 	contact_id: Uuid,
-	slot: i16,
 	ticket_id: Uuid,
 	incident_id: Uuid,
 	mine: bool
@@ -829,9 +862,7 @@ pub(in crate::api) async fn press(
 	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
 		return Ok(Pressed::Older);
 	};
-	if ticket.contact_id != contact_id
-		|| ticket.slot != Some(slot)
-		|| ticket.status == SupportTicketStatus::Closed
+	if ticket.contact_id != contact_id || ticket.status == SupportTicketStatus::Closed
 	{
 		return Ok(Pressed::Older);
 	}
@@ -1089,6 +1120,11 @@ pub(in crate::api) async fn settle_fix_ask(
 	Ok(())
 }
 
+pub(in crate::api) fn normalize_issue_url(url: &str) -> Option<String> {
+	issue_ref(url)
+		.map(|(repo, number)| format!("https://github.com/{repo}/issues/{number}"))
+}
+
 #[derive(Debug, Deserialize)]
 struct IssueState {
 	state: String
@@ -1114,7 +1150,7 @@ async fn check_issues(state: &ApiState) -> SupportResult<()> {
 			continue;
 		}
 		let issue: IssueState = match github
-			.read_with_app(&state.client, &repo, &format!("issues/{number}"))
+			.read_public(&state.client, &repo, &format!("issues/{number}"))
 			.await
 		{
 			Ok(issue) => issue,

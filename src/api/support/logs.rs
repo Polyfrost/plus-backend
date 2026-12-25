@@ -36,7 +36,7 @@ use crate::api::{
 		SupportResult,
 		crashes,
 		discord,
-		projects::{crash_lines, find_word},
+		projects::crash_mod,
 		redaction,
 		rules::{self, LogRead},
 		staff::attachments::{discord_bytes, expired},
@@ -145,7 +145,7 @@ fn after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 	line.find(key).map(|at| &line[at + key.len()..])
 }
 
-fn kind_of(lower: &str, file_name: &str) -> Option<LogKind> {
+pub(super) fn kind_of(lower: &str, file_name: &str) -> Option<LogKind> {
 	let name = file_name.to_ascii_lowercase();
 	if name.starts_with("hs_err")
 		|| lower
@@ -469,8 +469,12 @@ fn mods_of(text: &str) -> (Vec<ModEntry>, Vec<ModEntry>) {
 					if let Some(id) = parts.next() {
 						push_mod(&mut mods, &mut builtins, id, parts.next());
 					}
-				} else if !(trimmed.starts_with("|--") || trimmed.starts_with("\\--")) {
-					break;
+				} else {
+					// Nested entries sit under `|--`/`\--`, deeper ones behind more `|` bars.
+					let nested = trimmed.trim_start_matches(|c: char| c == '|' || c.is_whitespace());
+					if !(nested.starts_with("--") || nested.starts_with("\\--")) {
+						break;
+					}
 				}
 				lines.next();
 			}
@@ -590,6 +594,9 @@ pub(in crate::api) fn parse(text: &str, file_name: &str) -> Parsed {
 				parsed.os = field(value);
 			}
 		}
+		if let Some(value) = trimmed.strip_prefix("Graphics Backend: ") {
+			parsed.renderer = field(value).map(|name| name.to_ascii_lowercase());
+		}
 		if parsed.gpu.is_none() {
 			const VULKAN: [&str; 3] = [
 				"Vulkan device: ",
@@ -628,6 +635,12 @@ pub(in crate::api) fn parse(text: &str, file_name: &str) -> Parsed {
 		parsed.loader = Some("fabric".to_owned());
 		parsed.loader_version = builtin("fabricloader");
 	}
+	// Ornithe runs on Fabric Loader and logs it as such; its OSL mod gives it away.
+	if parsed.loader.as_deref() == Some("fabric")
+		&& parsed.mods.iter().any(|entry| entry.id == "osl")
+	{
+		parsed.loader = Some("ornithe".to_owned());
+	}
 	if parsed.java.is_none() {
 		parsed.java = builtin("java");
 	}
@@ -638,13 +651,7 @@ pub(in crate::api) fn parse(text: &str, file_name: &str) -> Parsed {
 }
 
 fn suspect(text: &str, ids: &[String]) -> Option<String> {
-	let lower = text.to_lowercase();
-	crash_lines(&lower).into_iter().find_map(|line| {
-		ids.iter()
-			.filter_map(|id| find_word(line, id).map(|at| (at, id)))
-			.min_by_key(|(at, _)| *at)
-			.map(|(_, id)| id.clone())
-	})
+	crash_mod(&text.to_lowercase(), ids.iter().map(String::as_str)).map(str::to_owned)
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -766,7 +773,8 @@ pub(in crate::api) async fn read(
 				};
 				match discord_bytes(state, owner, row.clone()).await {
 					Ok(bytes) => {
-						let text = redaction::redact(&rules::log_text(&bytes));
+						let text =
+							redaction::redact_file(rules::log_text(&bytes)).await?;
 						mark_parsed(state, row.id).await;
 						texts.push((row, text));
 					}
@@ -859,7 +867,7 @@ pub(in crate::api) async fn peek(
 				{
 					Ok(bytes) => peeked
 						.texts
-						.push(redaction::redact(&rules::log_text(&bytes))),
+						.push(redaction::redact_file(rules::log_text(&bytes)).await?),
 					Err(error) => {
 						tracing::debug!(error = %error, "couldn't read a Discord log for a rule test");
 						peeked.unread += 1;
@@ -1123,6 +1131,21 @@ mod tests {
 	}
 
 	#[test]
+	fn ornithe_logs_report_the_ornithe_loader() {
+		let log = "[12:00:00] [main/INFO]: Loading Minecraft 1.8.9 with Fabric Loader \
+		           0.16.14\n[12:00:00] [main/INFO]: Loading 4 mods:\n\t- betterhurtcam \
+		           1.15.2\n\t- fabricloader 0.16.14\n\t- minecraft 1.8.9\n\t- oneconfig \
+		           1.0.0\n\t   |-- hypixel-mod-api 1.0.2\n\t   |    \\-- \
+		           net_hypixel_mod-api 1.0.2\n\t   \\-- polyui 1.0.0\n\t- osl \
+		           0.16.3\n\t   |-- osl-core 0.6.0\n";
+		let parsed = parse(log, "latest.log");
+		assert_eq!(parsed.minecraft_version.as_deref(), Some("1.8.9"));
+		assert_eq!(parsed.loader.as_deref(), Some("ornithe"));
+		assert_eq!(parsed.loader_version.as_deref(), Some("0.16.14"));
+		assert_eq!(parse(FABRIC_LOG, "latest.log").loader.as_deref(), Some("fabric"));
+	}
+
+	#[test]
 	fn crash_reports_read_the_system_details() {
 		let parsed = parse(CRASH, "crash-2026-12-09_10.00.00-client.txt");
 		assert_eq!(parsed.kind, Some(LogKind::CrashReport));
@@ -1138,6 +1161,14 @@ mod tests {
 		assert_eq!(ids, ["fabric-api", "polyplus", "sodium"]);
 		let ids = ["polyplus".to_owned(), "sodium".to_owned()];
 		assert_eq!(suspect(CRASH, &ids).as_deref(), Some("sodium"));
+	}
+
+	#[test]
+	fn the_crash_reports_backend_wins_over_the_graphics_card_line() {
+		let report = format!("{CRASH}\tGraphics Backend: Vulkan\n");
+		let parsed = parse(&report, "crash-2026-12-13_10.50.55-client.txt");
+		assert_eq!(parsed.renderer.as_deref(), Some("vulkan"));
+		assert_eq!(parsed.gpu.as_deref(), Some("AMD Radeon RX 6600"));
 	}
 
 	#[test]

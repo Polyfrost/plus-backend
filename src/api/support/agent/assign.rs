@@ -21,6 +21,7 @@ use crate::api::support::{
 	agent::pacing,
 	contacts,
 	events,
+	guardrails,
 	settings::{AgentMode, SupportAgentSettings}
 };
 
@@ -43,31 +44,52 @@ pub(in crate::api) struct Plan {
 	intake: Intake
 }
 
+/// Until the ticket has the category it needs, the mode can still change, so
+/// the welcome can't promise who answers.
+fn welcome_mode(
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> AgentMode {
+	if agent.needs_category(ticket.category.as_deref()) {
+		AgentMode::Off
+	} else {
+		agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+	}
+}
+
 pub(in crate::api) async fn plan_new(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
-	ticket: &support_tickets::Model
+	ticket: &support_tickets::Model,
+	content: &str
 ) -> Result<Plan, DbErr> {
 	let leave = |welcome| Plan {
 		welcome,
 		intake: Intake::Leave
 	};
 	let mode = agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids);
+	let welcome = welcome_mode(agent, ticket);
 	match ticket.assignment {
-		Some(SupportAssignment::Agent) => return Ok(leave(mode)),
+		Some(SupportAssignment::Agent) => return Ok(leave(welcome)),
 		Some(_) => return Ok(leave(AgentMode::Off)),
 		None => {}
 	}
 	if mode == AgentMode::Off {
 		return Ok(leave(AgentMode::Off));
 	}
-	Ok(match pause_reason(db, agent, ticket).await? {
+	// `sweep_self_harm` hands it to a person with crisis help, even with no agent running.
+	let paused = if guardrails::has_phrase(content, &agent.self_harm_keywords) {
+		None
+	} else {
+		pause_reason(db, agent, ticket).await?
+	};
+	Ok(match paused {
 		Some(reason) => Plan {
 			welcome: AgentMode::Off,
 			intake: Intake::Pause(reason)
 		},
 		None => Plan {
-			welcome: mode,
+			welcome,
 			intake: Intake::Take
 		}
 	})
@@ -78,7 +100,7 @@ pub(in crate::api) fn kept_owner_mode(
 	ticket: &support_tickets::Model
 ) -> AgentMode {
 	if ticket.assignment == Some(SupportAssignment::Agent) {
-		agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+		welcome_mode(agent, ticket)
 	} else {
 		AgentMode::Off
 	}

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use entities::{
 	bundles, collections, cosmetic, discount, prelude::*, pricing_region,
-	product_region_price, tags, tags_cosmetic,
+	product_region_price, subscription_plan, tags, tags_cosmetic,
 };
 use sea_orm::{
 	ActiveModelTrait as _, ActiveValue, ColumnTrait as _, DatabaseConnection, DbErr, EntityTrait,
@@ -472,6 +472,18 @@ pub(crate) async fn priced_products(
 			products.insert(Key::from(&row), (product_id, to_cents(price)));
 		}
 	}
+	for row in SubscriptionPlan::find()
+		.filter(subscription_plan::Column::StoreProductId.is_not_null())
+		.filter(subscription_plan::Column::BasePrice.is_not_null())
+		.all(db)
+		.await?
+	{
+		if let (Some(product_id), Some(price)) =
+			(row.store_product_id.clone(), row.base_price)
+		{
+			products.insert(Key::from(&row), (product_id, to_cents(price)));
+		}
+	}
 
 	Ok(products)
 }
@@ -848,6 +860,9 @@ mod tests {
 			preview_asset_id: None,
 			variant_key: None,
 			unlock_link: None,
+			unlock_any_link: false,
+			height_min: None,
+			height_max: None,
 		}
 	}
 

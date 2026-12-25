@@ -12,6 +12,8 @@ pub struct Model {
 	pub user_id: i32,
 	pub role: GroupMemberRole,
 	pub joined_at: DateTimeWithTimeZone,
+	pub added_by: Option<i32>,
+	pub muted_until: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -32,6 +34,14 @@ pub enum Relation {
 		on_delete = "Cascade"
 	)]
 	User,
+	#[sea_orm(
+		belongs_to = "super::user::Entity",
+		from = "Column::AddedBy",
+		to = "super::user::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	User2,
 }
 
 impl Related<super::groups::Entity> for Entity {

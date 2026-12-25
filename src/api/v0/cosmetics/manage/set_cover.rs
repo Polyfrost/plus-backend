@@ -13,11 +13,12 @@ use schemars::JsonSchema;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use serde::Serialize;
 
-use super::create::{UploadError, store_cover};
+use super::create::{UploadError, store_cover, store_preview};
 use crate::api::{
 	ApiState,
+	admin_audit,
 	permissions::{Require, perm},
-	v0::cosmetics::limits::{MAX_COVER_BYTES, SET_COVER_BODY_LIMIT},
+	v0::cosmetics::limits::SET_COVER_BODY_LIMIT,
 };
 
 #[derive(thiserror::Error, Debug, OperationIo)]
@@ -56,21 +57,22 @@ impl IntoResponse for SetCoverError {
 #[derive(Debug, Serialize, JsonSchema)]
 struct SetCoverResponse {
 	cosmetic_id: i32,
-	cover_asset_id: i32,
+	cover_asset_id: Option<i32>,
 	preview_asset_id: Option<i32>,
 }
 
 fn endpoint_doc(op: TransformOperation) -> TransformOperation {
 	op.id("setCosmeticCover")
-		.summary("Set a cosmetic's cover")
+		.summary("Set a cosmetic's cover and animated preview")
 		.description(
-			"Stores an uploaded PNG as the cover of one cosmetic variant, replacing \
-			 any rendered cover. Send `clear_preview=true` to also drop the animated \
-			 preview, for one rendered from an older asset. Requires `MANAGE_COSMETICS`.",
+			"Stores a PNG `file` as the cover of one cosmetic variant, a looping \
+			 animated WebP `preview` as its animated preview, or both at once. Send \
+			 `clear_preview=true` to drop the animated preview instead. At least one \
+			 of the three is needed. Requires `MANAGE_COSMETICS`.",
 		)
 		.tag("cosmetics")
 		.response_with::<{ StatusCode::OK.as_u16() }, Json<SetCoverResponse>, _>(|res| {
-			res.description("The cover was stored")
+			res.description("The images were stored")
 		})
 		.response_with::<{ StatusCode::NOT_FOUND.as_u16() }, String, _>(|res| {
 			res.description("No cosmetic exists with the given id")
@@ -107,8 +109,12 @@ where
 #[allow(dead_code)]
 struct SetCoverRequest {
 	cosmetic_id: i32,
-	#[schemars(with = "String")]
-	file: String,
+	/// The cover PNG.
+	#[schemars(with = "Option<String>")]
+	file: Option<String>,
+	/// The looping animated WebP.
+	#[schemars(with = "Option<String>")]
+	preview: Option<String>,
 	clear_preview: Option<bool>,
 }
 
@@ -149,6 +155,7 @@ async fn endpoint(
 
 	let mut cosmetic_id = None;
 	let mut file_data = None;
+	let mut preview_data = None;
 	let mut clear_preview = false;
 
 	while let Some(field) = multipart.next_field().await? {
@@ -162,14 +169,17 @@ async fn endpoint(
 			Some("file") => {
 				file_data = Some(field.bytes().await?);
 			}
+			Some("preview") => {
+				preview_data = Some(field.bytes().await?);
+			}
 			_ => {}
 		}
 	}
 
 	let cosmetic_id = cosmetic_id.ok_or(SetCoverError::InvalidId)?;
-	let data = file_data.ok_or(UploadError::MissingFile)?;
-	if data.len() > MAX_COVER_BYTES {
-		return Err(UploadError::CoverTooLarge(data.len()).into());
+	admin_audit::note_target("cosmetic_id", cosmetic_id);
+	if file_data.is_none() && preview_data.is_none() && !clear_preview {
+		return Err(UploadError::MissingFile.into());
 	}
 
 	let Some(cosmetic) = Cosmetic::find_by_id(cosmetic_id)
@@ -179,11 +189,13 @@ async fn endpoint(
 		return Err(SetCoverError::MissingCosmetic);
 	};
 
-	let cover_asset_id = store_cover(&state, &data).await?;
-
 	let mut active: cosmetic::ActiveModel = cosmetic.into();
-	active.cover_asset_id = Set(Some(cover_asset_id));
-	if clear_preview {
+	if let Some(data) = file_data {
+		active.cover_asset_id = Set(Some(store_cover(&state, &data).await?));
+	}
+	if let Some(data) = preview_data {
+		active.preview_asset_id = Set(Some(store_preview(&state, &data).await?));
+	} else if clear_preview {
 		active.preview_asset_id = Set(None);
 	}
 	let updated = active.update(&state.database).await?;
@@ -192,7 +204,7 @@ async fn endpoint(
 
 	Ok(Json(SetCoverResponse {
 		cosmetic_id: updated.id,
-		cover_asset_id,
+		cover_asset_id: updated.cover_asset_id,
 		preview_asset_id: updated.preview_asset_id,
 	}))
 }

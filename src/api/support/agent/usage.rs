@@ -197,7 +197,8 @@ pub(super) async fn key_empty(
 				.await?
 				.ok_or(SupportError::NotFound)?;
 			let stopped =
-				apply_stop(&txn, cipher, held.ticket, &contact, Stop::Paused).await?;
+				apply_stop(&txn, cipher, agent, held.ticket, &contact, Stop::Paused)
+					.await?;
 			txn.commit().await?;
 			after_stop(&state, &stopped).await;
 			if let Err(error) = pacing::refresh(&state).await {
