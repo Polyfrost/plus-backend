@@ -5,7 +5,6 @@ struct Text {
 	intro: &'static str,
 	help: &'static str,
 	bug: &'static str,
-	send: &'static str,
 	draft: &'static str,
 	hand_back: &'static str,
 	answering: &'static str,
@@ -21,8 +20,6 @@ const EN: Text = Text {
 	help: "Help articles: {url}",
 	bug: "**Reporting a bug or crash?** Attach your crash log or `latest.log` and a \
 	      screenshot of your mods list.",
-	send: "Our AI assistant, {persona}, answers first, usually within a few minutes. \
-	       Reply \"human\" any time to reach the team.",
 	draft: "Replies may be drafted with AI and are checked by our team before they're \
 	        sent.",
 	hand_back: "{persona}, our AI assistant, is picking this back up. Reply \"human\" \
@@ -44,8 +41,6 @@ const DE: Text = Text {
 	help: "Hilfeartikel: {url}",
 	bug: "**Du meldest einen Bug oder Absturz?** Häng deinen Crash-Log oder \
 	      `latest.log` und einen Screenshot deiner Modliste an.",
-	send: "Unser KI-Assistent {persona} antwortet zuerst, meist innerhalb weniger \
-	       Minuten. Schreib jederzeit \"Mensch\", um das Team zu erreichen.",
 	draft: "Antworten können mit KI entworfen werden und werden vor dem Senden von \
 	        unserem Team geprüft.",
 	hand_back: "{persona}, unser KI-Assistent, übernimmt hier wieder. Schreib jederzeit \
@@ -68,8 +63,6 @@ const ES: Text = Text {
 	help: "Artículos de ayuda: {url}",
 	bug: "**¿Vas a reportar un bug o un crash?** Adjunta tu registro de crash o \
 	      `latest.log` y una captura de tu lista de mods.",
-	send: "Nuestro asistente de IA, {persona}, responde primero, normalmente en pocos \
-	       minutos. Escribe \"humano\" cuando quieras para hablar con el equipo.",
 	draft: "Las respuestas pueden redactarse con IA y nuestro equipo las revisa antes \
 	        de enviarlas.",
 	hand_back: "{persona}, nuestro asistente de IA, retoma esta conversación. Escribe \
@@ -91,8 +84,6 @@ const FR: Text = Text {
 	help: "Articles d'aide : {url}",
 	bug: "**Tu signales un bug ou un crash ?** Joins ton rapport de crash ou \
 	      `latest.log` et une capture d'écran de ta liste de mods.",
-	send: "Notre assistant IA, {persona}, répond en premier, en général en quelques \
-	       minutes. Écris \"humain\" à tout moment pour joindre l'équipe.",
 	draft: "Les réponses peuvent être rédigées avec l'IA et sont vérifiées par notre \
 	        équipe avant l'envoi.",
 	hand_back: "{persona}, notre assistant IA, reprend la conversation. Écris \
@@ -115,8 +106,6 @@ const PL: Text = Text {
 	help: "Artykuły pomocy: {url}",
 	bug: "**Zgłaszasz błąd lub crash?** Dołącz crash log lub `latest.log` oraz zrzut \
 	      ekranu listy modów.",
-	send: "Najpierw odpowiada nasz asystent AI, {persona}, zwykle w ciągu kilku minut. \
-	       Napisz \"człowiek\" w dowolnym momencie, aby skontaktować się z zespołem.",
 	draft: "Odpowiedzi mogą być przygotowane z pomocą AI i nasz zespół sprawdza je \
 	        przed wysłaniem.",
 	hand_back: "{persona}, nasz asystent AI, wraca do tej rozmowy. Napisz \"człowiek\" \
@@ -138,8 +127,6 @@ const PT: Text = Text {
 	help: "Artigos de ajuda: {url}",
 	bug: "**Vai relatar um bug ou crash?** Anexe seu log de crash ou `latest.log` e uma \
 	      captura de tela da sua lista de mods.",
-	send: "Nosso assistente de IA, {persona}, responde primeiro, geralmente em poucos \
-	       minutos. Responda \"humano\" a qualquer momento para falar com a equipe.",
 	draft: "As respostas podem ser escritas com IA e são revisadas pela nossa equipe \
 	        antes do envio.",
 	hand_back: "{persona}, nosso assistente de IA, está retomando esta conversa. \
@@ -161,8 +148,6 @@ const TR: Text = Text {
 	help: "Yardım makaleleri: {url}",
 	bug: "**Bir hata veya çökme mi bildiriyorsun?** Çökme raporunu veya `latest.log` \
 	      dosyanı ve mod listenin ekran görüntüsünü ekle.",
-	send: "Önce yapay zekâ asistanımız {persona} yanıt verir, genellikle birkaç dakika \
-	       içinde. Ekibe ulaşmak için istediğin zaman \"insan\" yaz.",
 	draft: "Yanıtlar yapay zekâ ile hazırlanabilir ve gönderilmeden önce ekibimiz \
 	        tarafından kontrol edilir.",
 	hand_back: "Yapay zekâ asistanımız {persona} konuşmayı yeniden devralıyor. \
@@ -184,8 +169,6 @@ const RU: Text = Text {
 	help: "Справочные статьи: {url}",
 	bug: "**Сообщаете об ошибке или вылете?** Прикрепите краш-лог или `latest.log` и \
 	      скриншот списка модов.",
-	send: "Первым отвечает наш ИИ-ассистент {persona}, обычно в течение нескольких \
-	       минут. Напишите \"человек\" в любой момент, чтобы связаться с командой.",
 	draft: "Ответы могут быть подготовлены с помощью ИИ и проверяются нашей командой \
 	        перед отправкой.",
 	hand_back: "{persona}, наш ИИ-ассистент, снова подключается к разговору. Напишите \
@@ -243,7 +226,7 @@ pub(in crate::api) fn welcome(
 		}
 		AgentMode::Send => {
 			welcome.push_str("\n\n");
-			welcome.push_str(&with_persona(text.send, persona));
+			welcome.push_str(&with_persona(text.answering, persona));
 		}
 	}
 	welcome
@@ -283,8 +266,8 @@ mod tests {
 			 message: what happened, what you were doing, and which mod and game \
 			 version.\nHelp articles: https://help.example\n\n**Reporting a bug or \
 			 crash?** Attach your crash log or `latest.log` and a screenshot of your mods \
-			 list.\n\nOur AI assistant, Frost, answers first, usually within a few \
-			 minutes. Reply \"human\" any time to reach the team."
+			 list.\n\nFrost, our AI assistant, is answering here. Reply \"human\" any \
+			 time to reach the team."
 		);
 		let off = welcome(Some("en"), "", AgentMode::Off, "Frost");
 		assert!(!off.contains("AI"));
