@@ -538,18 +538,35 @@ pub(super) async fn lock_issue(
 	Err(SupportError::Unavailable)
 }
 
+async fn asked(
+	db: &impl ConnectionTrait,
+	kind: &str,
+	issue_id: Uuid
+) -> Result<bool, DbErr> {
+	let open = SupportNeedsYou::find()
+		.filter(support_needs_you::Column::IssueId.eq(issue_id))
+		.filter(support_needs_you::Column::Kind.eq(kind))
+		.filter(support_needs_you::Column::DoneAt.is_null())
+		.count(db)
+		.await?;
+	Ok(open > 0)
+}
+
+/// Whether the issue was closed again and still names the version of an earlier
+/// fix. Answering the question adds the watches for the new one.
+pub(super) async fn version_outdated(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model
+) -> Result<bool, DbErr> {
+	Ok(issue.fixed_in_version.is_some() && asked(db, FIXED_VERSION, issue.id).await?)
+}
+
 pub(super) async fn ask(
 	db: &impl ConnectionTrait,
 	kind: &str,
 	issue: &support_issues::Model
 ) -> Result<(), DbErr> {
-	let open = SupportNeedsYou::find()
-		.filter(support_needs_you::Column::IssueId.eq(issue.id))
-		.filter(support_needs_you::Column::Kind.eq(kind))
-		.filter(support_needs_you::Column::DoneAt.is_null())
-		.count(db)
-		.await?;
-	if open > 0 {
+	if asked(db, kind, issue.id).await? {
 		return Ok(());
 	}
 	support_needs_you::ActiveModel {
@@ -1099,6 +1116,9 @@ pub(super) async fn linked_watches(
 	ticket: &support_tickets::Model,
 	actor: Option<i32>
 ) -> Result<Vec<Uuid>, DbErr> {
+	if version_outdated(db, issue).await? {
+		return Ok(Vec::new());
+	}
 	let version = issue.fixed_in_version.as_deref().unwrap_or_default();
 	// the release already reached the player when the message was held back
 	let reached = releases::owed(db, issue.id).await?.iter().any(|watch| {

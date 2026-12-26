@@ -80,6 +80,7 @@ use crate::{
 			events,
 			guardrails,
 			incidents,
+			issue_sync,
 			settings::SupportSettings,
 			snooze::{self, SnoozeRelease},
 			staff::views::open_json,
@@ -1608,6 +1609,7 @@ async fn resend_held_fix(
 		return Ok(None);
 	};
 	if staff_link_since(db, ticket.id, issue.id).await?.is_none()
+		|| issue_sync::version_outdated(db, issue).await?
 		|| !incidents::covers_issue(db, ticket, Some(issue.id)).await?
 	{
 		return Ok(None);
@@ -1615,6 +1617,14 @@ async fn resend_held_fix(
 	let Some(incident) = SupportIncidents::find_by_id(incident_id).one(db).await? else {
 		return Ok(None);
 	};
+	let fixed = incident.fixed_in_version.as_deref();
+	if issue
+		.fixed_in_version
+		.as_deref()
+		.is_some_and(|version| !same_fix(fixed, version))
+	{
+		return Ok(None);
+	}
 	let sent = SupportEvents::find()
 		.filter(support_events::Column::Kind.eq(incidents::EVENT_KIND))
 		.filter(Expr::cust_with_values(
@@ -1645,7 +1655,6 @@ async fn resend_held_fix(
 		.into_tuple()
 		.all(db)
 		.await?;
-	let fixed = incident.fixed_in_version.as_deref();
 	let version = fixed.unwrap_or_default();
 	if told.iter().any(|version| same_fix(fixed, version))
 		|| told_by_incident(db, ticket.id, Some(issue.id), version, true).await?
@@ -2595,7 +2604,32 @@ mod tests {
 		.expect("test step");
 		assert_eq!(scratch.fire(&ticket).await, [true]);
 
-		assert_eq!(undone, [[false]; 8]);
+		// closed again, but nobody said which version has the new fix yet
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		let mut closed_again = scratch.issue("closed_completed").await;
+		undone.push(scratch.link(&closed_again, &ticket, None).await);
+		scratch.close(&closed_again).await;
+		issue_sync::ask(&scratch.db, issue_sync::FIXED_VERSION, &closed_again)
+			.await
+			.expect("test step");
+		let unanswered = scratch.link(&closed_again, &ticket, staff).await;
+		issue_sync::settle(&scratch.db, closed_again.id, &[issue_sync::FIXED_VERSION])
+			.await
+			.expect("test step");
+		closed_again.fixed_in_version = Some("1.3.10".to_owned());
+		issue_sync::add_watches(
+			&scratch.db,
+			&closed_again,
+			slice::from_ref(&ticket),
+			None,
+			false
+		)
+		.await
+		.expect("test step");
+		let answered = scratch.fire(&ticket).await;
+
+		assert_eq!((unanswered, answered), (vec![], vec![true]));
+		assert_eq!(undone, [[false]; 9]);
 		assert_eq!(by_agent, [vec![false], vec![]]);
 		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
 		assert_eq!(active, [[true], [true]]);
@@ -2663,16 +2697,32 @@ mod tests {
 			.ticket(scratch.contact().await, 100, Some(incident))
 			.await;
 		scratch.fix_sent(unfixed.id, incident, false).await;
+		let mut closed_again = scratch.issue("closed_completed").await;
+		let incident = scratch.incident(&closed_again).await;
+		let outdated = scratch
+			.ticket(scratch.contact().await, 100, Some(incident))
+			.await;
+		scratch.fix_sent(outdated.id, incident, false).await;
+		issue_sync::ask(&scratch.db, issue_sync::FIXED_VERSION, &closed_again)
+			.await
+			.expect("test step");
+		let unanswered = resend(&closed_again, &outdated).await;
+		issue_sync::settle(&scratch.db, closed_again.id, &[issue_sync::FIXED_VERSION])
+			.await
+			.expect("test step");
+		closed_again.fixed_in_version = Some("1.3.10".to_owned());
 		let not_sent = [
 			resend(&issue, &waiting).await,
 			resend(&issue, &delivered).await,
 			resend(&issue, &told_elsewhere).await,
-			resend(&reopened, &unfixed).await
+			resend(&reopened, &unfixed).await,
+			unanswered,
+			resend(&closed_again, &outdated).await
 		];
 
 		assert!(unlinked.is_none());
 		assert_eq!(sent, [true, false, false, false]);
 		assert_eq!(scratch.fire(&recent).await, [false]);
-		assert_eq!(not_sent, [false; 4]);
+		assert_eq!(not_sent, [false; 6]);
 	}
 }
