@@ -994,7 +994,10 @@ pub(super) async fn add_watches(
 			.all(db)
 			.await?;
 		if watches.iter().any(|watch| {
-			same_version(&watch.version, &version) && watch.mod_id == issue.fixed_mod_id
+			// an open watch still has to take over the new text for its message
+			let same = watch.version == version
+				|| watch.fired_at.is_some() && same_version(&watch.version, &version);
+			same && watch.mod_id == issue.fixed_mod_id
 		}) {
 			continue;
 		}
@@ -2377,7 +2380,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_fix_the_player_was_told_about_is_not_watched_again() {
+	async fn only_a_fired_watch_keeps_its_way_of_writing_the_version() {
 		use std::slice;
 
 		use migrations::{Migrator, MigratorTrait};
@@ -2425,5 +2428,10 @@ mod tests {
 			.await
 			.expect("test step");
 		assert_eq!(added.len(), 1);
+		issue.fixed_in_version = Some("1.3.10+26.4-fabric".to_owned());
+		let updated = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+			.await
+			.expect("test step");
+		assert_eq!(updated, added);
 	}
 }
