@@ -43,7 +43,11 @@ use super::{
 };
 use crate::api::{
 	ApiState,
-	support::{staff::views::user_names, test_builds::recorded_version}
+	support::{
+		staff::views::user_names,
+		test_builds::recorded_version,
+		versions::same_version
+	}
 };
 
 const CHUNK: usize = 200;
@@ -328,7 +332,7 @@ fn after_fix(
 	let shipped_by = |watch: &WatchRow| match watch.version.as_deref().map_or("", str::trim) {
 		"" => watch.source == "issue" && row.project_id == Some(watch.project_id),
 		version =>
-			fixed.is_some_and(|fixed| version.eq_ignore_ascii_case(fixed))
+			fixed.is_some_and(|fixed| same_version(version, fixed))
 				&& row.project_id.is_none_or(|project| project == watch.project_id)
 	};
 	let fired = |ticket: &TicketRow| -> Option<DateTime<Utc>> {
@@ -852,6 +856,11 @@ mod tests {
 			ticket(Uuid::now_v7(), 2, None),
 		];
 		assert!(after_fix(&row, &relinked, &watches));
+		let row = IssueRow {
+			fixed_in_version: Some("v1.5.1".to_owned()),
+			..row
+		};
+		assert!(after_fix(&row, &reopened, &watches));
 		let unshipped = HashMap::new();
 		assert!(!after_fix(&row, &reopened, &unshipped));
 	}

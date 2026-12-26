@@ -96,7 +96,8 @@ use crate::{
 			rules,
 			settings::SupportSettings,
 			solve_check::{self, Choice, Solved},
-			tickets
+			tickets,
+			versions::same_version
 		},
 		v0::{
 			account::{AuthenticationExtractor, Impersonated},
@@ -302,24 +303,24 @@ const ACTIVE_PR_SQL: &str = "SELECT i.id FROM support_issues i WHERE i.id = ANY(
                              g.gone_at IS NULL AND p.state IN ('open', 'draft', \
                              'merged')) ELSE coalesce(i.pr_state IN ('open', 'draft', \
                              'merged'), false) END";
-const FIX_OUT_SQL: &str = "SELECT w.issue_id AS id FROM support_release_watches w JOIN \
-                           support_issues i ON i.id = w.issue_id WHERE w.ticket_id = $1 \
-                           AND w.issue_id = ANY($2) AND w.source = 'issue' AND \
-                           w.fired_at >= i.closed_at AND (w.version = i.fixed_in_version \
+const FIX_OUT_SQL: &str = "SELECT w.issue_id AS id, nullif(w.version, '') AS told, \
+                           i.fixed_in_version AS fixed FROM support_release_watches w \
+                           JOIN support_issues i ON i.id = w.issue_id WHERE w.ticket_id \
+                           = $1 AND w.issue_id = ANY($2) AND w.source = 'issue' AND \
+                           w.fired_at >= i.closed_at AND (i.fixed_in_version IS NOT NULL \
                            OR w.version = '') AND EXISTS (SELECT 1 FROM support_events \
                            f WHERE f.ticket_id = w.ticket_id AND f.kind = \
                            'release_watch' AND f.data->>'action' = 'fired' AND \
                            f.data->>'watch_id' = w.id::text AND (f.data->>'delivered' = \
                            'true' OR f.data->>'skipped' = 'duplicate')) UNION SELECT \
-                           i.id FROM support_issues i \
-                           JOIN support_incidents n ON rtrim(lower(trim(\
-                           n.github_issue_url)), '/') = rtrim(lower(i.url), '/') JOIN \
-                           support_events e ON e.data->>'incident_id' = n.id::text \
+                           i.id, n.fixed_in_version, i.fixed_in_version FROM \
+                           support_issues i JOIN support_incidents n ON \
+                           rtrim(lower(trim(n.github_issue_url)), '/') = \
+                           rtrim(lower(i.url), '/') JOIN support_events e ON \
+                           e.data->>'incident_id' = n.id::text \
                            WHERE i.id = ANY($2) AND e.ticket_id = $1 AND e.kind = \
                            'incident' AND e.data->>'action' = 'fix_sent' AND \
-                           e.created_at >= i.closed_at AND (i.fixed_in_version IS \
-                           NULL OR n.fixed_in_version IS NULL OR n.fixed_in_version = \
-                           i.fixed_in_version)";
+                           e.created_at >= i.closed_at";
 
 #[derive(Debug, FromQueryResult)]
 struct IssueIdRow {
@@ -340,6 +341,38 @@ async fn issue_ids(
 		.all(db)
 		.await?
 		.into_iter()
+		.map(|row| row.id)
+		.collect()
+	)
+}
+
+#[derive(Debug, FromQueryResult)]
+struct FixOutRow {
+	id: Uuid,
+	told: Option<String>,
+	fixed: Option<String>
+}
+
+async fn fixes_out(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	ids: Vec<Uuid>
+) -> Result<HashSet<Uuid>, DbErr> {
+	Ok(
+		FixOutRow::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			FIX_OUT_SQL,
+			[ticket_id.into(), ids.into()]
+		))
+		.all(db)
+		.await?
+		.into_iter()
+		.filter(|row| {
+			row.told
+				.as_deref()
+				.zip(row.fixed.as_deref())
+				.is_none_or(|(told, fixed)| same_version(told, fixed))
+		})
 		.map(|row| row.id)
 		.collect()
 	)
@@ -401,7 +434,7 @@ async fn player_issues(
 	} else {
 		(
 			issue_ids(db, ACTIVE_PR_SQL, vec![ids.clone().into()]).await?,
-			issue_ids(db, FIX_OUT_SQL, vec![ticket_id.into(), ids.into()]).await?
+			fixes_out(db, ticket_id, ids).await?
 		)
 	};
 	let mut unshared: Vec<&str> = issues
@@ -2038,4 +2071,74 @@ async fn get_limits(
 		)
 		.await?
 	))
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::HashSet;
+
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ConnectionTrait, Database};
+	use uuid::Uuid;
+
+	use super::fixes_out;
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn a_fix_is_out_however_its_version_is_written() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let [contact, ticket, project, incident] = [(); 4].map(|()| Uuid::new_v4());
+		let [watched, any_version, in_incident, later, later_incident] =
+			[(); 5].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
+			 support_projects (id, slug, name) VALUES ('{project}', '{project}', \
+			 'Test'); INSERT INTO support_incidents (id, title, public_message, \
+			 github_issue_url, fixed_in_version) VALUES ('{incident}', 'Crash', 'Crash', \
+			 'https://github.com/test/{incident}', 'v1.3.9'); INSERT INTO support_events \
+			 (ticket_id, kind, data) VALUES ('{ticket}', 'incident', '{{\"action\": \
+			 \"fix_sent\", \"incident_id\": \"{incident}\"}}')"
+		))
+		.await
+		.expect("test step");
+		for (issue, url, fixed, told) in [
+			(watched, watched, "1.3.9+26.4-fabric", Some("v1.3.9")),
+			(any_version, any_version, "1.3.9", Some("")),
+			(in_incident, incident, "1.3.9", None),
+			(later, later, "1.3.10", Some("v1.3.9")),
+			(later_incident, incident, "1.3.10", None)
+		] {
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_issues (id, repo, number, url, title, state, \
+				 fixed_in_version, closed_at) VALUES ('{issue}', 'test/{issue}', 1, \
+				 'https://github.com/test/{url}', 'Crash', 'closed_completed', \
+				 '{fixed}', now() - interval '1 day')"
+			))
+			.await
+			.expect("test step");
+			let Some(told) = told else {
+				continue;
+			};
+			let watch = Uuid::new_v4();
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_release_watches (id, ticket_id, project_id, \
+				 version, source, issue_id, fired_at) VALUES ('{watch}', '{ticket}', \
+				 '{project}', '{told}', 'issue', '{issue}', now()); INSERT INTO \
+				 support_events (ticket_id, kind, data) VALUES ('{ticket}', \
+				 'release_watch', '{{\"action\": \"fired\", \"watch_id\": \"{watch}\", \
+				 \"delivered\": true}}')"
+			))
+			.await
+			.expect("test step");
+		}
+		let ids = vec![watched, any_version, in_incident, later, later_incident];
+		let out = fixes_out(&db, ticket, ids).await.expect("test step");
+		assert_eq!(out, HashSet::from([watched, any_version, in_incident]));
+	}
 }

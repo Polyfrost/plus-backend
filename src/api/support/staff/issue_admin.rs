@@ -117,7 +117,8 @@ use crate::api::{
 			SupportStaff,
 			maintained_projects,
 			ownership_of
-		}
+		},
+		versions::same_version
 	}
 };
 
@@ -507,7 +508,7 @@ fn delivery_of(
 					watch.ticket_id == ticket.id
 						&& watch.issue_id == Some(issue.id)
 						&& watch.project_id == project_id
-						&& watch.version == version
+						&& same_version(&watch.version, &version)
 				})
 				.find_map(|watch| watch.fired_at)
 		})

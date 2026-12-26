@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::settings::{Bands, IssueTrackerSettings, LabelMap, Weights};
+use crate::api::support::versions::same_version;
 
 const CRASH_MARKERS: [&str; 4] = [
 	"---- Minecraft Crash Report ----",
@@ -636,7 +637,7 @@ pub(super) fn release_window(
 		.filter(|release| {
 			let on_release = known
 				.iter()
-				.filter(|version| version.trim().eq_ignore_ascii_case(release.version.trim()))
+				.filter(|version| same_version(version, &release.version))
 				.count();
 			on_release * 2 >= known.len()
 		})
@@ -1007,6 +1008,10 @@ mod tests {
 		);
 		assert_eq!(on(&[Some("1.4.0"), Some("1.4.0"), Some("1.5.0")]), None);
 		assert_eq!(on(&[None, None]), None);
+		assert_eq!(
+			on(&[Some("v1.5.0"), Some("1.5.0+26.4-fabric"), Some("1.4.0")]),
+			Some("1.5.0".to_owned())
+		);
 		let late = released + TimeDelta::days(20);
 		assert_eq!(
 			release_window(late, &releases, 14, &[Some("1.5.0".to_owned())]),
