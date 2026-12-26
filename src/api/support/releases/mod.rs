@@ -1159,8 +1159,20 @@ fn watch_text(
 
 async fn told_same_fix(
 	db: &impl ConnectionTrait,
-	watch: &support_release_watches::Model
+	watch: &support_release_watches::Model,
+	relinked: bool
 ) -> Result<bool, DbErr> {
+	// a player with several tickets gets the message in each of them, but not
+	// once more because one was linked again
+	let ticket_filter = if relinked {
+		Expr::cust_with_values(
+			"support_release_watches.ticket_id IN (SELECT t.id FROM support_tickets t \
+			 JOIN support_tickets o ON o.contact_id = t.contact_id WHERE o.id = $1)",
+			[watch.ticket_id]
+		)
+	} else {
+		support_release_watches::Column::TicketId.eq(watch.ticket_id)
+	};
 	let mod_filter = match &watch.mod_id {
 		Some(mod_id) =>
 			Expr::cust_with_values("lower(support_release_watches.mod_id) = lower($1)", [
@@ -1173,7 +1185,7 @@ async fn told_same_fix(
 		.column(support_release_watches::Column::Version)
 		.column(support_release_watches::Column::IssueId)
 		.filter(support_release_watches::Column::Id.ne(watch.id))
-		.filter(support_release_watches::Column::TicketId.eq(watch.ticket_id))
+		.filter(ticket_filter)
 		.filter(support_release_watches::Column::ProjectId.eq(watch.project_id))
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 		.filter(mod_filter)
@@ -1197,11 +1209,22 @@ async fn fire_locked(
 	text: &str
 ) -> Result<Option<Delivered>, DbErr> {
 	let now = Utc::now().fixed_offset();
+	let relinked = SupportEvents::find()
+		.filter(support_events::Column::Kind.eq(WATCH_EVENT))
+		.filter(support_events::Column::CreatedAt.gte(watch.created_at))
+		.filter(Expr::cust_with_values(
+			"support_events.data->>'watch_id' = $1 AND support_events.data->>'relinked' \
+			 = 'true'",
+			[watch.id.to_string()]
+		))
+		.count(db)
+		.await?
+		> 0;
 	let skipped = if watch.source != SupportWatchSource::Issue {
 		None
 	} else if incidents::covers_issue(db, ticket, watch.issue_id).await? {
 		Some("incident")
-	} else if told_same_fix(db, watch).await? {
+	} else if told_same_fix(db, watch, relinked).await? {
 		Some("duplicate")
 	} else {
 		None
@@ -1211,17 +1234,6 @@ async fn fire_locked(
 	} else {
 		// late messages are held back so that nobody gets one about a forgotten
 		// ticket out of the blue, but linking it again is a deliberate choice
-		let relinked = SupportEvents::find()
-			.filter(support_events::Column::Kind.eq(WATCH_EVENT))
-			.filter(support_events::Column::CreatedAt.gte(watch.created_at))
-			.filter(Expr::cust_with_values(
-				"support_events.data->>'watch_id' = $1 AND \
-				 support_events.data->>'relinked' = 'true'",
-				[watch.id.to_string()]
-			))
-			.count(db)
-			.await?
-			> 0;
 		Some(
 			if relinked {
 				deliver_any_age(db, cipher, ticket.clone(), text).await?
@@ -1788,7 +1800,7 @@ mod tests {
 				.expect("test step")
 				.expect("test step");
 			assert_eq!(
-				told_same_fix(&db, &watch).await.expect("test step"),
+				told_same_fix(&db, &watch, false).await.expect("test step"),
 				expected
 			);
 		}
@@ -1842,6 +1854,7 @@ mod tests {
 		let [ticket, merged, project, first, second, unversioned, held] =
 			[(); 7].map(|()| Uuid::new_v4());
 		let [covered, incident, held_too, again] = [(); 4].map(|()| Uuid::new_v4());
+		let [shared, held_here, told_there] = [(); 3].map(|()| Uuid::new_v4());
 		db.execute_unprepared(&format!(
 			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
 			 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, status) \
@@ -1986,6 +1999,27 @@ mod tests {
 		.await
 		.expect("test step");
 		let covered_sent = fire(&covered).await;
+		// another ticket of the player already got the message
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_issues (id, project_id, repo, number, title, state, \
+			 fixed_in_version) VALUES ('{shared}', '{project}', 'test/{shared}', 1, \
+			 'Crash', 'closed_completed', '1.5.0'); INSERT INTO support_release_watches \
+			 (id, ticket_id, project_id, version, source, issue_id, fired_at) VALUES \
+			 ('{held_here}', '{0}', '{project}', '1.5.0', 'issue', '{shared}', now()), \
+			 ('{told_there}', '{merged}', '{project}', '1.5.0', 'issue', '{shared}', \
+			 now()); INSERT INTO support_events (ticket_id, kind, data) VALUES ('{0}', \
+			 'release_watch', '{{\"action\": \"fired\", \"watch_id\": \"{held_here}\", \
+			 \"delivered\": false}}'), ('{merged}', 'release_watch', '{{\"action\": \
+			 \"fired\", \"watch_id\": \"{told_there}\", \"delivered\": true}}')",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		let shared = issue(shared).await;
+		assert_eq!(
+			(link(&shared).await, fire(&shared).await),
+			(false, vec![false])
+		);
 		// a merged ticket keeps its events when its watches move
 		db.execute_unprepared(&format!(
 			"UPDATE support_events SET ticket_id = '{merged}' WHERE ticket_id = '{}'",
