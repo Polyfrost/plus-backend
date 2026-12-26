@@ -73,7 +73,9 @@ use crate::{
 			rules,
 			snooze::{self, SnoozeRelease},
 			staff::tickets::{
+				SUBJECT_EVENT,
 				clean_language,
+				clean_subject,
 				clean_tags,
 				detail_for,
 				has_filed_issue,
@@ -93,6 +95,8 @@ const BY_AGENT: &str = "agent";
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Fields {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	subject: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	category: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,7 +123,8 @@ pub(super) struct Fields {
 
 impl Fields {
 	fn notes_only(&self) -> bool {
-		self.category.is_none()
+		self.subject.is_none()
+			&& self.category.is_none()
 			&& self.project_ids.is_none()
 			&& self.tags.is_none()
 			&& self.language.is_none()
@@ -132,7 +137,8 @@ impl Fields {
 	}
 
 	fn finishes_check(&self) -> bool {
-		self.category.is_none()
+		self.subject.is_none()
+			&& self.category.is_none()
 			&& self.project_ids.is_none()
 			&& self.tags.is_none()
 			&& self.language.is_none()
@@ -175,7 +181,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 	op.id("updateSupportAgentTicket")
 		.summary("Change the ticket's fields as the agent")
 		.description(
-			"`priority` can only be raised. `status` is `pending`, `on_hold` or \
+			"`subject` is the ticket's title: one line of 1 to 100 characters. The \
+			 player sees it. It's ignored once staff have renamed the ticket. \
+			 `priority` can only be raised. `status` is `pending`, `on_hold` or \
 			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, every \
 			 unfinished tracked issue waiting on a release, or puts back a ticket the \
 			 Solved check took off hold. With tracked issues (`support_agent_issues`), \
@@ -243,6 +251,9 @@ pub(super) fn check_issue_resolution(resolution: SupportResolution) -> SupportRe
 fn note_lines(notes: &str) -> usize { notes.lines().count() }
 
 fn check(settings: &Settings, fields: &mut Fields) -> SupportResult<()> {
+	if let Some(subject) = fields.subject.take() {
+		fields.subject = Some(clean_subject(&subject)?);
+	}
 	if let Some(category) = &fields.category
 		&& !settings.support.categories.contains(category)
 	{
@@ -589,6 +600,19 @@ async fn move_status(
 	Ok(moved)
 }
 
+async fn staff_renamed(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> SupportResult<bool> {
+	let renames = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq(SUBJECT_EVENT))
+		.filter(support_events::Column::ActorUserId.is_not_null())
+		.count(db)
+		.await?;
+	Ok(renames > 0)
+}
+
 pub(super) async fn apply(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -616,6 +640,16 @@ pub(super) async fn apply(
 		(kind, data)
 	};
 	let mut pending_events = Vec::new();
+	if let Some(subject) = fields
+		.subject
+		.clone()
+		.filter(|subject| *subject != ticket.subject)
+		&& !staff_renamed(db, ticket.id).await?
+	{
+		pending_events.push(write(SUBJECT_EVENT, json!(ticket.subject), json!(subject)));
+		active.subject = Set(subject);
+		changed = true;
+	}
 	if let Some(category) = fields
 		.category
 		.clone()
@@ -809,7 +843,8 @@ async fn still_valid(
 	ticket: &support_tickets::Model,
 	fields: &Fields
 ) -> Fields {
-	let groups: [fn(&mut Fields, &Fields); 7] = [
+	let groups: [fn(&mut Fields, &Fields); 8] = [
+		|to, from| to.subject = from.subject.clone(),
 		|to, from| to.category = from.category.clone(),
 		|to, from| to.project_ids = from.project_ids.clone(),
 		|to, from| to.tags = from.tags.clone(),
@@ -1098,7 +1133,8 @@ mod tests {
 			SupportTicketStatus
 		},
 		support_messages,
-		support_tickets
+		support_tickets,
+		user
 	};
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
@@ -1130,8 +1166,10 @@ mod tests {
 			support::{
 				SupportError,
 				agent::tracked::{self, Actor, Open},
+				events,
 				macros::MacroActions,
-				messages::{self, NewMessage}
+				messages::{self, NewMessage},
+				staff::tickets::SUBJECT_EVENT
 			}
 		},
 		utils::encryption::MessageCipher
@@ -1306,6 +1344,51 @@ mod tests {
 				.await
 				.expect("test step")
 		);
+	}
+
+	#[tokio::test]
+	async fn the_agent_names_a_ticket_until_staff_rename_it() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let (cipher, settings) = (cipher(), Settings::default());
+		let ticket = new_ticket(&db, AGENT).await;
+		let rename = |ticket, subject: &str| {
+			let fields = Fields {
+				subject: Some(subject.to_owned()),
+				..Fields::default()
+			};
+			apply(&db, &cipher, &settings, ticket, fields, None)
+		};
+		let named = rename(ticket, " Crash on launch ")
+			.await
+			.expect("test step");
+		assert_eq!(named.ticket.subject, "Crash on launch");
+		let renamed = rename(named.ticket, "Sodium crash")
+			.await
+			.expect("test step");
+		assert_eq!(renamed.ticket.subject, "Sodium crash");
+		let staff = User::insert(user::ActiveModel {
+			minecraft_uuid: Set(Uuid::new_v4()),
+			..Default::default()
+		})
+		.exec(&db)
+		.await
+		.expect("test step")
+		.last_insert_id;
+		events::write(
+			&db,
+			renamed.ticket.id,
+			Some(staff),
+			SUBJECT_EVENT,
+			json!({ "from": "Sodium crash", "to": "By hand" })
+		)
+		.await
+		.expect("test step");
+		let kept = rename(renamed.ticket, "Something else")
+			.await
+			.expect("test step");
+		assert_eq!(kept.ticket.subject, "Sodium crash");
 	}
 
 	#[tokio::test]

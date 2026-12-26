@@ -351,6 +351,7 @@ pub(super) struct AgentReleaseWatch {
 pub(super) struct AgentTicketView {
 	id: Uuid,
 	number: i64,
+	subject: String,
 	source: SupportChannel,
 	status: SupportTicketStatus,
 	owner: AgentOwner,
@@ -538,6 +539,22 @@ async fn maintainer_only(db: &impl ConnectionTrait, user_id: i32) -> SupportResu
 		&& bits & STAFF_BITS == 0)
 }
 
+/// Screening is for player content. Files staff attach skip it, but a
+/// maintainer's don't, and neither do files of someone who isn't staff anymore.
+pub(super) async fn sent_by_staff(
+	db: &impl ConnectionTrait,
+	message: &support_messages::Model
+) -> SupportResult<bool> {
+	let Some(id) = message
+		.author_user_id
+		.filter(|_| message.author_kind == SupportAuthorKind::Staff)
+	else {
+		return Ok(false);
+	};
+	let bits = union(&roles_of(db, id).await?);
+	Ok(bits & (perm::ADMINISTRATOR | STAFF_BITS) != 0)
+}
+
 pub(super) fn shown_to_agent(row: &support_messages::Model) -> bool {
 	row.deleted_at.is_none()
 		&& !row.awaiting_choice
@@ -636,6 +653,14 @@ pub(super) async fn get(
 	{
 		if !maintainers.contains(&id) && maintainer_only(db, id).await? {
 			maintainers.insert(id);
+		}
+	}
+	let mut staff_files = HashSet::new();
+	for row in &rows {
+		if let Some(ids) = files.get(&row.id)
+			&& sent_by_staff(db, row).await?
+		{
+			staff_files.extend(ids.iter().copied());
 		}
 	}
 	let mut messages = Vec::new();
@@ -788,6 +813,11 @@ pub(super) async fn get(
 	Ok(Json(AgentTicketView {
 		id: ticket.id,
 		number: ticket.number,
+		subject: if filter::check(&ticket.subject, list).is_some() {
+			copy::SCREEN_WITHHELD.to_owned()
+		} else {
+			ticket.subject.clone()
+		},
 		source: ticket.source,
 		status: ticket.status,
 		owner,
@@ -827,6 +857,8 @@ pub(super) async fn get(
 					.get(&attachment.id)
 					.map(|item| known.seen(item, &attachment.file_name))
 				{
+					_ if staff_files.contains(&attachment.id) =>
+						attachment.file_name.clone(),
 					Some(Seen::Clean) => attachment.file_name.clone(),
 					_ => copy::SCREEN_WITHHELD.to_owned()
 				},
@@ -1080,7 +1112,70 @@ pub(super) async fn history(
 
 #[cfg(test)]
 mod tests {
-	use super::valid_reason;
+	use entities::{prelude::*, support_messages};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ColumnTrait,
+		ConnectionTrait,
+		Database,
+		EntityTrait,
+		QueryFilter,
+		QueryOrder
+	};
+	use uuid::Uuid;
+
+	use super::{sent_by_staff, valid_reason};
+	use crate::api::permissions::perm;
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn only_files_from_staff_skip_screening() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let ticket = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
+			 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{ticket}', '{ticket}', 'discord', 'open')"
+		))
+		.await
+		.expect("test step");
+		for (bits, kind, expected) in [
+			(perm::MANAGE_SUPPORT, "staff", true),
+			(perm::SUPPORT_DEV, "staff", false),
+			(0, "staff", false),
+			(perm::MANAGE_SUPPORT, "contact", false)
+		] {
+			let name = Uuid::new_v4();
+			db.execute_unprepared(&format!(
+				"WITH author AS (INSERT INTO \"user\" (minecraft_uuid) VALUES \
+				 ('{name}') RETURNING id), granted AS (INSERT INTO role (name, \
+				 position, permissions) VALUES ('{name}', 1, {bits}) RETURNING id), \
+				 held AS (INSERT INTO support_messages (ticket_id, author_kind, \
+				 author_user_id, channel, content, internal) SELECT '{ticket}', \
+				 '{kind}'::support_author_kind, id, 'discord', '', true FROM author) \
+				 INSERT INTO user_role (user_id, role_id) SELECT author.id, granted.id \
+				 FROM author, granted"
+			))
+			.await
+			.expect("test step");
+			let message = SupportMessages::find()
+				.order_by_desc(support_messages::Column::Id)
+				.filter(support_messages::Column::TicketId.eq(ticket))
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			assert_eq!(
+				sent_by_staff(&db, &message).await.expect("test step"),
+				expected,
+				"{kind} {bits}"
+			);
+		}
+	}
 
 	#[test]
 	fn handoff_reasons_are_short_codes() {

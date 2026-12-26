@@ -15,10 +15,12 @@ use entities::{
 use sea_orm::{
 	ColumnTrait,
 	ConnectionTrait,
+	DbBackend,
 	DbErr,
 	EntityTrait,
 	QueryFilter,
 	QuerySelect,
+	Statement,
 	sea_query::Expr
 };
 use serde_json::{Value, json};
@@ -29,6 +31,31 @@ use crate::api::support::events;
 pub(super) const LINK_APPROVAL: &str = "link_approval";
 pub(super) const AGENT_DRAFT: &str = "agent_draft";
 pub(super) const WAKE_DISCARDED: &str = "discarded";
+pub(super) const REWRITE: &str = "rewrite";
+const REWRITING_SQL: &str =
+	"SELECT EXISTS (SELECT 1 FROM support_messages m WHERE m.ticket_id = e.ticket_id \
+	 AND m.id::text = e.data->>'message_id' AND m.delivery = 'held' AND m.deleted_at IS \
+	 NULL) AS held FROM support_events e WHERE e.ticket_id = $1 AND e.kind = \
+	 'link_approval' AND e.data->>'action' = 'rewrite' AND NOT EXISTS (SELECT 1 FROM \
+	 support_messages c WHERE c.ticket_id = e.ticket_id AND c.author_kind = 'contact' \
+	 AND NOT c.internal AND NOT c.awaiting_choice AND c.deleted_at IS NULL AND \
+	 c.created_at > e.created_at) ORDER BY e.id DESC LIMIT 1";
+
+/// `Some` once the agent was asked to answer again without a refused link and
+/// the player hasn't written since, with whether the first reply is still held.
+pub(super) async fn rewriting(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<Option<bool>, DbErr> {
+	db.query_one(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		REWRITING_SQL,
+		[ticket_id.into()]
+	))
+	.await?
+	.map(|row| row.try_get("", "held"))
+	.transpose()
+}
 
 async fn cancel_approvals(db: &impl ConnectionTrait, ids: &[i64]) -> Result<Vec<Uuid>, DbErr> {
 	let cancelled: Vec<Uuid> = SupportLinkApprovals::find()

@@ -21,8 +21,8 @@ use crate::api::{
 		SupportResult,
 		agent::{
 			AgentCaller,
-			tickets::shown_to_agent,
-			turns::{hold, hold_turn}
+			tickets::{sent_by_staff, shown_to_agent},
+			turns::{hold, hold_turn, staff_whispered}
 		},
 		attachments::is_media_type,
 		copy,
@@ -174,12 +174,15 @@ pub(super) async fn media(
 	hold(&txn, &settings, message.ticket_id, query.turn_id).await?;
 	txn.commit().await?;
 	let item = Item::file_name(attachment.id);
-	let file_name = match Known::load(db, &[&item])
-		.await?
-		.seen(&item, &attachment.file_name)
-	{
-		Seen::Clean => attachment.file_name.clone(),
-		_ => copy::SCREEN_WITHHELD.to_owned()
+	let shown = sent_by_staff(db, &message).await?
+		|| Known::load(db, &[&item])
+			.await?
+			.seen(&item, &attachment.file_name)
+			== Seen::Clean;
+	let file_name = if shown {
+		attachment.file_name.clone()
+	} else {
+		copy::SCREEN_WITHHELD.to_owned()
 	};
 	let url = state
 		.s3_bucket
@@ -205,13 +208,14 @@ pub(super) fn slice_doc(op: TransformOperation) -> TransformOperation {
 			 the lines in that range containing the text (any case) come back, and \
 			 `matches` counts them all. Each line starts with its number. `slice` is \
 			 escaped and wrapped as `<untrusted source=\"log\">` after the log filter \
-			 checks it; a hit answers `withheld: true`, writes a `screen` event and \
-			 hands the ticket to a person. The bytes returned count against the turn's \
-			 and the ticket's log budget; a slice is cut short to fit (`truncated`), \
-			 and `429 budget` once nothing is left. `422 not_text` for images, `410 \
-			 gone` once the file is gone, `503 bot_offline` when a Discord file needs \
-			 the bot and it's down. `409 turn_stale` when the turn no longer holds the \
-			 ticket."
+			 checks it, except on files staff attached; a hit answers `withheld: true`, \
+			 writes a `screen` event and hands the ticket to a person. The bytes \
+			 returned count against the turn's and the ticket's log budget; a slice is \
+			 cut short to fit (`truncated`), and `429 budget` once nothing is left; a \
+			 turn started for a staff whisper has only the turn's budget. `422 \
+			 not_text` for images, `410 gone` once the file is gone, `503 bot_offline` \
+			 when a Discord file needs the bot and it's down. `409 turn_stale` when the \
+			 turn no longer holds the ticket."
 		)
 		.tag("support-agent")
 }
@@ -338,12 +342,17 @@ pub(super) async fn slice(
 	let txn = db.begin().await?;
 	let held = hold_turn(&txn, &settings, message.ticket_id, query.turn_id).await?;
 	let used = ticket_bytes(&txn, held.ticket.id).await?;
+	let ticket_cap = if staff_whispered(&txn, &held.ticket, held.turn.started_at).await? {
+		u64::MAX
+	} else {
+		budget_cfg.ticket_log_bytes
+	};
 	txn.commit().await?;
 	let turn_used = u64::try_from(held.turn.log_bytes).unwrap_or(0);
 	let left = budget_cfg
 		.turn_log_bytes
 		.saturating_sub(turn_used)
-		.min(budget_cfg.ticket_log_bytes.saturating_sub(used));
+		.min(ticket_cap.saturating_sub(used));
 	if left == 0 {
 		return Err(budget());
 	}
@@ -379,6 +388,7 @@ pub(super) async fn slice(
 	let piece = cut(&text, query.from, query.to, grep, cap);
 	let item = Item::log_slice(attachment.id);
 	let withheld = match Known::load(db, &[&item]).await?.seen(&item, &piece.text) {
+		_ if sent_by_staff(db, &message).await? => false,
 		Seen::Clean => false,
 		Seen::Withheld => true,
 		Seen::Unscreened => {
@@ -413,7 +423,7 @@ pub(super) async fn slice(
 					held.turn.id.into(),
 					as_i64(size).into(),
 					as_i64(budget_cfg.turn_log_bytes).into(),
-					as_i64(budget_cfg.ticket_log_bytes).into()
+					as_i64(ticket_cap).into()
 				]
 			))
 			.await?;

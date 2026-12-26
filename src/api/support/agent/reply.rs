@@ -59,7 +59,7 @@ use crate::{
 			contacts,
 			events,
 			guardrails::{self, Target},
-			held::LINK_APPROVAL,
+			held::{self, LINK_APPROVAL},
 			kb::{article_for_link, cutoff, is_fresh},
 			macros::{MacroActions, fill_player},
 			messages::{self, NewMessage},
@@ -384,6 +384,7 @@ pub(super) async fn reply(
 	let filled = fill_player(&body.content, &contact.display_name);
 	let content = checked_text(&filled, max_chars)?;
 	mark_replied(&txn, held.turn.id).await?;
+	held::drop_held(&txn, held.ticket.id, "rewritten").await?;
 	let asked_files = requests::unannounced(&txn, &held.turn).await?;
 	let ticket = held.ticket;
 	let new_message = |internal: bool| NewMessage {

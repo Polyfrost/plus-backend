@@ -123,6 +123,8 @@ const UNREAD_RANK_SQL: &str = concat!(
 	"WHERE r.ticket_id = support_tickets.id AND r.user_id = $1), 0)) ",
 	"THEN 1 ELSE 0 END)"
 );
+pub(in crate::api) const SUBJECT_EVENT: &str = "subject";
+const MAX_SUBJECT_CHARS: usize = 100;
 const MAX_TAGS: usize = 32;
 const INCIDENT_SHOWN_SQL: &str = concat!(
 	"NOT EXISTS (SELECT 1 FROM support_incidents i ",
@@ -148,6 +150,7 @@ pub(super) struct TicketQuery {
 	project: Option<Uuid>,
 	build_project: Option<Uuid>,
 	incident: Option<Uuid>,
+	watching: Option<bool>,
 	tag: Option<String>,
 	source: Option<SupportChannel>,
 	language: Option<String>,
@@ -191,7 +194,8 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 Discord ID, a Minecraft UUID or a ticket number (`1234` or `#1234`). It \
 			 doesn't search message text. `build_project` lists the tickets a test \
 			 build for that project can go to: the project is on the ticket or on an \
-			 issue linked to it. `ownership=stale` lists assigned `open` tickets whose \
+			 issue linked to it. `watching=true` lists only the tickets you watch. \
+			 `ownership=stale` lists assigned `open` tickets whose \
 			 owner hasn't replied since the assignment, or since their own last \
 			 reply, for the claim timeout (`support.claim_timeout_secs`, 36 hours by \
 			 default), and assigned tickets whose owner is away. `SUPPORT_DEV` without \
@@ -336,6 +340,14 @@ pub(super) async fn list(
 	}
 	if let Some(incident) = query.incident {
 		select = select.filter(support_tickets::Column::IncidentId.eq(incident));
+	}
+	if query.watching == Some(true) {
+		let watched = SupportWatchers::find()
+			.select_only()
+			.column(support_watchers::Column::TicketId)
+			.filter(support_watchers::Column::UserId.eq(staff.user.id))
+			.into_query();
+		select = select.filter(support_tickets::Column::Id.in_subquery(watched));
 	}
 	if let Some(tag) = query.tag.as_deref().filter(|value| !value.is_empty()) {
 		select = select
@@ -871,6 +883,7 @@ pub(super) async fn get(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct TicketUpdate {
+	subject: Option<String>,
 	status: Option<SupportTicketStatus>,
 	resolution: Option<SupportResolution>,
 	resolution_detail: Option<String>,
@@ -909,7 +922,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 	op.id("updateSupportStaffTicket")
 		.summary("Change a ticket's status, resolution or fields")
 		.description(
-			"`resolution` is required when `status` becomes `resolved` or `closed` (a \
+			"`subject` is the ticket's title: one line of 1 to 100 characters, trimmed. \
+			 The player sees it too, and the agent no longer changes it afterwards. \
+			 `resolution` is required when `status` becomes `resolved` or `closed` (a \
 			 resolved ticket being closed keeps its resolution), and \
 			 `resolution_detail` with `third_party_mod` (it's dropped for other \
 			 resolutions). `duplicate` and `known_issue` come only from a merge or an \
@@ -1017,6 +1032,21 @@ pub(in crate::api) fn clean_language(
 	}
 }
 
+pub(in crate::api) fn clean_subject(raw: &str) -> SupportResult<String> {
+	let subject = raw.trim();
+	if subject.is_empty()
+		|| subject.chars().count() > MAX_SUBJECT_CHARS
+		|| subject
+			.chars()
+			.any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+	{
+		return Err(SupportError::invalid(format!(
+			"subject must be one line of 1 to {MAX_SUBJECT_CHARS} characters"
+		)));
+	}
+	Ok(subject.to_owned())
+}
+
 pub(in crate::api) fn clean_tags(tags: Vec<String>) -> SupportResult<Vec<String>> {
 	let tags: BTreeSet<String> = tags
 		.into_iter()
@@ -1116,6 +1146,7 @@ pub(super) async fn put(
 	{
 		return Err(SupportError::invalid("priority is 0 (normal) or 1 (high)"));
 	}
+	let subject = body.subject.as_deref().map(clean_subject).transpose()?;
 	let tags = body.tags.map(clean_tags).transpose()?;
 	let language = body.language.map(clean_language).transpose()?;
 	let resolution_detail = body
@@ -1242,6 +1273,18 @@ pub(super) async fn put(
 	let mut changed = false;
 	let mut category_changed = false;
 	let mut routing_changed = false;
+	if let Some(subject) = subject.filter(|subject| *subject != ticket.subject) {
+		events::write(
+			&txn,
+			ticket.id,
+			Some(me),
+			SUBJECT_EVENT,
+			json!({ "from": ticket.subject, "to": subject })
+		)
+		.await?;
+		active.subject = Set(subject);
+		changed = true;
+	}
 	if let Some(category) = body
 		.category
 		.filter(|category| ticket.category.as_ref() != Some(category))
@@ -1511,6 +1554,7 @@ mod tests {
 
 	use super::{
 		clean_language,
+		clean_subject,
 		like_pattern,
 		parse_statuses,
 		parse_wait_cursor,
@@ -1527,6 +1571,18 @@ mod tests {
 			validate_resolution(SupportResolution::ThirdPartyMod, Some("Sodium")).is_ok()
 		);
 		assert!(validate_resolution(SupportResolution::Fixed, None).is_ok());
+	}
+
+	#[test]
+	fn a_subject_is_one_short_line() {
+		assert_eq!(
+			clean_subject("  Crash on launch ").ok().as_deref(),
+			Some("Crash on launch")
+		);
+		assert!(clean_subject(&"ä".repeat(100)).is_ok());
+		for bad in ["", "  ", "two\nlines", "two\u{2028}lines", &"a".repeat(101)] {
+			assert!(clean_subject(bad).is_err(), "{bad:?}");
+		}
 	}
 
 	#[test]

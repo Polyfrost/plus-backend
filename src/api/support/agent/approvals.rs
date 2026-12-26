@@ -5,7 +5,7 @@ use axum::{
 	Json,
 	extract::{Path, Query, State}
 };
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
@@ -17,6 +17,7 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_alerts,
+	support_events,
 	support_link_approvals,
 	support_messages,
 	support_tickets
@@ -27,11 +28,15 @@ use sea_orm::{
 	ColumnTrait,
 	Condition,
 	ConnectionTrait,
+	DbBackend,
+	DbErr,
 	EntityTrait,
+	FromQueryResult,
 	QueryFilter,
 	QueryOrder,
 	QuerySelect,
 	Set,
+	Statement,
 	TransactionTrait,
 	sea_query::Expr
 };
@@ -51,7 +56,15 @@ use crate::{
 				drafts::{self, Delivered, newer_input},
 				fanout,
 				handoff::{self, Outcome},
-				turns::{data_loss_after_delivery, lock_ticket, turn_at},
+				pacing,
+				require_on,
+				turns::{
+					data_loss_after_delivery,
+					lock_ticket,
+					may_act,
+					over_caps,
+					turn_at
+				},
 				update
 			},
 			alerts,
@@ -62,6 +75,7 @@ use crate::{
 			persona,
 			player::{announce_messages, announce_ticket},
 			read_log::{self, Reach},
+			settings::AgentMode,
 			staff::{
 				access::{ManageGate, StaffGate},
 				events::StaffEvent,
@@ -73,8 +87,16 @@ use crate::{
 	utils::encryption::MessageCipher
 };
 
-const SWEEP_LIMIT: u64 = 200;
+const SWEEP_LIMIT: i64 = 200;
 const LIST_LIMIT: u64 = 200;
+const OVERDUE_REWRITES_SQL: &str =
+	"SELECT DISTINCT m.ticket_id, m.id AS message_id FROM support_messages m JOIN \
+	 support_events e ON e.ticket_id = m.ticket_id AND e.kind = 'link_approval' AND \
+	 e.data->>'action' = 'rewrite' AND e.data->>'message_id' = m.id::text WHERE \
+	 m.delivery = 'held' AND m.deleted_at IS NULL AND e.created_at <= $1 AND ($2::uuid \
+	 IS NULL OR m.ticket_id = $2) AND NOT EXISTS (SELECT 1 FROM support_agent_turns t \
+	 WHERE t.ticket_id = m.ticket_id AND t.ended_at IS NULL AND t.started_at > $1) \
+	 LIMIT $3";
 
 type ApprovalReadGate = StaffGate<{ perm::VIEW_SUPPORT | perm::MANAGE_SUPPORT }>;
 
@@ -110,9 +132,12 @@ pub(super) fn decide_doc(op: TransformOperation) -> TransformOperation {
 			 `always_allow` approves it and adds its host to the link allowlist (needs \
 			 `ADMINISTRATOR`, refused with `409 shared_host` for shared hosts; \
 			 `reason`, at most 500 characters, goes on its settings history row). Once \
-			 every link on the reply is answered, the reply goes to the player. `409 \
-			 decided` when the request was already answered, expired or cancelled. \
-			 Requires `MANAGE_SUPPORT`."
+			 every link on the reply is answered, the reply goes to the player. When a \
+			 link was denied or expired, the agent first gets one chance per player \
+			 message to answer again without it (`reply_sent: false`): the reply stays \
+			 held, and goes out without the link if no new reply comes within \
+			 `support_agent.turn_lock_secs`. `409 decided` when the request was already \
+			 answered, expired or cancelled. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -126,10 +151,112 @@ enum Released {
 		moved: bool,
 		handed: Option<Outcome>
 	},
-	Draft(Box<Delivered>)
+	Draft(Box<Delivered>),
+	Rewrite {
+		ticket: support_tickets::Model,
+		wake: String
+	}
 }
 
-async fn release(
+impl Released {
+	fn went_out(&self) -> bool { !matches!(self, Self::Rewrite { .. }) }
+}
+
+#[derive(Debug, FromQueryResult)]
+struct Overdue {
+	ticket_id: Uuid,
+	message_id: i64
+}
+
+/// Held replies the agent was asked to rewrite before `cutoff`, with no turn
+/// running that started since.
+async fn overdue_rewrites(
+	db: &impl ConnectionTrait,
+	cutoff: DateTime<FixedOffset>,
+	ticket_id: Option<Uuid>
+) -> Result<Vec<Overdue>, DbErr> {
+	Overdue::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		OVERDUE_REWRITES_SQL,
+		[cutoff.into(), ticket_id.into(), SWEEP_LIMIT.into()]
+	))
+	.all(db)
+	.await
+}
+
+/// Asks the agent to answer again without the refused links of a held reply,
+/// and returns the wake reason. Once per player message, and only when a turn
+/// can start.
+async fn ask_rewrite(
+	db: &impl ConnectionTrait,
+	settings: &Settings,
+	ticket: &support_tickets::Model,
+	message_id: i64
+) -> SupportResult<Option<String>> {
+	let agent = &settings.support_agent;
+	let now = Utc::now();
+	if ticket.assignment != Some(SupportAssignment::Agent)
+		|| !may_act(ticket, now.fixed_offset())
+		|| !matches!(require_on(settings, ticket), Ok(AgentMode::Send))
+		|| pacing::step() >= 3
+	{
+		return Ok(None);
+	}
+	let approvals = SupportLinkApprovals::find()
+		.filter(support_link_approvals::Column::MessageId.eq(message_id))
+		.order_by_asc(support_link_approvals::Column::CreatedAt)
+		.all(db)
+		.await?;
+	if approvals
+		.iter()
+		.any(|approval| approval.status == SupportLinkApprovalStatus::Open)
+	{
+		return Ok(None);
+	}
+	let refused: Vec<&str> = approvals
+		.iter()
+		.filter(|approval| refused(approval))
+		.map(|approval| approval.url.as_str())
+		.collect();
+	let waiting = SupportMessages::find_by_id(message_id)
+		.one(db)
+		.await?
+		.is_some_and(|message| {
+			message.delivery == SupportMessageDelivery::Held
+				&& message.deleted_at.is_none()
+				&& message.draft_state.is_none()
+		});
+	if refused.is_empty()
+		|| !waiting
+		|| held::rewriting(db, ticket.id).await?.is_some()
+		|| over_caps(db, agent, ticket, now).await?.is_some()
+	{
+		return Ok(None);
+	}
+	let wake = format!(
+		"link_not_approved: staff didn't approve {} so your last reply wasn't sent. \
+		 Answer the player again without it",
+		refused.join(" or ")
+	);
+	events::write(
+		db,
+		ticket.id,
+		None,
+		LINK_APPROVAL,
+		json!({ "action": held::REWRITE, "message_id": message_id, "wake": wake })
+	)
+	.await?;
+	Ok(Some(wake))
+}
+
+fn refused(approval: &support_link_approvals::Model) -> bool {
+	matches!(
+		approval.status,
+		SupportLinkApprovalStatus::Denied | SupportLinkApprovalStatus::Expired
+	)
+}
+
+async fn settle(
 	state: &ApiState,
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -138,9 +265,18 @@ async fn release(
 	message_id: i64,
 	actor: Option<i32>
 ) -> SupportResult<Option<Released>> {
-	if ticket.status == SupportTicketStatus::Closed {
-		return Ok(None);
+	if let Some(wake) = ask_rewrite(db, settings, &ticket, message_id).await? {
+		return Ok(Some(Released::Rewrite { ticket, wake }));
 	}
+	release(state, db, cipher, settings, ticket, message_id, actor).await
+}
+
+/// The held reply without its refused links, once no link waits for an answer.
+async fn answered_reply(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	message_id: i64
+) -> SupportResult<Option<(support_messages::Model, String)>> {
 	let Some(message) = SupportMessages::find_by_id(message_id)
 		.lock_exclusive()
 		.one(db)
@@ -164,15 +300,27 @@ async fn release(
 	let mut content = cipher
 		.decrypt(&message.content)
 		.map_err(|_| SupportError::internal("couldn't read the held reply"))?;
-	for approval in &approvals {
-		if matches!(
-			approval.status,
-			SupportLinkApprovalStatus::Denied | SupportLinkApprovalStatus::Expired
-		) {
-			content = guardrails::without_link(&content, &approval.url);
-		}
+	for approval in approvals.iter().filter(|approval| refused(approval)) {
+		content = guardrails::without_link(&content, &approval.url);
 	}
-	let content = content.trim().to_owned();
+	Ok(Some((message, content.trim().to_owned())))
+}
+
+async fn release(
+	state: &ApiState,
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	ticket: support_tickets::Model,
+	message_id: i64,
+	actor: Option<i32>
+) -> SupportResult<Option<Released>> {
+	if ticket.status == SupportTicketStatus::Closed {
+		return Ok(None);
+	}
+	let Some((message, content)) = answered_reply(db, cipher, message_id).await? else {
+		return Ok(None);
+	};
 	if message.draft_state == Some(SupportDraftState::Pending) {
 		if ticket.assignment != Some(SupportAssignment::Agent)
 			|| newer_input(db, cipher, ticket.id, message.created_at).await?
@@ -185,6 +333,19 @@ async fn release(
 				.await?;
 		return Ok(Some(Released::Draft(Box::new(delivered))));
 	}
+	Ok(Some(
+		send_held(db, cipher, settings, ticket, message, content).await?
+	))
+}
+
+async fn send_held(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	ticket: support_tickets::Model,
+	message: support_messages::Model,
+	content: String
+) -> SupportResult<Released> {
 	let turn_id = turn_at(db, ticket.id, message.created_at).await?;
 	let queued: Vec<update::Fields> = message
 		.draft_actions
@@ -252,14 +413,14 @@ async fn release(
 	if let Some(outcome) = &handed {
 		ticket = outcome.ticket().clone();
 	}
-	Ok(Some(Released::Reply {
+	Ok(Released::Reply {
 		sent,
 		ticket,
 		lines,
 		alert,
 		moved,
 		handed
-	}))
+	})
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -486,7 +647,7 @@ pub(super) async fn decide(
 	)
 	.await?;
 	let number = ticket.number;
-	let sent = release(
+	let sent = settle(
 		&state,
 		&txn,
 		cipher,
@@ -500,7 +661,7 @@ pub(super) async fn decide(
 	if body.decision == Decision::AlwaysAllow {
 		allow_host(&state, &approval, number, staff.user.id, reason).await;
 	}
-	let reply_sent = sent.is_some();
+	let reply_sent = sent.as_ref().is_some_and(Released::went_out);
 	finish(&state, approval.ticket_id, sent).await;
 	Ok(Json(Decided { status, reply_sent }))
 }
@@ -554,7 +715,10 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 		name: LINK_APPROVAL,
 		ticket_id,
 		appeal: false,
-		data: json!({ "action": "decided", "reply_sent": released.is_some() })
+		data: json!({
+			"action": "decided",
+			"reply_sent": released.as_ref().is_some_and(Released::went_out)
+		})
 	});
 	match released {
 		Some(Released::Reply {
@@ -587,6 +751,8 @@ async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
 		}
 		Some(Released::Draft(delivered)) =>
 			drafts::after_delivered(state, *delivered).await,
+		Some(Released::Rewrite { ticket, wake }) =>
+			state.support_runtime.agent_events().wake(&ticket, &wake),
 		None => {}
 	}
 }
@@ -603,7 +769,7 @@ pub(in crate::api) async fn expire(state: &ApiState) -> SupportResult<bool> {
 			support_link_approvals::Column::Status.eq(SupportLinkApprovalStatus::Open)
 		)
 		.filter(support_link_approvals::Column::ExpiresAt.lte(now))
-		.limit(SWEEP_LIMIT)
+		.limit(SWEEP_LIMIT.unsigned_abs())
 		.into_tuple()
 		.all(&state.database)
 		.await?;
@@ -622,7 +788,78 @@ pub(in crate::api) async fn expire(state: &ApiState) -> SupportResult<bool> {
 			}
 		}
 	}
+	let cutoff = rewrite_cutoff(&settings, now);
+	for overdue in overdue_rewrites(&state.database, cutoff, None).await? {
+		match send_overdue(state, cipher, &settings, &overdue, cutoff).await {
+			Ok(sent) => any |= sent,
+			Err(error) => {
+				tracing::warn!(
+					ticket_id = %overdue.ticket_id,
+					message_id = overdue.message_id,
+					%error,
+					"couldn't send a reply without its refused link"
+				);
+			}
+		}
+	}
 	Ok(any)
+}
+
+fn rewrite_cutoff(
+	settings: &Settings,
+	now: DateTime<FixedOffset>
+) -> DateTime<FixedOffset> {
+	let grace = i64::try_from(settings.support_agent.turn_lock_secs).unwrap_or(i64::MAX);
+	now - TimeDelta::seconds(grace)
+}
+
+async fn send_overdue(
+	state: &ApiState,
+	cipher: &MessageCipher,
+	settings: &Settings,
+	overdue: &Overdue,
+	cutoff: DateTime<FixedOffset>
+) -> SupportResult<bool> {
+	let txn = state.database.begin().await?;
+	let ticket = lock_ticket(&txn, overdue.ticket_id).await?;
+	// A turn may have started or replied since the sweep looked.
+	let still = overdue_rewrites(&txn, cutoff, Some(ticket.id)).await?;
+	if !still.iter().any(|row| row.message_id == overdue.message_id) {
+		return Ok(false);
+	}
+	drop_rewrite_wake(&txn, ticket.id).await?;
+	let sent = release(
+		state,
+		&txn,
+		cipher,
+		settings,
+		ticket,
+		overdue.message_id,
+		None
+	)
+	.await?;
+	txn.commit().await?;
+	let released = sent.is_some();
+	finish(state, overdue.ticket_id, sent).await;
+	Ok(released)
+}
+
+/// Keeps an agent that comes back later from answering a second time.
+async fn drop_rewrite_wake(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<(), DbErr> {
+	SupportEvents::update_many()
+		.col_expr(
+			support_events::Column::Data,
+			Expr::cust("support_events.data - 'wake'")
+		)
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq(LINK_APPROVAL))
+		.filter(Expr::cust("support_events.data->>'action' = 'rewrite'"))
+		.exec(db)
+		.await?;
+	Ok(())
 }
 
 async fn expire_one(
@@ -663,9 +900,183 @@ async fn expire_one(
 		json!({ "action": "expired", "message_id": message_id, "count": expired })
 	)
 	.await?;
-	let sent = release(state, &txn, cipher, settings, ticket, message_id, None).await?;
+	let sent = settle(state, &txn, cipher, settings, ticket, message_id, None).await?;
 	txn.commit().await?;
-	let released = sent.is_some();
+	let released = sent.as_ref().is_some_and(Released::went_out);
 	finish(state, ticket_id, sent).await;
 	Ok(released)
+}
+
+#[cfg(test)]
+mod tests {
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{Database, DatabaseConnection};
+	use tokio::sync::OnceCell;
+
+	use super::*;
+	use crate::api::support::messages::{self, NewMessage};
+
+	const URL: &str = "https://www.acer.com/support";
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	async fn scratch() -> Option<(DatabaseConnection, support_tickets::Model)> {
+		let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
+		static MIGRATED: OnceCell<()> = OnceCell::const_new();
+		let db = Database::connect(url).await.expect("test step");
+		MIGRATED
+			.get_or_init(|| async { Migrator::up(&db, None).await.expect("test step") })
+			.await;
+		let id = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+			 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 assignment) VALUES ('{id}', '{id}', 'discord', 'open', 'agent')"
+		))
+		.await
+		.expect("test step");
+		let ticket = SupportTickets::find_by_id(id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		Some((db, ticket))
+	}
+
+	fn cipher() -> MessageCipher {
+		MessageCipher::from_config("a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "a")
+			.expect("test step")
+			.expect("test step")
+	}
+
+	async fn say(
+		db: &DatabaseConnection,
+		ticket: &support_tickets::Model,
+		author: SupportAuthorKind,
+		content: &str
+	) -> support_messages::Model {
+		messages::insert(db, &cipher(), NewMessage {
+			ticket_id: ticket.id,
+			author_kind: Some(author),
+			content,
+			..Default::default()
+		})
+		.await
+		.expect("test step")
+	}
+
+	async fn held_with(
+		db: &DatabaseConnection,
+		ticket: &support_tickets::Model,
+		status: &str
+	) -> i64 {
+		let content = format!("Look at [Acer's site]({URL}).");
+		let id = say(db, ticket, SupportAuthorKind::Agent, &content).await.id;
+		db.execute_unprepared(&format!(
+			"UPDATE support_messages SET delivery = 'held' WHERE id = {id}; INSERT INTO \
+			 support_link_approvals (id, ticket_id, message_id, url, host, status, \
+			 expires_at) VALUES ('{}', '{}', {id}, '{URL}', 'www.acer.com', '{status}', \
+			 now())",
+			Uuid::new_v4(),
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		id
+	}
+
+	#[tokio::test]
+	async fn a_refused_link_wakes_the_agent_once_per_player_message() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let ask = async |id| {
+			ask_rewrite(&db, &settings, &ticket, id)
+				.await
+				.expect("test step")
+		};
+		say(&db, &ticket, SupportAuthorKind::Contact, "wifi is broken").await;
+		let open = held_with(&db, &ticket, "open").await;
+		assert_eq!(ask(open).await, None);
+		let approved = held_with(&db, &ticket, "approved").await;
+		assert_eq!(ask(approved).await, None);
+		let expired = held_with(&db, &ticket, "expired").await;
+		let wake = ask(expired).await.expect("woken");
+		assert!(
+			wake.starts_with("link_not_approved: ") && wake.contains(URL),
+			"{wake}"
+		);
+		let held = held::rewriting(&db, ticket.id).await.expect("test step");
+		assert_eq!(held, Some(true));
+		let again = held_with(&db, &ticket, "expired").await;
+		assert_eq!(ask(again).await, None);
+		say(&db, &ticket, SupportAuthorKind::Contact, "hello?").await;
+		let held = held::rewriting(&db, ticket.id).await.expect("test step");
+		assert_eq!(held, None);
+		let denied = held_with(&db, &ticket, "denied").await;
+		assert!(ask(denied).await.is_some());
+	}
+
+	#[tokio::test]
+	async fn a_reply_goes_out_without_the_link_when_no_new_one_comes() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let id = held_with(&db, &ticket, "expired").await;
+		ask_rewrite(&db, &settings, &ticket, id)
+			.await
+			.expect("test step")
+			.expect("woken");
+		let now = Utc::now().fixed_offset();
+		let overdue = async |cutoff| {
+			overdue_rewrites(&db, cutoff, Some(ticket.id))
+				.await
+				.expect("test step")
+				.len()
+		};
+		assert_eq!(overdue(rewrite_cutoff(&settings, now)).await, 0);
+		let later = now + TimeDelta::seconds(1);
+		assert_eq!(overdue(later).await, 1);
+		let turn = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_agent_turns (id, ticket_id, run_id, started_at) VALUES \
+			 ('{turn}', '{}', '{turn}', now() + interval '1 minute')",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		assert_eq!(overdue(later).await, 0);
+		db.execute_unprepared(&format!(
+			"UPDATE support_agent_turns SET ended_at = now(), outcome = 'error' WHERE \
+			 id = '{turn}'"
+		))
+		.await
+		.expect("test step");
+		assert_eq!(overdue(later).await, 1);
+		let (message, content) = answered_reply(&db, &cipher(), id)
+			.await
+			.expect("test step")
+			.expect("held");
+		assert_eq!(content, "Look at Acer's site.");
+		drop_rewrite_wake(&db, ticket.id).await.expect("test step");
+		let ticket_id = ticket.id;
+		send_held(&db, &cipher(), &settings, ticket.clone(), message, content)
+			.await
+			.expect("test step");
+		let sent = SupportMessages::find_by_id(id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		assert_eq!(sent.delivery, SupportMessageDelivery::Sent);
+		assert_eq!(overdue(later).await, 0);
+		let wakes = SupportEvents::find()
+			.filter(support_events::Column::TicketId.eq(ticket_id))
+			.filter(Expr::cust("support_events.data->>'wake' IS NOT NULL"))
+			.all(&db)
+			.await
+			.expect("test step");
+		assert!(wakes.is_empty(), "{wakes:?}");
+	}
 }
