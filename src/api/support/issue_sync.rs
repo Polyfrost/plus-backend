@@ -1136,6 +1136,7 @@ pub(super) async fn linked_watches(
 	// the release already reached the player when the message was held back
 	let reached = releases::owed(db, issue.id).await?.iter().any(|watch| {
 		watch.ticket_id == ticket.id
+			&& Some(watch.project_id) == issue.project_id
 			&& watch.mod_id == issue.fixed_mod_id
 			&& same_version(&watch.version, version)
 	});
@@ -1172,6 +1173,7 @@ async fn shipped_watches(
 	let shipped = SupportReleaseWatches::find()
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 		.filter(support_release_watches::Column::IssueId.eq(issue.id))
+		.filter(support_release_watches::Column::ProjectId.eq(issue.project_id))
 		.filter(support_release_watches::Column::FiredAt.is_not_null())
 		.all(db)
 		.await?

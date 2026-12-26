@@ -23,7 +23,6 @@ use entities::{
 	support_events,
 	support_incidents,
 	support_issues,
-	support_needs_you,
 	support_projects,
 	support_release_watches,
 	support_test_builds,
@@ -1621,8 +1620,8 @@ async fn resend_held_fix(
 	// the issue can have been closed again for a newer fix than the incident's
 	let since = match &issue.fixed_in_version {
 		Some(version) if !same_fix(fixed, version) => return Ok(None),
-		Some(_) => None,
-		None => issue.closed_at
+		Some(_) if fixed.is_some() => None,
+		_ => issue.closed_at
 	};
 	let sent = SupportEvents::find()
 		.filter(support_events::Column::Kind.eq(incidents::EVENT_KIND))
@@ -1805,6 +1804,7 @@ async fn retarget_watches(
 			Expr::value(issue.fixed_mod_id.clone())
 		)
 		.filter(support_release_watches::Column::IssueId.eq(issue.id))
+		.filter(support_release_watches::Column::ProjectId.eq(issue.project_id))
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 		.filter(support_release_watches::Column::FiredAt.is_null())
 		.exec(db)
@@ -1819,6 +1819,7 @@ pub(in crate::api) async fn issue_shipped(
 	actor: i32
 ) -> SupportResult<Fired> {
 	let project_id = project.id;
+	issue_sync::settle(&state.database, issue.id, &[issue_sync::FIXED_VERSION]).await?;
 	retarget_watches(&state.database, issue).await?;
 	let linked: Vec<Uuid> = SupportTicketIssues::find()
 		.filter(support_ticket_issues::Column::IssueId.eq(issue.id))
@@ -1923,16 +1924,6 @@ pub(in crate::api) async fn issue_shipped(
 			fired.snoozes += 1;
 		}
 	}
-	SupportNeedsYou::update_many()
-		.col_expr(
-			support_needs_you::Column::DoneAt,
-			Expr::value(Utc::now().fixed_offset())
-		)
-		.filter(support_needs_you::Column::IssueId.eq(issue.id))
-		.filter(support_needs_you::Column::Kind.eq("fixed_version"))
-		.filter(support_needs_you::Column::DoneAt.is_null())
-		.exec(&state.database)
-		.await?;
 	Ok(fired)
 }
 
@@ -2748,12 +2739,36 @@ mod tests {
 					.expect("test step");
 			due.push(watches.len());
 		}
+		// the issue moved to another project after the message was held back
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		let transferred = scratch.issue("closed_completed").await;
+		undone.push(scratch.link(&transferred, &ticket, None).await);
+		let project = Uuid::new_v4();
+		scratch
+			.run(format!(
+				"INSERT INTO support_projects (id, slug, name, release_source) VALUES \
+				 ('{project}', '{project}', 'Test', 'none'); UPDATE support_issues SET \
+				 project_id = '{project}' WHERE id = '{}'",
+				transferred.id
+			))
+			.await;
+		let transferred = support_issues::Model {
+			project_id: Some(project),
+			..transferred
+		};
+		scratch.only_link(&transferred, &ticket, staff).await;
+		due.push(
+			issue_sync::linked_watches(&scratch.db, &transferred, &ticket, staff)
+				.await
+				.expect("test step")
+				.len()
+		);
 
 		assert_eq!(
 			(forgotten.fixed_in_version, waiting.as_str(), due),
-			(None, "", vec![1, 0])
+			(None, "", vec![1, 0, 0])
 		);
-		assert_eq!(undone, [[false]; 10]);
+		assert_eq!(undone, [[false]; 11]);
 		assert_eq!(by_agent, [vec![false], vec![]]);
 		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
 		assert_eq!(active, [[true], [true]]);
@@ -2852,6 +2867,19 @@ mod tests {
 		];
 		scratch.fix_sent(outdated.id, incident, false).await;
 		assert!(resend(&unnamed, &outdated).await);
+		let outage = scratch.incident(&closed_again).await;
+		scratch
+			.run(format!(
+				"UPDATE support_incidents SET fixed_in_version = NULL WHERE id = \
+				 '{outage}'"
+			))
+			.await;
+		let after_outage = scratch
+			.ticket(scratch.contact().await, 100, Some(outage))
+			.await;
+		scratch.fix_sent(after_outage.id, outage, false).await;
+		closed_again.closed_at = Some(Utc::now().fixed_offset());
+		assert!(!resend(&closed_again, &after_outage).await);
 
 		assert!(unlinked.is_none());
 		assert_eq!(sent, [true, false, false, false]);
