@@ -1116,6 +1116,64 @@ async fn told_same_fix(
 			.any(|version| same_version(version, &watch.version)))
 }
 
+async fn fire_locked(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	settings: &SupportSettings,
+	watch: &support_release_watches::Model,
+	ticket: &support_tickets::Model,
+	text: &str
+) -> Result<Option<Delivered>, DbErr> {
+	let now = Utc::now().fixed_offset();
+	let skipped = if watch.source != SupportWatchSource::Issue {
+		None
+	} else if incidents::covers_issue(db, ticket, watch.issue_id).await? {
+		Some("incident")
+	} else if told_same_fix(db, watch).await? {
+		Some("duplicate")
+	} else {
+		None
+	};
+	let delivered = if skipped.is_some() {
+		None
+	} else {
+		Some(deliver(db, cipher, settings, ticket.clone(), text).await?)
+	};
+	if let Some(build_id) = watch.test_build_id {
+		SupportTestBuilds::update_many()
+			.col_expr(support_test_builds::Column::ReleasedAt, Expr::value(now))
+			.col_expr(
+				support_test_builds::Column::ExpiresAt,
+				Expr::cust_with_values("LEAST(expires_at, $1)", [now])
+			)
+			.filter(support_test_builds::Column::Id.eq(build_id))
+			.filter(support_test_builds::Column::ReleasedAt.is_null())
+			.exec(db)
+			.await?;
+	}
+	let mut active: support_release_watches::ActiveModel = watch.clone().into();
+	active.fired_at = Set(Some(now));
+	active.update(db).await?;
+	events::write(
+		db,
+		ticket.id,
+		None,
+		WATCH_EVENT,
+		json!({
+			"action": "fired",
+			"watch_id": watch.id,
+			"project_id": watch.project_id,
+			"mod_id": watch.mod_id,
+			"version": watch.version,
+			"source": watch.source,
+			"delivered": delivered.as_ref().is_some_and(|delivered| delivered.message.is_some()),
+			"skipped": skipped,
+		})
+	)
+	.await?;
+	Ok(delivered)
+}
+
 pub(in crate::api) async fn fire_watch(
 	state: &ApiState,
 	watch_id: Uuid
@@ -1145,54 +1203,9 @@ pub(in crate::api) async fn fire_watch(
 	else {
 		return Ok(false);
 	};
-	let now = Utc::now().fixed_offset();
-	let skipped = if watch.source != SupportWatchSource::Issue {
-		None
-	} else if incidents::covers_issue(&txn, &ticket, watch.issue_id).await? {
-		Some("incident")
-	} else if told_same_fix(&txn, &watch).await? {
-		Some("duplicate")
-	} else {
-		None
-	};
-	let delivered = if skipped.is_some() {
-		None
-	} else {
-		let text = watch_text(state, &watch, &project, &facts_of(state, &ticket));
-		Some(deliver(&txn, cipher, &settings.support, ticket.clone(), &text).await?)
-	};
-	if let Some(build_id) = watch.test_build_id {
-		SupportTestBuilds::update_many()
-			.col_expr(support_test_builds::Column::ReleasedAt, Expr::value(now))
-			.col_expr(
-				support_test_builds::Column::ExpiresAt,
-				Expr::cust_with_values("LEAST(expires_at, $1)", [now])
-			)
-			.filter(support_test_builds::Column::Id.eq(build_id))
-			.filter(support_test_builds::Column::ReleasedAt.is_null())
-			.exec(&txn)
-			.await?;
-	}
-	let mut active: support_release_watches::ActiveModel = watch.clone().into();
-	active.fired_at = Set(Some(now));
-	active.update(&txn).await?;
-	events::write(
-		&txn,
-		ticket.id,
-		None,
-		WATCH_EVENT,
-		json!({
-			"action": "fired",
-			"watch_id": watch.id,
-			"project_id": watch.project_id,
-			"mod_id": watch.mod_id,
-			"version": watch.version,
-			"source": watch.source,
-			"delivered": delivered.as_ref().is_some_and(|delivered| delivered.message.is_some()),
-			"skipped": skipped,
-		})
-	)
-	.await?;
+	let text = watch_text(state, &watch, &project, &facts_of(state, &ticket));
+	let delivered =
+		fire_locked(&txn, cipher, &settings.support, &watch, &ticket, &text).await?;
 	txn.commit().await?;
 	if let Some(delivered) = &delivered {
 		after_deliver(state, delivered).await;
