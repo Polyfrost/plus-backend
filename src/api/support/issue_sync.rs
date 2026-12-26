@@ -538,27 +538,21 @@ pub(super) async fn lock_issue(
 	Err(SupportError::Unavailable)
 }
 
-async fn asked(
-	db: &impl ConnectionTrait,
-	kind: &str,
-	issue_id: Uuid
-) -> Result<bool, DbErr> {
-	let open = SupportNeedsYou::find()
-		.filter(support_needs_you::Column::IssueId.eq(issue_id))
-		.filter(support_needs_you::Column::Kind.eq(kind))
-		.filter(support_needs_you::Column::DoneAt.is_null())
-		.count(db)
-		.await?;
-	Ok(open > 0)
-}
-
-/// Whether the issue was closed again and still names the version of an earlier
-/// fix. Answering the question adds the watches for the new one.
-pub(super) async fn version_outdated(
+/// Whether the issue was closed again and nobody said yet which version has the
+/// new fix. Answering that adds the watches for it.
+pub(super) async fn fix_outdated(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model
 ) -> Result<bool, DbErr> {
-	Ok(issue.fixed_in_version.is_some() && asked(db, FIXED_VERSION, issue.id).await?)
+	let questions = SupportNeedsYou::find()
+		.filter(support_needs_you::Column::IssueId.eq(issue.id))
+		.filter(support_needs_you::Column::Kind.eq(FIXED_VERSION))
+		.all(db)
+		.await?;
+	let (done, open): (Vec<_>, Vec<_>) = questions
+		.into_iter()
+		.partition(|question| question.done_at.is_some());
+	Ok(!open.is_empty() && (issue.fixed_in_version.is_some() || !done.is_empty()))
 }
 
 pub(super) async fn ask(
@@ -566,7 +560,13 @@ pub(super) async fn ask(
 	kind: &str,
 	issue: &support_issues::Model
 ) -> Result<(), DbErr> {
-	if asked(db, kind, issue.id).await? {
+	let open = SupportNeedsYou::find()
+		.filter(support_needs_you::Column::IssueId.eq(issue.id))
+		.filter(support_needs_you::Column::Kind.eq(kind))
+		.filter(support_needs_you::Column::DoneAt.is_null())
+		.count(db)
+		.await?;
+	if open > 0 {
 		return Ok(());
 	}
 	support_needs_you::ActiveModel {
@@ -1116,7 +1116,7 @@ pub(super) async fn linked_watches(
 	ticket: &support_tickets::Model,
 	actor: Option<i32>
 ) -> Result<Vec<Uuid>, DbErr> {
-	if version_outdated(db, issue).await? {
+	if fix_outdated(db, issue).await? {
 		return Ok(Vec::new());
 	}
 	let version = issue.fixed_in_version.as_deref().unwrap_or_default();

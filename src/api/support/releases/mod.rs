@@ -1609,7 +1609,7 @@ async fn resend_held_fix(
 		return Ok(None);
 	};
 	if staff_link_since(db, ticket.id, issue.id).await?.is_none()
-		|| issue_sync::version_outdated(db, issue).await?
+		|| issue_sync::fix_outdated(db, issue).await?
 		|| !incidents::covers_issue(db, ticket, Some(issue.id)).await?
 	{
 		return Ok(None);
@@ -1789,6 +1789,31 @@ pub(in crate::api) async fn shipped(
 	Ok(fired)
 }
 
+/// The version that shipped can differ from the one the waiting watches name.
+async fn retarget_watches(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model
+) -> Result<(), DbErr> {
+	let Some(version) = &issue.fixed_in_version else {
+		return Ok(());
+	};
+	SupportReleaseWatches::update_many()
+		.col_expr(
+			support_release_watches::Column::Version,
+			Expr::value(version.clone())
+		)
+		.col_expr(
+			support_release_watches::Column::ModId,
+			Expr::value(issue.fixed_mod_id.clone())
+		)
+		.filter(support_release_watches::Column::IssueId.eq(issue.id))
+		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
+		.filter(support_release_watches::Column::FiredAt.is_null())
+		.exec(db)
+		.await?;
+	Ok(())
+}
+
 pub(in crate::api) async fn issue_shipped(
 	state: &ApiState,
 	project: &support_projects::Model,
@@ -1796,6 +1821,7 @@ pub(in crate::api) async fn issue_shipped(
 	actor: i32
 ) -> SupportResult<Fired> {
 	let project_id = project.id;
+	retarget_watches(&state.database, issue).await?;
 	let linked: Vec<Uuid> = SupportTicketIssues::find()
 		.filter(support_ticket_issues::Column::IssueId.eq(issue.id))
 		.all(&state.database)
@@ -1942,6 +1968,7 @@ mod tests {
 		incidents,
 		latest_of,
 		resend_held_fix,
+		retarget_watches,
 		shipped_match,
 		told_same_fix
 	};
@@ -2629,7 +2656,55 @@ mod tests {
 		let answered = scratch.fire(&ticket).await;
 
 		assert_eq!((unanswered, answered), (vec![], vec![true]));
-		assert_eq!(undone, [[false]; 9]);
+		// the same for a fix that shipped without a version
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		let unversioned = scratch.issue("closed_completed").await;
+		undone.push(scratch.link(&unversioned, &ticket, None).await);
+		scratch
+			.run(format!(
+				"UPDATE support_release_watches SET version = '' WHERE issue_id = \
+				 '{0}'; UPDATE support_issues SET fixed_in_version = NULL WHERE id = \
+				 '{0}'",
+				unversioned.id
+			))
+			.await;
+		let unversioned = support_issues::Model {
+			fixed_in_version: None,
+			..unversioned
+		};
+		let ask = async || {
+			issue_sync::ask(&scratch.db, issue_sync::FIXED_VERSION, &unversioned)
+				.await
+				.expect("test step");
+		};
+		ask().await;
+		issue_sync::settle(&scratch.db, unversioned.id, &[issue_sync::FIXED_VERSION])
+			.await
+			.expect("test step");
+		scratch.close(&unversioned).await;
+		ask().await;
+		let not_shipped = scratch.link(&unversioned, &ticket, staff).await;
+
+		// the fix ships in another version than planned
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		let mut moved_fix = scratch.issue("closed_completed").await;
+		scratch.only_link(&moved_fix, &ticket, staff).await;
+		moved_fix.fixed_in_version = Some("1.3.10".to_owned());
+		retarget_watches(&scratch.db, &moved_fix)
+			.await
+			.expect("test step");
+		let versions: Vec<String> = SupportReleaseWatches::find()
+			.filter(support_release_watches::Column::IssueId.eq(moved_fix.id))
+			.all(&scratch.db)
+			.await
+			.expect("test step")
+			.into_iter()
+			.map(|watch| watch.version)
+			.collect();
+
+		assert_eq!((not_shipped, versions), (vec![], vec!["1.3.10".to_owned()]));
+		assert_eq!(scratch.fire(&ticket).await, [true]);
+		assert_eq!(undone, [[false]; 10]);
 		assert_eq!(by_agent, [vec![false], vec![]]);
 		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
 		assert_eq!(active, [[true], [true]]);
