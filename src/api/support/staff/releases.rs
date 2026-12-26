@@ -21,6 +21,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		issue_sync,
 		releases::{self, Fired, NewWatch, SOURCE_SELF, WatchView},
 		staff::{
 			TicketPath,
@@ -63,8 +64,9 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listSupportReleaseWatches")
 		.summary("A ticket's release watches")
 		.description(
-			"Every watch on the ticket, fired or not, oldest first. Requires read \
-			 access to the ticket."
+			"Every watch on the ticket, fired or not, oldest first. `told` says whether \
+			 the player got its message: a fired watch can also have sent nothing. \
+			 Requires read access to the ticket."
 		)
 		.tag("support")
 }
@@ -111,11 +113,12 @@ pub(super) fn issue_doc(op: TransformOperation) -> TransformOperation {
 			 ticket without one gets one that fires at once. Tickets in an incident are \
 			 skipped; they get the incident's fix message instead. Tracked issues that \
 			 wait on this fix's release go back to `open` and wake the agent, in an \
-			 incident too. Marks the issue's \"Fixed in which version?\" item done. An optional body `{version?, \
-			 mod_id?}` first records the version that shipped the fix on the issue \
-			 (`mod_id` is required for the OneClient bundles project). `409 no_project` \
-			 when the issue has no project. Requires `MANAGE_SUPPORT`, or `SUPPORT_DEV` \
-			 as a maintainer of the issue's project."
+			 incident too. Marks the issue's \"Fixed in which version?\" item done. An \
+			 optional body `{version?, mod_id?}` first records the version that shipped \
+			 the fix on the issue (`mod_id` is required for the OneClient bundles \
+			 project). Without it, a version from before the issue was closed again is \
+			 dropped. `409 no_project` when the issue has no project. Requires \
+			 `MANAGE_SUPPORT`, or `SUPPORT_DEV` as a maintainer of the issue's project."
 		)
 		.tag("support")
 }
@@ -252,7 +255,7 @@ pub(super) async fn ship_issue(
 			active.fixed_mod_id = Set(target.mod_id);
 			active.update(&state.database).await?
 		}
-		None => issue
+		None => issue_sync::forget_outdated_fix(&state.database, issue).await?
 	};
 	Ok(Json(
 		releases::issue_shipped(&state, &project, &issue, staff.user.id).await?
