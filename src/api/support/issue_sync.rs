@@ -1083,15 +1083,20 @@ pub(super) async fn linked_watches(
 	ticket: &support_tickets::Model,
 	actor: Option<i32>
 ) -> Result<Vec<Uuid>, DbErr> {
-	if issue.fixed_in_version.is_none()
-		&& !releases::owed(db, issue.id)
-			.await?
-			.iter()
-			.any(|watch| watch.ticket_id == ticket.id)
-	{
+	let version = issue.fixed_in_version.as_deref().unwrap_or_default();
+	// the release already reached the player when the message was held back
+	let reached = releases::owed(db, issue.id).await?.iter().any(|watch| {
+		watch.ticket_id == ticket.id
+			&& watch.mod_id == issue.fixed_mod_id
+			&& same_version(&watch.version, version)
+	});
+	if issue.fixed_in_version.is_none() && !reached {
 		return Ok(Vec::new());
 	}
 	let added = add_watches(db, issue, slice::from_ref(ticket), actor).await?;
+	if reached {
+		return Ok(added);
+	}
 	shipped_watches(db, issue, added).await
 }
 
@@ -1110,9 +1115,7 @@ async fn shipped_watches(
 			.is_some_and(|project| project.release_source == SOURCE_NONE),
 		None => false
 	};
-	if (none_project || issue.fixed_in_version.is_none())
-		&& shipped_already(db, issue).await?
-	{
+	if none_project && shipped_already(db, issue).await? {
 		Ok(added)
 	} else {
 		Ok(Vec::new())

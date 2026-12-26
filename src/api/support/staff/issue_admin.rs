@@ -1649,11 +1649,10 @@ mod tests {
 		};
 		let db = Database::connect(url).await.expect("test step");
 		Migrator::up(&db, None).await.expect("test step");
-		let [contact, project, issue, incident] = [(); 4].map(|()| Uuid::new_v4());
+		let [project, issue, incident] = [(); 3].map(|()| Uuid::new_v4());
 		db.execute_unprepared(&format!(
-			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
-			 '{contact}'); INSERT INTO support_projects (id, slug, name) VALUES \
-			 ('{project}', '{project}', 'Test'); INSERT INTO support_issues (id, \
+			"INSERT INTO support_projects (id, slug, name) VALUES ('{project}', \
+			 '{project}', 'Test'); INSERT INTO support_issues (id, \
 			 project_id, repo, number, url, title, state, fixed_in_version) VALUES \
 			 ('{issue}', '{project}', 'test/{issue}', 1, \
 			 'https://github.com/test/{issue}', 'Crash', 'closed_completed', '1.3.9'); \
@@ -1663,21 +1662,32 @@ mod tests {
 		))
 		.await
 		.expect("test step");
-		for (fired, fix_sent) in [
-			(r#""delivered": false"#, None),
-			(r#""delivered": false"#, Some(true)),
-			(r#""delivered": true"#, None),
-			(r#""delivered": false, "skipped": "duplicate""#, None),
-			(r#""delivered": false, "skipped": "incident""#, None),
-			(r#""delivered": false, "skipped": "incident""#, Some(false)),
-			(r#""delivered": false, "skipped": "incident""#, Some(true)),
+		for (fired, fix_sent, same_ticket) in [
+			(r#""delivered": false"#, None, true),
+			(r#""delivered": false"#, Some(true), true),
+			(r#""delivered": false"#, Some(true), false),
+			(r#""delivered": true"#, None, true),
+			(r#""delivered": false, "skipped": "duplicate""#, None, true),
+			(r#""delivered": false, "skipped": "incident""#, None, true),
+			(
+				r#""delivered": false, "skipped": "incident""#,
+				Some(false),
+				true
+			),
+			(
+				r#""delivered": false, "skipped": "incident""#,
+				Some(true),
+				true
+			),
 			// nothing says that the message was held back
-			(r#""delivered": false, "action": "removed""#, None)
+			(r#""delivered": false, "action": "removed""#, None, true)
 		] {
-			let [ticket, watch] = [(); 2].map(|()| Uuid::new_v4());
+			let [ticket, other, watch] = [(); 3].map(|()| Uuid::new_v4());
 			db.execute_unprepared(&format!(
-				"INSERT INTO support_tickets (id, contact_id, source, status) VALUES \
-				 ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
+				"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
+				 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, \
+				 status) VALUES ('{ticket}', '{ticket}', 'discord', 'open'), \
+				 ('{other}', '{ticket}', 'discord', 'open'); INSERT INTO \
 				 support_ticket_issues (ticket_id, issue_id) VALUES ('{ticket}', \
 				 '{issue}'); INSERT INTO support_release_watches (id, ticket_id, \
 				 project_id, version, source, issue_id, fired_at) VALUES ('{watch}', \
@@ -1689,6 +1699,7 @@ mod tests {
 			.await
 			.expect("test step");
 			if let Some(delivered) = fix_sent {
+				let ticket = if same_ticket { ticket } else { other };
 				db.execute_unprepared(&format!(
 					"INSERT INTO support_events (ticket_id, kind, data) VALUES \
 					 ('{ticket}', 'incident', '{{\"action\": \"fix_sent\", \
@@ -1709,6 +1720,6 @@ mod tests {
 		let delivery =
 			delivery_of(&issue, &found.links[&issue.id], &found).expect("a delivery");
 		assert!(delivery.released && delivery.done_at.is_none());
-		assert_eq!((delivery.told, delivery.total), (5, 8));
+		assert_eq!((delivery.told, delivery.total), (6, 9));
 	}
 }

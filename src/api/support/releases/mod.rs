@@ -101,7 +101,8 @@ pub(in crate::api) const SOURCE_GITHUB: &str = "github_releases";
 pub(in crate::api) const SOURCE_SELF: &str = "self";
 pub(in crate::api) const SOURCE_NONE: &str = "none";
 pub(in crate::api) const SOURCE_BUNDLES: &str = "oneclient_bundles";
-// merging moves a ticket's watches but not its events
+// merging moves a ticket's watches but not its events, so this looks at the
+// incidents of all of the player's tickets
 const HELD_BACK_SQL: &str = concat!(
 	"support_release_watches.id::text IN (SELECT w.id::text FROM support_events e ",
 	"JOIN support_release_watches w ON w.id::text = e.data->>'watch_id' ",
@@ -109,10 +110,12 @@ const HELD_BACK_SQL: &str = concat!(
 	"AND e.data->>'delivered' = 'false' ",
 	"AND coalesce(e.data->>'skipped', 'incident') = 'incident' ",
 	"AND NOT EXISTS (SELECT 1 FROM support_events f ",
+	"JOIN support_tickets t ON t.id = f.ticket_id ",
+	"JOIN support_tickets o ON o.contact_id = t.contact_id AND o.id = w.ticket_id ",
 	"JOIN support_incidents n ON n.id::text = f.data->>'incident_id' ",
 	"JOIN support_issues i ON i.id = w.issue_id AND rtrim(lower(i.url), '/') = ",
 	"rtrim(lower(trim(n.github_issue_url)), '/') ",
-	"WHERE f.ticket_id IN (e.ticket_id, w.ticket_id) AND f.kind = 'incident' ",
+	"WHERE f.kind = 'incident' ",
 	"AND f.data->>'action' = 'fix_sent' AND f.data->>'delivered' = 'true'))"
 );
 const LINKED_SINCE_SQL: &str = concat!(
@@ -1159,7 +1162,10 @@ async fn told_same_fix(
 	watch: &support_release_watches::Model
 ) -> Result<bool, DbErr> {
 	let mod_filter = match &watch.mod_id {
-		Some(mod_id) => support_release_watches::Column::ModId.eq(mod_id.clone()),
+		Some(mod_id) =>
+			Expr::cust_with_values("lower(support_release_watches.mod_id) = lower($1)", [
+				mod_id.clone()
+			]),
 		None => support_release_watches::Column::ModId.is_null()
 	};
 	let told = SupportReleaseWatches::find()
@@ -1613,6 +1619,7 @@ pub(in crate::api) async fn issue_shipped(
 			.map(|watch| watch.id)
 			.collect();
 		if watches.is_empty() {
+			let txn = state.database.begin().await?;
 			let watch = support_release_watches::ActiveModel {
 				id: Set(Uuid::now_v7()),
 				ticket_id: Set(ticket.id),
@@ -1626,10 +1633,10 @@ pub(in crate::api) async fn issue_shipped(
 				created_at: Set(Utc::now().fixed_offset()),
 				fired_at: Set(None)
 			}
-			.insert(&state.database)
+			.insert(&txn)
 			.await?;
 			events::write(
-				&state.database,
+				&txn,
 				ticket.id,
 				Some(actor),
 				WATCH_EVENT,
@@ -1644,6 +1651,7 @@ pub(in crate::api) async fn issue_shipped(
 				})
 			)
 			.await?;
+			txn.commit().await?;
 			open.push(watch.id);
 		}
 		for watch_id in open {
@@ -1763,12 +1771,13 @@ mod tests {
 			 VALUES ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
 			 support_projects (id, slug, name) VALUES ('{project}', '{project}', \
 			 'Test'); INSERT INTO support_release_watches (id, ticket_id, project_id, \
-			 version, source, fired_at) VALUES ('{told}', '{ticket}', '{project}', \
-			 'v1.3.9', 'issue', now()), ('{same}', '{ticket}', '{project}', \
-			 '1.3.9+26.4-fabric', 'issue', NULL), ('{later}', '{ticket}', '{project}', \
-			 '1.3.10', 'issue', NULL); INSERT INTO support_events (ticket_id, kind, \
-			 data) VALUES ('{ticket}', 'release_watch', '{{\"action\": \"fired\", \
-			 \"watch_id\": \"{told}\", \"delivered\": true}}')"
+			 mod_id, version, source, fired_at) VALUES ('{told}', '{ticket}', \
+			 '{project}', 'test', 'v1.3.9', 'issue', now()), ('{same}', '{ticket}', \
+			 '{project}', 'Test', '1.3.9+26.4-fabric', 'issue', NULL), ('{later}', \
+			 '{ticket}', '{project}', 'test', '1.3.10', 'issue', NULL); INSERT INTO \
+			 support_events (ticket_id, kind, data) VALUES ('{ticket}', \
+			 'release_watch', '{{\"action\": \"fired\", \"watch_id\": \"{told}\", \
+			 \"delivered\": true}}')"
 		))
 		.await
 		.expect("test step");
@@ -1964,9 +1973,10 @@ mod tests {
 		.expect("test step");
 		let covered = issue(covered).await;
 		assert!(!link(&covered).await);
-		linked_watches(&db, &covered, &ticket, None)
+		let due = linked_watches(&db, &covered, &ticket, None)
 			.await
 			.expect("test step");
+		assert_eq!(due.len(), 1);
 		db.execute_unprepared(&format!(
 			"INSERT INTO support_events (ticket_id, kind, data) VALUES ('{}', \
 			 'incident', '{{\"action\": \"fix_sent\", \"incident_id\": \
