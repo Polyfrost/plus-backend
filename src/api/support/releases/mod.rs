@@ -14,6 +14,7 @@ use entities::{
 	prelude::*,
 	sea_orm_active_enums::{
 		SupportIncidentStatus,
+		SupportIssueState,
 		SupportResolution,
 		SupportTicketStatus,
 		SupportWatchSource
@@ -1552,6 +1553,101 @@ pub(in crate::api) async fn fix_ticket(
 	}))
 }
 
+/// Sends an incident's fix message to a ticket that is still in the incident
+/// and was just linked to its issue, if the message was held back before.
+async fn resend_held_fix(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	issue: &support_issues::Model,
+	ticket: &support_tickets::Model
+) -> Result<Option<Delivered>, DbErr> {
+	let Some(incident_id) = ticket.incident_id else {
+		return Ok(None);
+	};
+	if issue.state != SupportIssueState::ClosedCompleted
+		|| !incidents::covers_issue(db, ticket, Some(issue.id)).await?
+	{
+		return Ok(None);
+	}
+	let Some(incident) = SupportIncidents::find_by_id(incident_id).one(db).await? else {
+		return Ok(None);
+	};
+	let sent = SupportEvents::find()
+		.filter(support_events::Column::Kind.eq(incidents::EVENT_KIND))
+		.filter(Expr::cust_with_values(
+			format!(
+				"support_events.ticket_id IN {PLAYER_TICKETS_SQL} AND \
+				 support_events.data->>'action' = 'fix_sent' AND \
+				 support_events.data->>'incident_id' = $2"
+			),
+			[SqlValue::from(ticket.id), incident_id.to_string().into()]
+		))
+		.all(db)
+		.await?;
+	// without an attempt the incident still sends the message itself
+	if !sent.iter().any(|event| event.ticket_id == ticket.id)
+		|| sent.iter().any(|event| event.data["delivered"] == true)
+	{
+		return Ok(None);
+	}
+	let told: Vec<String> = SupportReleaseWatches::find()
+		.select_only()
+		.column(support_release_watches::Column::Version)
+		.filter(support_release_watches::Column::IssueId.eq(issue.id))
+		.filter(Expr::cust_with_values(
+			format!("support_release_watches.ticket_id IN {PLAYER_TICKETS_SQL}"),
+			[ticket.id]
+		))
+		.filter(told_filter())
+		.into_tuple()
+		.all(db)
+		.await?;
+	let fixed = incident.fixed_in_version.as_deref();
+	if told.iter().any(|version| same_fix(fixed, version)) {
+		return Ok(None);
+	}
+	let project = match incident.project_id {
+		Some(id) => SupportProjects::find_by_id(id).one(db).await?,
+		None => None
+	};
+	let text = fix_text(&incident, project.as_ref());
+	let delivered = deliver_any_age(db, cipher, ticket.clone(), &text).await?;
+	if delivered.message.is_none() {
+		return Ok(None);
+	}
+	events::write(
+		db,
+		ticket.id,
+		None,
+		incidents::EVENT_KIND,
+		json!({
+			"action": "fix_sent",
+			"incident_id": incident_id,
+			"delivered": true,
+		})
+	)
+	.await?;
+	Ok(Some(delivered))
+}
+
+pub(in crate::api) async fn after_staff_link(
+	state: &ApiState,
+	issue: &support_issues::Model,
+	ticket_id: Uuid
+) -> SupportResult<()> {
+	let cipher = state.support_runtime.cipher()?;
+	let txn = state.database.begin().await?;
+	let Some(ticket) = lock_ticket(&txn, ticket_id).await? else {
+		return Ok(());
+	};
+	let Some(delivered) = resend_held_fix(&txn, cipher, issue, &ticket).await? else {
+		return Ok(());
+	};
+	txn.commit().await?;
+	after_deliver(state, &delivered).await;
+	Ok(())
+}
+
 fn shipped_match(
 	bundles: bool,
 	shipped_version: &str,
@@ -1787,6 +1883,7 @@ mod tests {
 		fire_locked,
 		incidents,
 		latest_of,
+		resend_held_fix,
 		shipped_match,
 		told_same_fix
 	};
@@ -2341,4 +2438,61 @@ mod tests {
 		assert_eq!(after_incident, [false]);
 	}
 
+	#[tokio::test]
+	async fn linking_sends_an_incident_fix_that_was_held_back() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let staff = Some(scratch.staff);
+		let issue = scratch.issue("closed_completed").await;
+		let reopened = scratch.issue("open").await;
+		let incident = scratch.incident(&issue).await;
+		let resend = async |issue: &support_issues::Model,
+		                    ticket: &support_tickets::Model| {
+			resend_held_fix(&scratch.db, &scratch.cipher, issue, ticket)
+				.await
+				.expect("test step")
+				.is_some_and(|delivered| delivered.message.is_some() && delivered.discord)
+		};
+
+		let contact = scratch.contact().await;
+		let held = scratch.ticket(contact, 100, Some(incident)).await;
+		scratch.fix_sent(held.id, incident, false).await;
+		let other = scratch.ticket(contact, 100, Some(incident)).await;
+		scratch.fix_sent(other.id, incident, false).await;
+		// the incident still covers the issue, so linking adds no watch
+		assert!(scratch.link(&issue, &held, staff).await.is_empty());
+		let sent = [
+			resend(&issue, &held).await,
+			resend(&issue, &held).await,
+			resend(&issue, &other).await
+		];
+
+		let waiting = scratch
+			.ticket(scratch.contact().await, 100, Some(incident))
+			.await;
+		let delivered = scratch
+			.ticket(scratch.contact().await, 100, Some(incident))
+			.await;
+		scratch.fix_sent(delivered.id, incident, true).await;
+		let contact = scratch.contact().await;
+		let told = scratch.ticket(contact, 1, None).await;
+		assert_eq!(scratch.link(&issue, &told, staff).await, [true]);
+		let told_elsewhere = scratch.ticket(contact, 100, Some(incident)).await;
+		scratch.fix_sent(told_elsewhere.id, incident, false).await;
+		let incident = scratch.incident(&reopened).await;
+		let unfixed = scratch
+			.ticket(scratch.contact().await, 100, Some(incident))
+			.await;
+		scratch.fix_sent(unfixed.id, incident, false).await;
+		let not_sent = [
+			resend(&issue, &waiting).await,
+			resend(&issue, &delivered).await,
+			resend(&issue, &told_elsewhere).await,
+			resend(&reopened, &unfixed).await
+		];
+
+		assert_eq!(sent, [true, false, false]);
+		assert_eq!(not_sent, [false; 4]);
+	}
 }

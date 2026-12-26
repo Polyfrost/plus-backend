@@ -1553,6 +1553,9 @@ async fn link_ticket(
 		}
 	}
 	issue_sync::fire_watches(state, &fire).await;
+	if let Err(error) = releases::after_staff_link(state, &issue, ticket_id).await {
+		tracing::warn!(%error, %ticket_id, "a linked ticket's incident fix wasn't sent");
+	}
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	Ok(())
 }
