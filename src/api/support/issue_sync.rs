@@ -1,5 +1,6 @@
 use std::{
 	collections::HashSet,
+	slice,
 	sync::LazyLock,
 	time::{Duration, Instant}
 };
@@ -977,27 +978,42 @@ pub(super) async fn add_watches(
 		return Ok(Vec::new());
 	};
 	let version = match (&issue.fixed_in_version, project.release_source.as_str()) {
-		(Some(version), _) => version.clone(),
-		(None, SOURCE_NONE) => String::new(),
-		(None, _) => return Ok(Vec::new())
+		(Some(version), _) => Some(version.clone()),
+		(None, SOURCE_NONE) => Some(String::new()),
+		(None, _) => None
 	};
+	let owed: HashSet<Uuid> = releases::owed(db, issue.id)
+		.await?
+		.into_iter()
+		.map(|watch| watch.id)
+		.collect();
 	let mut added = Vec::new();
 	for ticket in tickets {
 		if incidents::covers_issue(db, ticket, Some(issue.id)).await? {
 			continue;
 		}
-		let watches = SupportReleaseWatches::find()
+		let (owed, watches): (Vec<_>, Vec<_>) = SupportReleaseWatches::find()
 			.filter(support_release_watches::Column::TicketId.eq(ticket.id))
 			.filter(support_release_watches::Column::ProjectId.eq(project_id))
 			.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 			.filter(support_release_watches::Column::IssueId.eq(issue.id))
-			.filter(releases::owed_filter().not())
 			.all(db)
-			.await?;
+			.await?
+			.into_iter()
+			.partition(|watch| owed.contains(&watch.id));
+		let relinked = !owed.is_empty();
+		// a fix can also be marked as shipped without a version
+		let Some(version) = version.clone().or_else(|| relinked.then(String::new)) else {
+			continue;
+		};
 		if watches.iter().any(|watch| {
-			// an open watch still has to take over the new text for its message
-			let same = watch.version == version
-				|| watch.fired_at.is_some() && same_version(&watch.version, &version);
+			// an open watch still has to take over the new text for its
+			// message, and that the ticket was linked again
+			let same = if watch.fired_at.is_some() {
+				same_version(&watch.version, &version)
+			} else {
+				watch.version == version && !relinked
+			};
 			same && watch.mod_id == issue.fixed_mod_id
 		}) {
 			continue;
@@ -1007,7 +1023,7 @@ pub(super) async fn add_watches(
 			active.version = Set(version.clone());
 			active.mod_id = Set(issue.fixed_mod_id.clone());
 			let watch = active.update(db).await?;
-			watch_event(db, &watch, issue.id, actor, "updated").await?;
+			watch_event(db, &watch, issue.id, actor, "updated", relinked).await?;
 			added.push(watch.id);
 			continue;
 		}
@@ -1026,7 +1042,7 @@ pub(super) async fn add_watches(
 		}
 		.insert(db)
 		.await?;
-		watch_event(db, &watch, issue.id, actor, "added").await?;
+		watch_event(db, &watch, issue.id, actor, "added", relinked).await?;
 		added.push(watch.id);
 	}
 	Ok(added)
@@ -1037,7 +1053,8 @@ async fn watch_event(
 	watch: &support_release_watches::Model,
 	issue_id: Uuid,
 	actor: Option<i32>,
-	action: &str
+	action: &str,
+	relinked: bool
 ) -> Result<(), DbErr> {
 	events::write(
 		db,
@@ -1051,13 +1068,34 @@ async fn watch_event(
 			"version": watch.version,
 			"source": SupportWatchSource::Issue,
 			"issue_id": issue_id,
+			"relinked": relinked,
 		})
 	)
 	.await?;
 	Ok(())
 }
 
-pub(super) async fn shipped_watches(
+/// Adds the watch a ticket gets when it's linked to an issue closed as
+/// completed, and returns it if it has to fire right away.
+pub(super) async fn linked_watches(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model,
+	ticket: &support_tickets::Model,
+	actor: Option<i32>
+) -> Result<Vec<Uuid>, DbErr> {
+	if issue.fixed_in_version.is_none()
+		&& !releases::owed(db, issue.id)
+			.await?
+			.iter()
+			.any(|watch| watch.ticket_id == ticket.id)
+	{
+		return Ok(Vec::new());
+	}
+	let added = add_watches(db, issue, slice::from_ref(ticket), actor).await?;
+	shipped_watches(db, issue, added).await
+}
+
+async fn shipped_watches(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model,
 	added: Vec<Uuid>
@@ -1072,7 +1110,9 @@ pub(super) async fn shipped_watches(
 			.is_some_and(|project| project.release_source == SOURCE_NONE),
 		None => false
 	};
-	if none_project && shipped_already(db, issue).await? {
+	if (none_project || issue.fixed_in_version.is_none())
+		&& shipped_already(db, issue).await?
+	{
 		Ok(added)
 	} else {
 		Ok(Vec::new())
@@ -1178,7 +1218,7 @@ pub(super) async fn move_tickets(
 			SupportReleaseWatches::delete_by_id(watch.id)
 				.exec(db)
 				.await?;
-			watch_event(db, &watch, from.id, actor, "removed").await?;
+			watch_event(db, &watch, from.id, actor, "removed", false).await?;
 		}
 	}
 	let mut active: support_issues::ActiveModel = from.clone().into();

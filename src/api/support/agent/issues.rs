@@ -1,4 +1,4 @@
-use std::{slice, time::Duration};
+use std::time::Duration;
 
 use aide::transform::TransformOperation;
 use axum::{
@@ -61,7 +61,6 @@ use crate::api::{
 			EVENT_KIND,
 			GITHUB_ERROR,
 			IssueRef,
-			add_watches,
 			find_or_create,
 			find_row,
 			issue_gone
@@ -342,9 +341,8 @@ async fn effects(
 	match issue.state {
 		SupportIssueState::Draft =>
 			Ok((issue_sync::hold(db, ticket, None).await?, Vec::new())),
-		SupportIssueState::ClosedCompleted if issue.fixed_in_version.is_some() => {
-			let added = add_watches(db, issue, slice::from_ref(&ticket), None).await?;
-			let fire = issue_sync::shipped_watches(db, issue, added).await?;
+		SupportIssueState::ClosedCompleted => {
+			let fire = issue_sync::linked_watches(db, issue, &ticket, None).await?;
 			Ok((ticket, fire))
 		}
 		_ => Ok((ticket, Vec::new()))

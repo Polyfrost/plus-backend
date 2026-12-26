@@ -1,6 +1,5 @@
 use std::{
 	collections::{HashMap, HashSet},
-	slice,
 	sync::{LazyLock, Mutex, PoisonError}
 };
 
@@ -1527,11 +1526,7 @@ async fn link_ticket(
 			finished = Some((ticket, user, lines, wake));
 		}
 		SupportIssueState::ClosedCompleted =>
-			if issue.fixed_in_version.is_some() {
-				let added =
-					add_watches(&txn, &issue, slice::from_ref(&ticket), Some(me)).await?;
-				fire = issue_sync::shipped_watches(&txn, &issue, added).await?;
-			},
+			fire = issue_sync::linked_watches(&txn, &issue, &ticket, Some(me)).await?,
 		SupportIssueState::ClosedNotPlanned | SupportIssueState::ClosedDuplicate => {}
 	}
 	let candidate = alerts::issue_candidate(&txn, &issue).await?;
@@ -1670,11 +1665,14 @@ mod tests {
 		.expect("test step");
 		for (fired, fix_sent) in [
 			(r#""delivered": false"#, None),
+			(r#""delivered": false"#, Some(true)),
 			(r#""delivered": true"#, None),
 			(r#""delivered": false, "skipped": "duplicate""#, None),
 			(r#""delivered": false, "skipped": "incident""#, None),
 			(r#""delivered": false, "skipped": "incident""#, Some(false)),
-			(r#""delivered": false, "skipped": "incident""#, Some(true))
+			(r#""delivered": false, "skipped": "incident""#, Some(true)),
+			// nothing says that the message was held back
+			(r#""delivered": false, "action": "removed""#, None)
 		] {
 			let [ticket, watch] = [(); 2].map(|()| Uuid::new_v4());
 			db.execute_unprepared(&format!(
@@ -1711,6 +1709,6 @@ mod tests {
 		let delivery =
 			delivery_of(&issue, &found.links[&issue.id], &found).expect("a delivery");
 		assert!(delivery.released && delivery.done_at.is_none());
-		assert_eq!((delivery.told, delivery.total), (3, 6));
+		assert_eq!((delivery.told, delivery.total), (5, 8));
 	}
 }
