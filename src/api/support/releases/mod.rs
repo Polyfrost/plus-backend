@@ -1215,7 +1215,9 @@ async fn told_same_fix(
 /// what an incident only sent because staff linked a ticket.
 async fn told_by_incident(
 	db: &impl ConnectionTrait,
-	watch: &support_release_watches::Model,
+	ticket_id: Uuid,
+	issue_id: Option<Uuid>,
+	version: &str,
 	linked: bool
 ) -> Result<bool, DbErr> {
 	let fixed: Vec<Option<String>> = SupportIncidents::find()
@@ -1229,39 +1231,44 @@ async fn told_by_incident(
 				 f.data->>'incident_id' = support_incidents.id::text AND ($2 OR \
 				 f.data->>'by_link' = 'true'))"
 			),
-			[SqlValue::from(watch.ticket_id), linked.into()]
+			[SqlValue::from(ticket_id), linked.into()]
 		))
 		.filter(Expr::cust_with_values(
 			"rtrim(lower(trim(support_incidents.github_issue_url)), '/') = (SELECT \
 			 rtrim(lower(i.url), '/') FROM support_issues i WHERE i.id = $1)",
-			[watch.issue_id]
+			[issue_id]
 		))
 		.into_tuple()
 		.all(db)
 		.await?;
 	Ok(fixed
 		.iter()
-		.any(|fixed| same_fix(fixed.as_deref(), &watch.version)))
+		.any(|fixed| same_fix(fixed.as_deref(), version)))
 }
 
 fn same_fix(incident: Option<&str>, version: &str) -> bool {
 	incident.is_none_or(|fixed| version.is_empty() || same_version(fixed, version))
 }
 
-/// When the ticket was linked to the fixed issue, unless the support agent did
-/// it. A link moved from a duplicate is newer than what staff did.
-async fn staff_linked_at(
+/// When staff linked the ticket or the issue was last closed, whichever is
+/// later. None if the support agent made the link or the issue isn't fixed. A
+/// link moved from a duplicate is newer than anything staff did for it.
+async fn staff_link_since(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
 	issue_id: Uuid
 ) -> Result<Option<DateTimeWithTimeZone>, DbErr> {
 	Ok(SupportTicketIssues::find_by_id((ticket_id, issue_id))
-		.inner_join(SupportIssues)
+		.find_also_related(SupportIssues)
 		.filter(support_ticket_issues::Column::AgentRunId.is_null())
 		.filter(support_issues::Column::State.eq(SupportIssueState::ClosedCompleted))
 		.one(db)
 		.await?
-		.map(|link| link.created_at))
+		.map(|(link, issue)| {
+			issue
+				.and_then(|issue| issue.closed_at)
+				.map_or(link.created_at, |closed_at| closed_at.max(link.created_at))
+		}))
 }
 
 async fn fire_locked(
@@ -1273,14 +1280,14 @@ async fn fire_locked(
 	text: &str
 ) -> Result<Option<Delivered>, DbErr> {
 	let now = Utc::now().fixed_offset();
-	let linked_at = match watch.issue_id {
-		Some(issue_id) => staff_linked_at(db, ticket.id, issue_id).await?,
+	let since = match watch.issue_id {
+		Some(issue_id) => staff_link_since(db, ticket.id, issue_id).await?,
 		None => None
 	};
-	let links: Vec<String> = match linked_at {
-		Some(at) => SupportEvents::find()
+	let links: Vec<String> = match since {
+		Some(since) => SupportEvents::find()
 			.filter(support_events::Column::Kind.eq(WATCH_EVENT))
-			.filter(support_events::Column::CreatedAt.gte(at))
+			.filter(support_events::Column::CreatedAt.gte(since))
 			.filter(Expr::cust_with_values(
 				"support_events.data->>'watch_id' = $1",
 				[watch.id.to_string()]
@@ -1300,7 +1307,14 @@ async fn fire_locked(
 	} else if incidents::covers_issue(db, ticket, watch.issue_id).await? {
 		Some("incident")
 	} else if told_same_fix(db, watch, by_link).await?
-		|| told_by_incident(db, watch, !links.is_empty()).await?
+		|| told_by_incident(
+			db,
+			ticket.id,
+			watch.issue_id,
+			&watch.version,
+			!links.is_empty()
+		)
+		.await?
 	{
 		Some("duplicate")
 	} else {
@@ -1593,7 +1607,7 @@ async fn resend_held_fix(
 	let Some(incident_id) = ticket.incident_id else {
 		return Ok(None);
 	};
-	if staff_linked_at(db, ticket.id, issue.id).await?.is_none()
+	if staff_link_since(db, ticket.id, issue.id).await?.is_none()
 		|| !incidents::covers_issue(db, ticket, Some(issue.id)).await?
 	{
 		return Ok(None);
@@ -1632,7 +1646,10 @@ async fn resend_held_fix(
 		.all(db)
 		.await?;
 	let fixed = incident.fixed_in_version.as_deref();
-	if told.iter().any(|version| same_fix(fixed, version)) {
+	let version = fixed.unwrap_or_default();
+	if told.iter().any(|version| same_fix(fixed, version))
+		|| told_by_incident(db, ticket.id, Some(issue.id), version, true).await?
+	{
 		return Ok(None);
 	}
 	let project = match incident.project_id {
@@ -1888,6 +1905,8 @@ pub(in crate::api) async fn issue_shipped(
 
 #[cfg(test)]
 mod tests {
+	use std::slice;
+
 	use entities::{support_issues, support_release_watches, support_tickets};
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
@@ -2420,6 +2439,14 @@ mod tests {
 			.await;
 		}
 
+		async fn close(&self, issue: &support_issues::Model) {
+			self.run(format!(
+				"UPDATE support_issues SET closed_at = clock_timestamp() WHERE id = '{}'",
+				issue.id
+			))
+			.await;
+		}
+
 		async fn move_to(
 			&self,
 			issue: &support_issues::Model,
@@ -2540,7 +2567,35 @@ mod tests {
 			.await;
 		undone.push(scratch.fire(&ticket).await);
 
-		assert_eq!(undone, [[false]; 6]);
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		let fixed_twice = scratch.issue("closed_completed").await;
+		scratch.only_link(&fixed_twice, &ticket, staff).await;
+		scratch.close(&fixed_twice).await;
+		undone.push(scratch.fire(&ticket).await);
+		// linking again while the issue was open still counts for the next fix
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		undone.push(scratch.link(&fixed_twice, &ticket, None).await);
+		scratch.only_link(&fixed_twice, &ticket, staff).await;
+		scratch
+			.run(format!(
+				"DELETE FROM support_release_watches WHERE ticket_id = '{}' AND \
+				 fired_at IS NULL",
+				ticket.id
+			))
+			.await;
+		scratch.close(&fixed_twice).await;
+		issue_sync::add_watches(
+			&scratch.db,
+			&fixed_twice,
+			slice::from_ref(&ticket),
+			None,
+			false
+		)
+		.await
+		.expect("test step");
+		assert_eq!(scratch.fire(&ticket).await, [true]);
+
+		assert_eq!(undone, [[false]; 8]);
 		assert_eq!(by_agent, [vec![false], vec![]]);
 		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
 		assert_eq!(active, [[true], [true]]);
@@ -2574,10 +2629,14 @@ mod tests {
 		scratch.fix_sent(other.id, incident, false).await;
 		// the incident still covers the issue, so linking adds no watch
 		assert!(scratch.link(&issue, &held, staff).await.is_empty());
+		let same_fix = scratch.incident(&issue).await;
+		let in_same_fix = scratch.ticket(contact, 100, Some(same_fix)).await;
+		scratch.fix_sent(in_same_fix.id, same_fix, false).await;
 		let sent = [
 			resend(&issue, &held).await,
 			resend(&issue, &held).await,
-			resend(&issue, &other).await
+			resend(&issue, &other).await,
+			resend(&issue, &in_same_fix).await
 		];
 
 		let contact = scratch.contact().await;
@@ -2612,7 +2671,7 @@ mod tests {
 		];
 
 		assert!(unlinked.is_none());
-		assert_eq!(sent, [true, false, false]);
+		assert_eq!(sent, [true, false, false, false]);
 		assert_eq!(scratch.fire(&recent).await, [false]);
 		assert_eq!(not_sent, [false; 4]);
 	}
