@@ -1163,26 +1163,21 @@ async fn told_same_fix(
 	let told = SupportReleaseWatches::find()
 		.select_only()
 		.column(support_release_watches::Column::Version)
+		.column(support_release_watches::Column::IssueId)
 		.filter(support_release_watches::Column::Id.ne(watch.id))
 		.filter(support_release_watches::Column::TicketId.eq(watch.ticket_id))
 		.filter(support_release_watches::Column::ProjectId.eq(watch.project_id))
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 		.filter(mod_filter)
-		.filter(support_release_watches::Column::FiredAt.is_not_null())
-		.filter(Expr::cust_with_values(
-			"EXISTS (SELECT 1 FROM support_events e WHERE e.kind = $1 AND e.created_at \
-			 >= support_release_watches.created_at AND e.data ->> 'action' = 'fired' \
-			 AND e.data ->> 'watch_id' = support_release_watches.id::text AND e.data \
-			 ->> 'delivered' = 'true')",
-			[WATCH_EVENT]
-		))
-		.into_tuple::<String>()
+		.filter(told_filter())
+		.into_tuple::<(String, Option<Uuid>)>()
 		.all(db)
 		.await?;
-	Ok(!watch.version.is_empty()
-		&& told
-			.iter()
-			.any(|version| same_version(version, &watch.version)))
+	Ok(told.iter().any(|(version, issue_id)| {
+		// without a version nothing says that two issues share a fix
+		same_version(version, &watch.version)
+			&& (!watch.version.is_empty() || *issue_id == watch.issue_id)
+	}))
 }
 
 async fn fire_locked(
@@ -1835,6 +1830,7 @@ mod tests {
 		let settings = SupportSettings::default();
 		let [ticket, merged, project, first, second, unversioned, held] =
 			[(); 7].map(|()| Uuid::new_v4());
+		let [covered, incident, held_too, again] = [(); 4].map(|()| Uuid::new_v4());
 		db.execute_unprepared(&format!(
 			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
 			 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, status) \
@@ -1947,6 +1943,37 @@ mod tests {
 			.await
 			.expect("test step");
 		assert_eq!(due.len(), 1);
+		// the incident's fix goes out while the retry waits for its release
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_issues (id, project_id, repo, number, url, title, \
+			 state, fixed_in_version) VALUES ('{covered}', '{project}', \
+			 'test/{covered}', 1, 'https://github.com/test/{covered}', 'Crash', \
+			 'closed_completed', '1.4.0'); INSERT INTO support_incidents (id, title, \
+			 public_message, github_issue_url) VALUES ('{incident}', 'Crash', 'Crash', \
+			 'https://github.com/test/{covered}'); INSERT INTO support_release_watches \
+			 (id, ticket_id, project_id, version, source, issue_id, fired_at) VALUES \
+			 ('{held_too}', '{0}', '{project}', '1.4.0', 'issue', '{covered}', now()); \
+			 INSERT INTO support_events (ticket_id, kind, data) VALUES ('{0}', \
+			 'release_watch', '{{\"action\": \"fired\", \"watch_id\": \
+			 \"{held_too}\", \"delivered\": false}}')",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		let covered = issue(covered).await;
+		assert!(!link(&covered).await);
+		linked_watches(&db, &covered, &ticket, None)
+			.await
+			.expect("test step");
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_events (ticket_id, kind, data) VALUES ('{}', \
+			 'incident', '{{\"action\": \"fix_sent\", \"incident_id\": \
+			 \"{incident}\", \"delivered\": true}}')",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		let covered_sent = fire(&covered).await;
 		// a merged ticket keeps its events when its watches move
 		db.execute_unprepared(&format!(
 			"UPDATE support_events SET ticket_id = '{merged}' WHERE ticket_id = '{}'",
@@ -1959,6 +1986,18 @@ mod tests {
 			(link(&unversioned).await, fire(&unversioned).await),
 			(true, vec![])
 		);
+		// two overlapping requests can both add a watch
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_release_watches (id, ticket_id, project_id, version, \
+			 source, issue_id) VALUES ('{again}', '{0}', '{project}', '', 'issue', \
+			 '{1}'); INSERT INTO support_events (ticket_id, kind, data) VALUES ('{0}', \
+			 'release_watch', '{{\"action\": \"added\", \"watch_id\": \"{again}\", \
+			 \"relinked\": true}}')",
+			ticket.id, unversioned.id
+		))
+		.await
+		.expect("test step");
+		assert_eq!((covered_sent, fire(&unversioned).await), (vec![false], vec![false]));
 		assert_eq!((link(&second).await, fire(&second).await), (true, vec![]));
 		let deliveries = SupportDeliveries::find()
 			.filter(support_deliveries::Column::TicketId.eq(ticket.id))
