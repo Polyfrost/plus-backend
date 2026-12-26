@@ -58,7 +58,8 @@ use crate::{
 			ownership,
 			player::{SupportPlayer, announce_messages, announce_ticket},
 			releases::{self, fix_sent_filter, lock_ticket},
-			rules::{self, Facts, Mods, RuleMatch},
+			rules::{self, Facts, Matcher, Mods, RuleMatch},
+			settings::SupportAgentSettings,
 			snooze,
 			solve_check,
 			staff::views::open_json,
@@ -72,6 +73,7 @@ use crate::{
 pub(in crate::api) const EVENT_KIND: &str = "incident";
 pub(in crate::api) const JOIN: &str = "join";
 pub(in crate::api) const DETACH: &str = "detach";
+const OPENING_MESSAGES: u64 = 20;
 pub(in crate::api) const INCIDENT_FIX: &str = "incident_fix";
 const CHOSEN: &str = "chosen";
 const NOT_THIS: &str = "not_this_incident";
@@ -521,6 +523,58 @@ async fn choices_of(
 	Ok(choices)
 }
 
+/// The first contact message that says more than a greeting.
+async fn first_words(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket_id: Uuid
+) -> SupportResult<Option<(i64, String)>> {
+	let rows = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.order_by_asc(support_messages::Column::Id)
+		.limit(OPENING_MESSAGES)
+		.all(db)
+		.await?;
+	for row in rows {
+		let text = cipher.decrypt(&row.content)?;
+		if !tickets::is_greeting_only(&text, 0, agent) {
+			return Ok(Some((row.id, text)));
+		}
+	}
+	Ok(None)
+}
+
+/// Whether the message is the first real one on a ticket that opened with only
+/// a greeting, so its incident match has to be checked again.
+pub(in crate::api) async fn ends_greeting(
+	state: &ApiState,
+	ticket_id: Uuid,
+	message_id: i64
+) -> SupportResult<bool> {
+	let agent = &state.settings.get().support_agent;
+	let cipher = state.support_runtime.cipher()?;
+	let words = first_words(&state.database, cipher, agent, ticket_id).await?;
+	if words.is_none_or(|(id, _)| id != message_id) {
+		return Ok(false);
+	}
+	let earlier = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::Id.lt(message_id))
+		.count(&state.database)
+		.await?;
+	Ok(earlier > 0)
+}
+
+/// A category alone says nothing about the problem, so it can offer a banner
+/// but never join a ticket to an incident.
+fn joins(matcher: &Matcher, facts: &Facts<'_>) -> bool {
+	!matcher.category_only() && matcher.matches(facts)
+}
+
 async fn matching(
 	state: &ApiState,
 	ticket: &support_tickets::Model,
@@ -546,7 +600,11 @@ async fn matching(
 	else {
 		return Ok(None);
 	};
-	let text = cipher.decrypt(&first.content)?;
+	let agent = &state.settings.get().support_agent;
+	let text = first_words(&state.database, cipher, agent, ticket.id)
+		.await?
+		.map(|(_, text)| text)
+		.unwrap_or_default();
 	let summary = open_json(cipher, ticket.log_summary.clone())?;
 	let mods = Mods::from_summary(summary.as_ref());
 	let mut logs = arrived;
@@ -565,7 +623,7 @@ async fn matching(
 			logs: logs.as_ref().unwrap_or(&empty),
 			mods: &mods
 		};
-		if matcher.matches(&facts) {
+		if joins(&matcher, &facts) {
 			return Ok(Some(incident.clone()));
 		}
 	}
@@ -1271,9 +1329,95 @@ pub(in crate::api) fn spawn_fix_all(
 
 #[cfg(test)]
 mod tests {
+	use entities::sea_orm_active_enums::SupportAuthorKind;
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ConnectionTrait, Database};
 	use uuid::Uuid;
 
-	use super::{issue_ref, mine_id, not_mine_id, parse_button};
+	use super::{first_words, issue_ref, joins, mine_id, not_mine_id, parse_button};
+	use crate::{
+		api::support::{
+			messages::{self, NewMessage},
+			rules::{Facts, Matcher, Mods, RuleMatch},
+			settings::SupportAgentSettings
+		},
+		utils::encryption::MessageCipher
+	};
+
+	#[test]
+	fn a_category_alone_never_joins_an_incident() {
+		let joined = |keywords: &[&str], text: &str| {
+			let matcher = Matcher::compile(
+				&RuleMatch {
+					categories: vec!["bug".to_owned()],
+					keywords: keywords.iter().map(|word| (*word).to_owned()).collect(),
+					..RuleMatch::default()
+				},
+				None
+			)
+			.expect("test step");
+			joins(&matcher, &Facts {
+				category: Some("bug"),
+				text,
+				first_message: true,
+				logs: &[],
+				mods: &Mods::default()
+			})
+		};
+		assert!(!joined(&[], "cosmetics are gone"));
+		assert!(!joined(&["cosmetics"], ""));
+		assert!(joined(&["cosmetics"], "my cosmetics are gone"));
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn a_greeting_is_no_evidence_for_an_incident() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let cipher = MessageCipher::from_config(
+			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"a"
+		)
+		.expect("test step")
+		.expect("test step");
+		let agent = SupportAgentSettings::default();
+		let ticket_id = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket_id}', \
+			 '{ticket_id}'); INSERT INTO support_tickets (id, contact_id, source, \
+			 status) VALUES ('{ticket_id}', '{ticket_id}', 'discord', 'pending')"
+		))
+		.await
+		.expect("test step");
+		let mut ids = Vec::new();
+		for (content, expected) in [
+			("help please", None),
+			("yo", None),
+			("my cosmetics are gone", Some(2)),
+			("still gone", Some(2))
+		] {
+			let message = messages::insert(&db, &cipher, NewMessage {
+				ticket_id,
+				author_kind: Some(SupportAuthorKind::Contact),
+				content,
+				..Default::default()
+			})
+			.await
+			.expect("test step");
+			ids.push(message.id);
+			let found = first_words(&db, &cipher, &agent, ticket_id)
+				.await
+				.expect("test step");
+			assert_eq!(
+				found.map(|(id, _)| id),
+				expected.and_then(|at: usize| ids.get(at).copied()),
+				"{content}"
+			);
+		}
+	}
 
 	#[test]
 	fn issue_links_parse_to_repo_and_number() {
