@@ -16,6 +16,8 @@ pub(crate) const NEW_TICKET_SUBJECT: &str = "New ticket";
 pub(crate) const GREETING_ONLY: &str = "What do you need help with? Describe the \
                                         problem and attach a log if the game crashed.";
 pub(crate) const RATING_THANKS: &str = "Thanks for letting us know.";
+pub(crate) const RATING_DOWN: &str = "Sorry about that. What's still wrong? Reply here and \
+                                      we'll take another look.";
 pub(crate) const DID_THIS_HELP: &str = "Did this help?";
 pub(crate) const MISSED_REPLY: &str = "You missed a reply while we couldn't message you:";
 pub(crate) const PANEL_GREETING: &str =

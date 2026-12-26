@@ -1337,7 +1337,11 @@ async fn interaction(
 			txn.commit().await?;
 			state.support_runtime.staff_events().ticket_updated(&rated);
 			Ok(Json(InteractionResult {
-				reply: Some(BotReply::text(copy::RATING_THANKS))
+				reply: Some(BotReply::text(if up {
+					copy::RATING_THANKS
+				} else {
+					copy::RATING_DOWN
+				}))
 			}))
 		}
 		Button::Link { .. }
