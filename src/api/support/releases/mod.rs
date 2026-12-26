@@ -128,7 +128,10 @@ const LINKED_SINCE_SQL: &str = concat!(
 	"WHERE l.ticket_id = support_release_watches.ticket_id AND l.kind = 'issue' ",
 	"AND l.data->>'action' = 'linked' AND l.data->>'by' IS DISTINCT FROM 'agent' ",
 	"AND l.data->>'issue_id' = support_release_watches.issue_id::text ",
-	"AND l.created_at > support_release_watches.fired_at)"
+	"AND l.created_at > support_release_watches.fired_at) ",
+	"AND EXISTS (SELECT 1 FROM support_ticket_issues k ",
+	"WHERE k.ticket_id = support_release_watches.ticket_id ",
+	"AND k.issue_id = support_release_watches.issue_id AND k.agent_run_id IS NULL)"
 );
 const PLAYER_TICKETS_SQL: &str = "(SELECT t.id FROM support_tickets t JOIN \
                                   support_tickets o ON o.contact_id = t.contact_id \
@@ -1209,9 +1212,12 @@ async fn told_same_fix(
 	}))
 }
 
+/// Ordinary watches ignore what incidents sent on their own, but don't repeat
+/// what an incident only sent because staff linked a ticket.
 async fn told_by_incident(
 	db: &impl ConnectionTrait,
-	watch: &support_release_watches::Model
+	watch: &support_release_watches::Model,
+	linked: bool
 ) -> Result<bool, DbErr> {
 	let fixed: Vec<Option<String>> = SupportIncidents::find()
 		.select_only()
@@ -1221,9 +1227,10 @@ async fn told_by_incident(
 				"EXISTS (SELECT 1 FROM support_events f WHERE f.ticket_id IN \
 				 {PLAYER_TICKETS_SQL} AND f.kind = 'incident' AND f.data->>'action' = \
 				 'fix_sent' AND f.data->>'delivered' = 'true' AND \
-				 f.data->>'incident_id' = support_incidents.id::text)"
+				 f.data->>'incident_id' = support_incidents.id::text AND ($2 OR \
+				 f.data->>'by_link' = 'true'))"
 			),
-			[watch.ticket_id]
+			[SqlValue::from(watch.ticket_id), linked.into()]
 		))
 		.filter(Expr::cust_with_values(
 			"rtrim(lower(trim(support_incidents.github_issue_url)), '/') = (SELECT \
@@ -1255,15 +1262,22 @@ async fn fire_locked(
 		.filter(support_events::Column::Kind.eq(WATCH_EVENT))
 		.filter(support_events::Column::CreatedAt.gte(watch.created_at))
 		.filter(Expr::cust_with_values(
-			"support_events.data->>'watch_id' = $1",
-			[watch.id.to_string()]
+			"support_events.data->>'watch_id' = $1 AND EXISTS (SELECT 1 FROM \
+			 support_ticket_issues k WHERE k.ticket_id = $2 AND k.issue_id = $3 AND \
+			 k.agent_run_id IS NULL)",
+			[
+				SqlValue::from(watch.id.to_string()),
+				ticket.id.into(),
+				watch.issue_id.into()
+			]
 		))
 		.all(db)
 		.await?
 		.into_iter()
 		.filter_map(|event| event.data["linked"].as_str().map(str::to_owned))
 		.collect();
-	// whether the player only gets the message because staff linked the ticket
+	// whether the player only gets the message because staff linked the ticket,
+	// which doesn't count anymore once they undo it
 	let by_link = links.iter().any(|link| link == LINKED_AGAIN)
 		|| !links.is_empty() && is_late(db, settings, ticket.id).await?;
 	let skipped = if watch.source != SupportWatchSource::Issue {
@@ -1271,7 +1285,7 @@ async fn fire_locked(
 	} else if incidents::covers_issue(db, ticket, watch.issue_id).await? {
 		Some("incident")
 	} else if told_same_fix(db, watch, by_link).await?
-		|| !links.is_empty() && told_by_incident(db, watch).await?
+		|| told_by_incident(db, watch, !links.is_empty()).await?
 	{
 		Some("duplicate")
 	} else {
@@ -1624,6 +1638,7 @@ async fn resend_held_fix(
 			"action": "fix_sent",
 			"incident_id": incident_id,
 			"delivered": true,
+			"by_link": true,
 		})
 	)
 	.await?;
@@ -2349,24 +2364,58 @@ mod tests {
 			.expect("test step");
 		}
 
-		/// Links the ticket and fires what it waits for. Without an actor, the
-		/// support agent does it.
-		async fn link(
+		/// Without an actor, the support agent links the ticket.
+		async fn only_link(
 			&self,
 			issue: &support_issues::Model,
 			ticket: &support_tickets::Model,
 			actor: Option<i32>
-		) -> Vec<bool> {
+		) {
 			let mut event = json!({ "action": "linked", "issue_id": issue.id });
+			let mut run = "NULL".to_owned();
 			if actor.is_none() {
 				event["by"] = json!("agent");
+				run = format!("'{}'", Uuid::new_v4());
 			}
+			self.unlink(issue, ticket).await;
+			self.run(format!(
+				"INSERT INTO support_ticket_issues (ticket_id, issue_id, agent_run_id) \
+				 VALUES ('{}', '{}', {run})",
+				ticket.id, issue.id
+			))
+			.await;
 			events::write(&self.db, ticket.id, actor, issue_sync::EVENT_KIND, event)
 				.await
 				.expect("test step");
 			issue_sync::linked_watches(&self.db, issue, ticket, actor)
 				.await
 				.expect("test step");
+		}
+
+		async fn unlink(
+			&self,
+			issue: &support_issues::Model,
+			ticket: &support_tickets::Model
+		) {
+			self.run(format!(
+				"DELETE FROM support_ticket_issues WHERE ticket_id = '{}' AND issue_id \
+				 = '{}'",
+				ticket.id, issue.id
+			))
+			.await;
+		}
+
+		async fn link(
+			&self,
+			issue: &support_issues::Model,
+			ticket: &support_tickets::Model,
+			actor: Option<i32>
+		) -> Vec<bool> {
+			self.only_link(issue, ticket, actor).await;
+			self.fire(ticket).await
+		}
+
+		async fn fire(&self, ticket: &support_tickets::Model) -> Vec<bool> {
 			let mut sent = Vec::new();
 			for watch in SupportReleaseWatches::find()
 				.filter(support_release_watches::Column::TicketId.eq(ticket.id))
@@ -2432,6 +2481,15 @@ mod tests {
 		scratch.fix_sent(ticket.id, incident, true).await;
 		let after_incident = scratch.link(&issue, &ticket, staff).await;
 
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		scratch.only_link(&issue, &ticket, staff).await;
+		scratch.unlink(&issue, &ticket).await;
+		let undone = [scratch.fire(&ticket).await, {
+			scratch.only_link(&issue, &ticket, staff).await;
+			scratch.link(&issue, &ticket, None).await
+		}];
+
+		assert_eq!(undone, [[false], [false]]);
 		assert_eq!(by_agent, [vec![false], vec![]]);
 		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
 		assert_eq!(active, [[true], [true]]);
@@ -2456,6 +2514,8 @@ mod tests {
 		};
 
 		let contact = scratch.contact().await;
+		let recent = scratch.ticket(contact, 1, None).await;
+		scratch.only_link(&issue, &recent, None).await;
 		let held = scratch.ticket(contact, 100, Some(incident)).await;
 		scratch.fix_sent(held.id, incident, false).await;
 		let other = scratch.ticket(contact, 100, Some(incident)).await;
@@ -2493,6 +2553,7 @@ mod tests {
 		];
 
 		assert_eq!(sent, [true, false, false]);
+		assert_eq!(scratch.fire(&recent).await, [false]);
 		assert_eq!(not_sent, [false; 4]);
 	}
 }
