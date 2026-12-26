@@ -555,6 +555,19 @@ pub(super) async fn fix_outdated(
 	Ok(!open.is_empty() && (issue.fixed_in_version.is_some() || !done.is_empty()))
 }
 
+pub(super) async fn forget_outdated_fix(
+	db: &impl ConnectionTrait,
+	issue: support_issues::Model
+) -> Result<support_issues::Model, DbErr> {
+	if !fix_outdated(db, &issue).await? {
+		return Ok(issue);
+	}
+	let mut active: support_issues::ActiveModel = issue.into();
+	active.fixed_in_version = Set(None);
+	active.fixed_mod_id = Set(None);
+	active.update(db).await
+}
+
 pub(super) async fn ask(
 	db: &impl ConnectionTrait,
 	kind: &str,
@@ -1152,11 +1165,21 @@ async fn shipped_watches(
 			.is_some_and(|project| project.release_source == SOURCE_NONE),
 		None => false
 	};
-	if none_project && shipped_already(db, issue).await? {
-		Ok(added)
-	} else {
-		Ok(Vec::new())
+	if !none_project {
+		return Ok(Vec::new());
 	}
+	let version = issue.fixed_in_version.as_deref().unwrap_or_default();
+	let shipped = SupportReleaseWatches::find()
+		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
+		.filter(support_release_watches::Column::IssueId.eq(issue.id))
+		.filter(support_release_watches::Column::FiredAt.is_not_null())
+		.all(db)
+		.await?
+		.iter()
+		.any(|watch| {
+			watch.mod_id == issue.fixed_mod_id && same_version(&watch.version, version)
+		});
+	Ok(if shipped { added } else { Vec::new() })
 }
 
 pub(super) async fn fire_watches(state: &ApiState, watch_ids: &[Uuid]) {

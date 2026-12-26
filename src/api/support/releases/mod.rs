@@ -1794,13 +1794,10 @@ async fn retarget_watches(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model
 ) -> Result<(), DbErr> {
-	let Some(version) = &issue.fixed_in_version else {
-		return Ok(());
-	};
 	SupportReleaseWatches::update_many()
 		.col_expr(
 			support_release_watches::Column::Version,
-			Expr::value(version.clone())
+			Expr::value(issue.fixed_in_version.clone().unwrap_or_default())
 		)
 		.col_expr(
 			support_release_watches::Column::ModId,
@@ -2704,6 +2701,56 @@ mod tests {
 
 		assert_eq!((not_shipped, versions), (vec![], vec!["1.3.10".to_owned()]));
 		assert_eq!(scratch.fire(&ticket).await, [true]);
+		// staff only say that the new fix shipped, not in which version
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		let unnamed = scratch.issue("closed_completed").await;
+		scratch.only_link(&unnamed, &ticket, staff).await;
+		let kept = issue_sync::forget_outdated_fix(&scratch.db, unnamed)
+			.await
+			.expect("test step");
+		assert_eq!(kept.fixed_in_version.as_deref(), Some("1.3.9"));
+		issue_sync::ask(&scratch.db, issue_sync::FIXED_VERSION, &kept)
+			.await
+			.expect("test step");
+		let forgotten = issue_sync::forget_outdated_fix(&scratch.db, kept)
+			.await
+			.expect("test step");
+		retarget_watches(&scratch.db, &forgotten)
+			.await
+			.expect("test step");
+		let waiting = SupportReleaseWatches::find()
+			.filter(support_release_watches::Column::IssueId.eq(forgotten.id))
+			.one(&scratch.db)
+			.await
+			.expect("test step")
+			.expect("test step")
+			.version;
+
+		// without a release source, only the same version shows that it shipped
+		scratch
+			.run(format!(
+				"UPDATE support_projects SET release_source = 'none' WHERE id = '{}'",
+				scratch.project
+			))
+			.await;
+		let mut by_hand = scratch.issue("closed_completed").await;
+		let shipped = scratch.ticket(scratch.contact().await, 1, None).await;
+		assert_eq!(scratch.link(&by_hand, &shipped, staff).await, [true]);
+		let mut due = Vec::new();
+		for version in ["v1.3.9", "1.3.10"] {
+			by_hand.fixed_in_version = Some(version.to_owned());
+			let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+			let watches =
+				issue_sync::linked_watches(&scratch.db, &by_hand, &ticket, staff)
+					.await
+					.expect("test step");
+			due.push(watches.len());
+		}
+
+		assert_eq!(
+			(forgotten.fixed_in_version, waiting.as_str(), due),
+			(None, "", vec![1, 0])
+		);
 		assert_eq!(undone, [[false]; 10]);
 		assert_eq!(by_agent, [vec![false], vec![]]);
 		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
