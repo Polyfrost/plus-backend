@@ -75,7 +75,16 @@ use crate::api::{
 		messages::{self, NewMessage},
 		player::announce_ticket,
 		push::{self, Audience, PushKind},
-		releases::{self, Delivered, SOURCE_NONE, WATCH_EVENT, after_deliver, deliver},
+		releases::{
+			self,
+			Delivered,
+			LINKED_AGAIN,
+			LINKED_FIRST,
+			SOURCE_NONE,
+			WATCH_EVENT,
+			after_deliver,
+			deliver
+		},
 		snooze,
 		staff::issue_admin::retry_filings,
 		tracker::{attach_later, force_later},
@@ -969,7 +978,8 @@ pub(super) async fn add_watches(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model,
 	tickets: &[support_tickets::Model],
-	actor: Option<i32>
+	actor: Option<i32>,
+	staff_link: bool
 ) -> Result<Vec<Uuid>, DbErr> {
 	let Some(project_id) = issue.project_id else {
 		return Ok(Vec::new());
@@ -1002,17 +1012,22 @@ pub(super) async fn add_watches(
 			.into_iter()
 			.partition(|watch| owed.contains(&watch.id));
 		let relinked = !owed.is_empty();
+		let linked = if relinked {
+			Some(LINKED_AGAIN)
+		} else {
+			staff_link.then_some(LINKED_FIRST)
+		};
 		// a fix can also be marked as shipped without a version
 		let Some(version) = version.clone().or_else(|| relinked.then(String::new)) else {
 			continue;
 		};
 		if watches.iter().any(|watch| {
 			// an open watch still has to take over the new text for its
-			// message, and that the ticket was linked again
+			// message, and that staff linked the ticket
 			let same = if watch.fired_at.is_some() {
 				same_version(&watch.version, &version)
 			} else {
-				watch.version == version && !relinked
+				watch.version == version && linked.is_none()
 			};
 			same && watch.mod_id == issue.fixed_mod_id
 		}) {
@@ -1023,7 +1038,7 @@ pub(super) async fn add_watches(
 			active.version = Set(version.clone());
 			active.mod_id = Set(issue.fixed_mod_id.clone());
 			let watch = active.update(db).await?;
-			watch_event(db, &watch, issue.id, actor, "updated", relinked).await?;
+			watch_event(db, &watch, issue.id, actor, "updated", linked).await?;
 			added.push(watch.id);
 			continue;
 		}
@@ -1042,7 +1057,7 @@ pub(super) async fn add_watches(
 		}
 		.insert(db)
 		.await?;
-		watch_event(db, &watch, issue.id, actor, "added", relinked).await?;
+		watch_event(db, &watch, issue.id, actor, "added", linked).await?;
 		added.push(watch.id);
 	}
 	Ok(added)
@@ -1054,7 +1069,7 @@ async fn watch_event(
 	issue_id: Uuid,
 	actor: Option<i32>,
 	action: &str,
-	relinked: bool
+	linked: Option<&str>
 ) -> Result<(), DbErr> {
 	events::write(
 		db,
@@ -1068,7 +1083,7 @@ async fn watch_event(
 			"version": watch.version,
 			"source": SupportWatchSource::Issue,
 			"issue_id": issue_id,
-			"relinked": relinked,
+			"linked": linked,
 		})
 	)
 	.await?;
@@ -1076,7 +1091,8 @@ async fn watch_event(
 }
 
 /// Adds the watch a ticket gets when it's linked to an issue closed as
-/// completed, and returns it if it has to fire right away.
+/// completed, and returns it if it has to fire right away. Without an `actor`
+/// the support agent linked it, and an old ticket's message stays held back.
 pub(super) async fn linked_watches(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model,
@@ -1093,7 +1109,8 @@ pub(super) async fn linked_watches(
 	if issue.fixed_in_version.is_none() && !reached {
 		return Ok(Vec::new());
 	}
-	let added = add_watches(db, issue, slice::from_ref(ticket), actor).await?;
+	let added =
+		add_watches(db, issue, slice::from_ref(ticket), actor, actor.is_some()).await?;
 	if reached {
 		return Ok(added);
 	}
@@ -1221,7 +1238,7 @@ pub(super) async fn move_tickets(
 			SupportReleaseWatches::delete_by_id(watch.id)
 				.exec(db)
 				.await?;
-			watch_event(db, &watch, from.id, actor, "removed", false).await?;
+			watch_event(db, &watch, from.id, actor, "removed", None).await?;
 		}
 	}
 	let mut active: support_issues::ActiveModel = from.clone().into();
@@ -1236,7 +1253,7 @@ pub(super) async fn move_tickets(
 			.filter(support_tickets::Column::Id.is_in(moved_ids))
 			.all(db)
 			.await?;
-		let added = add_watches(db, target, &moved, actor).await?;
+		let added = add_watches(db, target, &moved, actor, false).await?;
 		after.fire.extend(shipped_watches(db, target, added).await?);
 	}
 	if let Some(alert) = alerts::issue_candidate(db, target).await? {
@@ -2463,17 +2480,17 @@ mod tests {
 			.await
 			.expect("test step")
 			.expect("test step");
-		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None, false)
 			.await
 			.expect("test step");
 		assert!(added.is_empty());
 		issue.fixed_in_version = Some("1.3.10".to_owned());
-		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None, false)
 			.await
 			.expect("test step");
 		assert_eq!(added.len(), 1);
 		issue.fixed_in_version = Some("1.3.10+26.4-fabric".to_owned());
-		let updated = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+		let updated = add_watches(&db, &issue, slice::from_ref(&ticket), None, false)
 			.await
 			.expect("test step");
 		assert_eq!(updated, added);

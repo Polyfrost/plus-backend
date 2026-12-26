@@ -911,7 +911,7 @@ async fn set_fix(
 	let issue = active.update(&txn).await?;
 	settle(&txn, issue.id, &[FIXED_VERSION]).await?;
 	tickets.retain(|ticket| !told.contains(&ticket.id));
-	add_watches(&txn, &issue, &tickets, Some(staff.user.id)).await?;
+	add_watches(&txn, &issue, &tickets, Some(staff.user.id), false).await?;
 	txn.commit().await?;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	Ok(())
@@ -1370,9 +1370,10 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 ticket resolves as `bug_filed` unless it has unfinished tracked issues. On \
 			 a draft, an open or pending ticket moves to `on_hold`. On an issue closed \
 			 as completed with its fixed version set, the ticket gets a release watch. \
-			 If an earlier watch fired without the player getting a message, linking \
-			 the ticket again sends it, however long ago they last wrote. `409 \
-			 issue_gone` when the issue is gone from GitHub. Requires `MANAGE_SUPPORT`."
+			 The player gets its message however long ago they last wrote, also when an \
+			 earlier watch or the ticket's incident held the message back. Nobody gets \
+			 it twice. `409 issue_gone` when the issue is gone from GitHub. Requires \
+			 `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }

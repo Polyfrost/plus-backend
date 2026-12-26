@@ -62,6 +62,7 @@ pub(in crate::api) use self::deliver::{
 };
 use self::{
 	bundled::BundleRefs,
+	deliver::is_late,
 	notes::Release,
 	sources::{BundleIndex, Facts, ModrinthVersion, Sources, modrinth_out}
 };
@@ -96,6 +97,8 @@ const MAX_VERSION_CHARS: usize = 64;
 const MAX_MOD_ID_CHARS: usize = 64;
 pub(in crate::api) const MAX_WATCH_MESSAGE_CHARS: usize = 1000;
 pub(in crate::api) const WATCH_EVENT: &str = "release_watch";
+pub(in crate::api) const LINKED_FIRST: &str = "first";
+pub(in crate::api) const LINKED_AGAIN: &str = "again";
 
 pub(in crate::api) const SOURCE_MODRINTH: &str = "modrinth";
 pub(in crate::api) const SOURCE_GITHUB: &str = "github_releases";
@@ -122,10 +125,13 @@ const HELD_BACK_SQL: &str = concat!(
 const LINKED_SINCE_SQL: &str = concat!(
 	"EXISTS (SELECT 1 FROM support_events l ",
 	"WHERE l.ticket_id = support_release_watches.ticket_id AND l.kind = 'issue' ",
-	"AND l.data->>'action' = 'linked' ",
+	"AND l.data->>'action' = 'linked' AND l.data->>'by' IS DISTINCT FROM 'agent' ",
 	"AND l.data->>'issue_id' = support_release_watches.issue_id::text ",
 	"AND l.created_at > support_release_watches.fired_at)"
 );
+const PLAYER_TICKETS_SQL: &str = "(SELECT t.id FROM support_tickets t JOIN \
+                                  support_tickets o ON o.contact_id = t.contact_id \
+                                  WHERE o.id = $1)";
 const STATE_OK: &str = "ok";
 const STATE_FAILED: &str = "failed";
 const RECORD_CHECK_SQL: &str =
@@ -496,8 +502,8 @@ pub(in crate::api) fn told_filter() -> SimpleExpr {
 		.and(Expr::cust(HELD_BACK_SQL).not())
 }
 
-/// Watches whose message was held back, on tickets linked to the issue again
-/// since. They don't stand in the way of a new watch.
+/// Watches whose message was held back, on tickets that staff linked to the
+/// issue again since. They don't stand in the way of a new watch.
 pub(in crate::api) fn owed_filter() -> SimpleExpr {
 	Expr::cust(HELD_BACK_SQL).and(Expr::cust(LINKED_SINCE_SQL))
 }
@@ -1161,18 +1167,19 @@ fn watch_text(
 async fn told_same_fix(
 	db: &impl ConnectionTrait,
 	watch: &support_release_watches::Model,
-	relinked: bool
+	by_link: bool
 ) -> Result<bool, DbErr> {
 	// a player with several tickets gets the message in each of them, but not
-	// once more because one was linked again
+	// once more because staff linked one of them
 	let ticket_filter = Expr::cust_with_values(
-		"(support_release_watches.ticket_id = $1 OR (support_release_watches.ticket_id \
-		 IN (SELECT t.id FROM support_tickets t JOIN support_tickets o ON o.contact_id \
-		 = t.contact_id WHERE o.id = $1) AND ($2 OR EXISTS (SELECT 1 FROM \
-		 support_events e WHERE e.kind = 'release_watch' AND e.created_at >= \
-		 support_release_watches.created_at AND e.data->>'watch_id' = \
-		 support_release_watches.id::text AND e.data->>'relinked' = 'true'))))",
-		[SqlValue::from(watch.ticket_id), relinked.into()]
+		format!(
+			"(support_release_watches.ticket_id = $1 OR \
+			 (support_release_watches.ticket_id IN {PLAYER_TICKETS_SQL} AND ($2 OR \
+			 EXISTS (SELECT 1 FROM support_events e WHERE e.kind = 'release_watch' AND \
+			 e.created_at >= support_release_watches.created_at AND e.data->>'watch_id' \
+			 = support_release_watches.id::text AND e.data->>'by_link' = 'true'))))"
+		),
+		[SqlValue::from(watch.ticket_id), by_link.into()]
 	);
 	let mod_filter = match &watch.mod_id {
 		Some(mod_id) =>
@@ -1201,6 +1208,39 @@ async fn told_same_fix(
 	}))
 }
 
+async fn told_by_incident(
+	db: &impl ConnectionTrait,
+	watch: &support_release_watches::Model
+) -> Result<bool, DbErr> {
+	let fixed: Vec<Option<String>> = SupportIncidents::find()
+		.select_only()
+		.column(support_incidents::Column::FixedInVersion)
+		.filter(Expr::cust_with_values(
+			format!(
+				"EXISTS (SELECT 1 FROM support_events f WHERE f.ticket_id IN \
+				 {PLAYER_TICKETS_SQL} AND f.kind = 'incident' AND f.data->>'action' = \
+				 'fix_sent' AND f.data->>'delivered' = 'true' AND \
+				 f.data->>'incident_id' = support_incidents.id::text)"
+			),
+			[watch.ticket_id]
+		))
+		.filter(Expr::cust_with_values(
+			"rtrim(lower(trim(support_incidents.github_issue_url)), '/') = (SELECT \
+			 rtrim(lower(i.url), '/') FROM support_issues i WHERE i.id = $1)",
+			[watch.issue_id]
+		))
+		.into_tuple()
+		.all(db)
+		.await?;
+	Ok(fixed
+		.iter()
+		.any(|fixed| same_fix(fixed.as_deref(), &watch.version)))
+}
+
+fn same_fix(incident: Option<&str>, version: &str) -> bool {
+	incident.is_none_or(|fixed| version.is_empty() || same_version(fixed, version))
+}
+
 async fn fire_locked(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -1210,22 +1250,28 @@ async fn fire_locked(
 	text: &str
 ) -> Result<Option<Delivered>, DbErr> {
 	let now = Utc::now().fixed_offset();
-	let relinked = SupportEvents::find()
+	let links: Vec<String> = SupportEvents::find()
 		.filter(support_events::Column::Kind.eq(WATCH_EVENT))
 		.filter(support_events::Column::CreatedAt.gte(watch.created_at))
 		.filter(Expr::cust_with_values(
-			"support_events.data->>'watch_id' = $1 AND support_events.data->>'relinked' \
-			 = 'true'",
+			"support_events.data->>'watch_id' = $1",
 			[watch.id.to_string()]
 		))
-		.count(db)
+		.all(db)
 		.await?
-		> 0;
+		.into_iter()
+		.filter_map(|event| event.data["linked"].as_str().map(str::to_owned))
+		.collect();
+	// whether the player only gets the message because staff linked the ticket
+	let by_link = links.iter().any(|link| link == LINKED_AGAIN)
+		|| !links.is_empty() && is_late(db, settings, ticket.id).await?;
 	let skipped = if watch.source != SupportWatchSource::Issue {
 		None
 	} else if incidents::covers_issue(db, ticket, watch.issue_id).await? {
 		Some("incident")
-	} else if told_same_fix(db, watch, relinked).await? {
+	} else if told_same_fix(db, watch, by_link).await?
+		|| !links.is_empty() && told_by_incident(db, watch).await?
+	{
 		Some("duplicate")
 	} else {
 		None
@@ -1234,9 +1280,9 @@ async fn fire_locked(
 		None
 	} else {
 		// late messages are held back so that nobody gets one about a forgotten
-		// ticket out of the blue, but linking it again is a deliberate choice
+		// ticket out of the blue, but linking it is a deliberate choice
 		Some(
-			if relinked {
+			if by_link {
 				deliver_any_age(db, cipher, ticket.clone(), text).await?
 			} else {
 				deliver(db, cipher, settings, ticket.clone(), text).await?
@@ -1272,6 +1318,7 @@ async fn fire_locked(
 			"source": watch.source,
 			"delivered": delivered.as_ref().is_some_and(|delivered| delivered.message.is_some()),
 			"skipped": skipped,
+			"by_link": by_link,
 		})
 	)
 	.await?;
@@ -1660,7 +1707,7 @@ pub(in crate::api) async fn issue_shipped(
 					"version": watch.version,
 					"source": SupportWatchSource::Issue,
 					"issue_id": issue.id,
-					"relinked": !owed.is_empty(),
+					"linked": (!owed.is_empty()).then_some(LINKED_AGAIN),
 				})
 			)
 			.await?;
@@ -1715,9 +1762,35 @@ pub(in crate::api) async fn issue_shipped(
 
 #[cfg(test)]
 mod tests {
+	use entities::{support_issues, support_release_watches, support_tickets};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ColumnTrait,
+		ConnectionTrait,
+		Database,
+		DatabaseConnection,
+		DbBackend,
+		EntityTrait,
+		QueryFilter,
+		Statement
+	};
 	use serde_json::{from_value, json};
+	use uuid::Uuid;
 
-	use super::{Availability, latest_of, shipped_match, told_same_fix};
+	use super::{
+		Availability,
+		SupportIssues,
+		SupportReleaseWatches,
+		SupportSettings,
+		SupportTickets,
+		events,
+		fire_locked,
+		incidents,
+		latest_of,
+		shipped_match,
+		told_same_fix
+	};
+	use crate::{api::support::issue_sync, utils::encryption::MessageCipher};
 
 	#[test]
 	fn the_latest_modrinth_version_is_the_release() {
@@ -1765,12 +1838,6 @@ mod tests {
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]
 	async fn two_issues_fixed_in_one_release_tell_the_player_once() {
-		use migrations::{Migrator, MigratorTrait};
-		use sea_orm::{ConnectionTrait, Database, EntityTrait};
-		use uuid::Uuid;
-
-		use super::SupportReleaseWatches;
-
 		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
 			return;
 		};
@@ -1819,36 +1886,10 @@ mod tests {
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]
 	async fn linking_again_sends_a_fix_message_that_was_held_back() {
-		use entities::{
-			prelude::SupportDeliveries,
-			support_deliveries,
-			support_issues,
-			support_release_watches
-		};
-		use migrations::{Migrator, MigratorTrait};
-		use sea_orm::{
-			ColumnTrait,
-			ConnectionTrait,
-			Database,
-			EntityTrait,
-			PaginatorTrait,
-			QueryFilter
-		};
-		use uuid::Uuid;
+		use entities::{prelude::SupportDeliveries, support_deliveries};
+		use sea_orm::PaginatorTrait;
 
-		use super::{
-			SupportIssues,
-			SupportReleaseWatches,
-			SupportSettings,
-			SupportTickets,
-			events,
-			fire_locked,
-			told_same_fix
-		};
-		use crate::{
-			api::support::issue_sync::{EVENT_KIND, after_fix, linked_watches},
-			utils::encryption::MessageCipher
-		};
+		use crate::api::support::issue_sync::{EVENT_KIND, after_fix, linked_watches};
 
 		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
 			return;
@@ -2065,7 +2106,7 @@ mod tests {
 			 source, issue_id) VALUES ('{again}', '{0}', '{project}', '', 'issue', \
 			 '{1}'); INSERT INTO support_events (ticket_id, kind, data) VALUES ('{0}', \
 			 'release_watch', '{{\"action\": \"added\", \"watch_id\": \"{again}\", \
-			 \"relinked\": true}}')",
+			 \"linked\": \"again\"}}')",
 			ticket.id, unversioned.id
 		))
 		.await
@@ -2079,4 +2120,225 @@ mod tests {
 			.expect("test step");
 		assert_eq!(deliveries, 2);
 	}
+
+	struct Scratch {
+		db: DatabaseConnection,
+		cipher: MessageCipher,
+		project: Uuid,
+		staff: i32
+	}
+
+	impl Scratch {
+		// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is
+		// set.
+		async fn open() -> Option<Self> {
+			let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
+			let db = Database::connect(url).await.expect("test step");
+			Migrator::up(&db, None).await.expect("test step");
+			let cipher = MessageCipher::from_config(
+				"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+				"a"
+			)
+			.expect("valid config")
+			.expect("keys set");
+			let project = Uuid::new_v4();
+			let staff = db
+				.query_one(Statement::from_string(
+					DbBackend::Postgres,
+					format!(
+						"INSERT INTO \"user\" (minecraft_uuid) VALUES ('{project}') \
+						 RETURNING id"
+					)
+				))
+				.await
+				.expect("test step")
+				.expect("test step")
+				.try_get("", "id")
+				.expect("test step");
+			let scratch = Self {
+				db,
+				cipher,
+				project,
+				staff
+			};
+			scratch
+				.run(format!(
+					"INSERT INTO support_projects (id, slug, name, release_source) \
+					 VALUES ('{project}', '{project}', 'Test', 'modrinth')"
+				))
+				.await;
+			Some(scratch)
+		}
+
+		async fn run(&self, sql: String) {
+			self.db.execute_unprepared(&sql).await.expect("test step");
+		}
+
+		async fn contact(&self) -> Uuid {
+			let id = Uuid::new_v4();
+			self.run(format!(
+				"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+				 '{id}')"
+			))
+			.await;
+			id
+		}
+
+		async fn ticket(
+			&self,
+			contact: Uuid,
+			silent_days: u32,
+			incident: Option<Uuid>
+		) -> support_tickets::Model {
+			let id = Uuid::new_v4();
+			let incident = incident.map_or("NULL".to_owned(), |id| format!("'{id}'"));
+			self.run(format!(
+				"INSERT INTO support_tickets (id, contact_id, source, status, \
+				 incident_id) VALUES ('{id}', '{contact}', 'discord', 'closed', \
+				 {incident}); INSERT INTO support_messages (ticket_id, author_kind, \
+				 channel, content, created_at) VALUES ('{id}', 'contact', 'discord', \
+				 '', now() - interval '{silent_days} days')"
+			))
+			.await;
+			SupportTickets::find_by_id(id)
+				.one(&self.db)
+				.await
+				.expect("test step")
+				.expect("test step")
+		}
+
+		async fn issue(&self, state: &str) -> support_issues::Model {
+			let id = Uuid::new_v4();
+			self.run(format!(
+				"INSERT INTO support_issues (id, project_id, repo, number, url, title, \
+				 state, fixed_in_version) VALUES ('{id}', '{}', 'test/{id}', 1, \
+				 'https://github.com/test/{id}/issues/1', 'Crash', '{state}', '1.3.9')",
+				self.project
+			))
+			.await;
+			SupportIssues::find_by_id(id)
+				.one(&self.db)
+				.await
+				.expect("test step")
+				.expect("test step")
+		}
+
+		async fn incident(&self, issue: &support_issues::Model) -> Uuid {
+			let id = Uuid::new_v4();
+			self.run(format!(
+				"INSERT INTO support_incidents (id, title, project_id, status, \
+				 public_message, github_issue_url, fixed_in_version) VALUES ('{id}', \
+				 'Crash', '{}', 'fixed', 'Crash', \
+				 'https://github.com/test/{}/issues/1', 'v1.3.9')",
+				self.project, issue.id
+			))
+			.await;
+			id
+		}
+
+		async fn fix_sent(&self, ticket: Uuid, incident: Uuid, delivered: bool) {
+			events::write(
+				&self.db,
+				ticket,
+				None,
+				incidents::EVENT_KIND,
+				json!({
+					"action": "fix_sent",
+					"incident_id": incident,
+					"delivered": delivered,
+				})
+			)
+			.await
+			.expect("test step");
+		}
+
+		/// Links the ticket and fires what it waits for. Without an actor, the
+		/// support agent does it.
+		async fn link(
+			&self,
+			issue: &support_issues::Model,
+			ticket: &support_tickets::Model,
+			actor: Option<i32>
+		) -> Vec<bool> {
+			let mut event = json!({ "action": "linked", "issue_id": issue.id });
+			if actor.is_none() {
+				event["by"] = json!("agent");
+			}
+			events::write(&self.db, ticket.id, actor, issue_sync::EVENT_KIND, event)
+				.await
+				.expect("test step");
+			issue_sync::linked_watches(&self.db, issue, ticket, actor)
+				.await
+				.expect("test step");
+			let mut sent = Vec::new();
+			for watch in SupportReleaseWatches::find()
+				.filter(support_release_watches::Column::TicketId.eq(ticket.id))
+				.filter(support_release_watches::Column::FiredAt.is_null())
+				.all(&self.db)
+				.await
+				.expect("test step")
+			{
+				let delivered = fire_locked(
+					&self.db,
+					&self.cipher,
+					&SupportSettings::default(),
+					&watch,
+					ticket,
+					"Fixed"
+				)
+				.await
+				.expect("test step");
+				sent.push(delivered.is_some_and(|delivered| delivered.message.is_some()));
+			}
+			sent
+		}
+	}
+
+	#[tokio::test]
+	async fn a_first_link_by_staff_reaches_players_who_went_silent() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let staff = Some(scratch.staff);
+		let issue = scratch.issue("closed_completed").await;
+		let incident = scratch.incident(&issue).await;
+
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		let by_agent = [
+			scratch.link(&issue, &ticket, None).await,
+			scratch.link(&issue, &ticket, None).await
+		];
+
+		let contact = scratch.contact().await;
+		let [ticket, other] = [
+			scratch.ticket(contact, 100, None).await,
+			scratch.ticket(contact, 100, None).await
+		];
+		let by_staff = [
+			scratch.link(&issue, &ticket, staff).await,
+			scratch.link(&issue, &ticket, staff).await,
+			scratch.link(&issue, &other, staff).await
+		];
+
+		// each ticket of a player who still writes gets the message, as always
+		let contact = scratch.contact().await;
+		let [ticket, other] = [
+			scratch.ticket(contact, 1, None).await,
+			scratch.ticket(contact, 1, None).await
+		];
+		let active = [
+			scratch.link(&issue, &ticket, staff).await,
+			scratch.link(&issue, &other, staff).await
+		];
+
+		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
+		scratch.fix_sent(ticket.id, incident, true).await;
+		let after_incident = scratch.link(&issue, &ticket, staff).await;
+
+		assert_eq!(by_agent, [vec![false], vec![]]);
+		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
+		assert_eq!(active, [[true], [true]]);
+		assert_eq!(after_incident, [false]);
+	}
+
 }

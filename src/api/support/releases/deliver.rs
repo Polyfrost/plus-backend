@@ -14,6 +14,7 @@ use sea_orm::{
 	QueryFilter,
 	QueryOrder
 };
+use uuid::Uuid;
 
 use crate::{
 	api::{
@@ -56,6 +57,23 @@ pub(in crate::api) async fn deliver_any_age(
 	deliver_with(db, cipher, None, ticket, text).await
 }
 
+pub(super) async fn is_late(
+	db: &impl ConnectionTrait,
+	settings: &SupportSettings,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	let cutoff =
+		Utc::now() - TimeDelta::days(i64::from(settings.releases.late_message_days));
+	Ok(SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::AwaitingChoice.eq(false))
+		.order_by_desc(support_messages::Column::Id)
+		.one(db)
+		.await?
+		.is_some_and(|message| message.created_at.with_timezone(&Utc) < cutoff))
+}
+
 async fn deliver_with(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -75,20 +93,10 @@ async fn deliver_with(
 		Some(id) => User::find_by_id(id).one(db).await?,
 		None => None
 	};
-	let latest = SupportMessages::find()
-		.filter(support_messages::Column::TicketId.eq(ticket.id))
-		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
-		.filter(support_messages::Column::AwaitingChoice.eq(false))
-		.order_by_desc(support_messages::Column::Id)
-		.one(db)
-		.await?;
-	let late = late_limit.is_some_and(|settings| {
-		let cutoff =
-			Utc::now() - TimeDelta::days(i64::from(settings.releases.late_message_days));
-		latest
-			.as_ref()
-			.is_some_and(|message| message.created_at.with_timezone(&Utc) < cutoff)
-	});
+	let late = match late_limit {
+		Some(settings) => is_late(db, settings, ticket.id).await?,
+		None => false
+	};
 	if late && user.is_none() {
 		return Ok(Delivered {
 			ticket,
