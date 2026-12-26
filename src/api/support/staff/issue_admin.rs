@@ -105,7 +105,7 @@ use crate::api::{
 		ownership::{self, Owner},
 		player::{announce_messages, announce_ticket},
 		read_log::{self, Reach},
-		releases::SOURCE_BUNDLES,
+		releases::{self, SOURCE_BUNDLES},
 		settings::AgentMode,
 		snooze,
 		staff::access::{
@@ -323,6 +323,7 @@ struct Context {
 	links: HashMap<Uuid, Vec<support_tickets::Model>>,
 	names: HashMap<Uuid, String>,
 	watches: Vec<support_release_watches::Model>,
+	told: HashSet<Uuid>,
 	candidates: Vec<support_issues::Model>,
 	counts: HashMap<Uuid, usize>
 }
@@ -420,6 +421,7 @@ async fn context(
 			.map(|contact| (contact.id, contact.display_name))
 			.collect()
 	};
+	let told = releases::told(db, ticket_ids.clone()).await?;
 	let watches = if ticket_ids.is_empty() {
 		Vec::new()
 	} else {
@@ -442,6 +444,7 @@ async fn context(
 		links,
 		names,
 		watches,
+		told,
 		candidates,
 		counts
 	})
@@ -498,30 +501,31 @@ fn delivery_of(
 		.filter(|ticket| ticket.incident_id.is_none())
 		.collect();
 	let in_incident = tickets.len() - waiting.len();
-	let fired: Vec<DateTime<FixedOffset>> = waiting
+	let fired: Vec<&support_release_watches::Model> = context
+		.watches
 		.iter()
-		.filter_map(|ticket| {
-			context
-				.watches
-				.iter()
-				.filter(|watch| {
-					watch.ticket_id == ticket.id
-						&& watch.issue_id == Some(issue.id)
-						&& watch.project_id == project_id
-						&& same_version(&watch.version, &version)
-				})
-				.find_map(|watch| watch.fired_at)
+		.filter(|watch| {
+			watch.fired_at.is_some()
+				&& watch.issue_id == Some(issue.id)
+				&& watch.project_id == project_id
+				&& same_version(&watch.version, &version)
+				&& waiting.iter().any(|ticket| ticket.id == watch.ticket_id)
 		})
 		.collect();
-	let told = fired.len();
+	let told_at: HashMap<Uuid, DateTime<FixedOffset>> = fired
+		.iter()
+		.filter(|watch| context.told.contains(&watch.id))
+		.filter_map(|watch| Some((watch.ticket_id, watch.fired_at?)))
+		.collect();
+	let told = told_at.len();
 	let total = waiting.len();
 	Some(Delivery {
-		released: told > 0,
+		released: !fired.is_empty(),
 		told,
 		total,
 		note: (in_incident > 0).then(|| format!("{in_incident} in an incident")),
 		done_at: (total > 0 && told >= total)
-			.then(|| fired.iter().max().copied())
+			.then(|| told_at.values().max().copied())
 			.flatten()
 	})
 }
@@ -896,6 +900,7 @@ async fn set_fix(
 		.filter(support_release_watches::Column::IssueId.eq(issue.id))
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 		.filter(support_release_watches::Column::FiredAt.is_not_null())
+		.filter(releases::owed_filter().not())
 		.all(&txn)
 		.await?
 		.into_iter()
@@ -1366,8 +1371,9 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 ticket resolves as `bug_filed` unless it has unfinished tracked issues. On \
 			 a draft, an open or pending ticket moves to `on_hold`. On an issue closed \
 			 as completed with its fixed version set, the ticket gets a release watch. \
-			 `409 issue_gone` when the issue is gone from GitHub. Requires \
-			 `MANAGE_SUPPORT`."
+			 If an earlier watch fired without the player getting a message, linking \
+			 the ticket again sends it, however long ago they last wrote. `409 \
+			 issue_gone` when the issue is gone from GitHub. Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -1632,5 +1638,79 @@ mod tests {
 		assert!(similarity(&crash, &crash) >= DUPLICATE_AT);
 		assert_eq!(similarity(&words(""), &crash), 0.0);
 		assert!(!words("the and with").contains("the"));
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn only_players_who_got_a_message_count_as_told() {
+		use entities::prelude::SupportIssues;
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{ConnectionTrait, Database, EntityTrait};
+
+		use super::{context, delivery_of};
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let [contact, project, issue, incident] = [(); 4].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_projects (id, slug, name) VALUES \
+			 ('{project}', '{project}', 'Test'); INSERT INTO support_issues (id, \
+			 project_id, repo, number, url, title, state, fixed_in_version) VALUES \
+			 ('{issue}', '{project}', 'test/{issue}', 1, \
+			 'https://github.com/test/{issue}', 'Crash', 'closed_completed', '1.3.9'); \
+			 INSERT INTO support_incidents (id, title, public_message, \
+			 github_issue_url) VALUES ('{incident}', 'Crash', 'Crash', \
+			 'https://github.com/test/{issue}')"
+		))
+		.await
+		.expect("test step");
+		for (fired, fix_sent) in [
+			(r#""delivered": false"#, None),
+			(r#""delivered": true"#, None),
+			(r#""delivered": false, "skipped": "duplicate""#, None),
+			(r#""delivered": false, "skipped": "incident""#, None),
+			(r#""delivered": false, "skipped": "incident""#, Some(false)),
+			(r#""delivered": false, "skipped": "incident""#, Some(true))
+		] {
+			let [ticket, watch] = [(); 2].map(|()| Uuid::new_v4());
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_tickets (id, contact_id, source, status) VALUES \
+				 ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
+				 support_ticket_issues (ticket_id, issue_id) VALUES ('{ticket}', \
+				 '{issue}'); INSERT INTO support_release_watches (id, ticket_id, \
+				 project_id, version, source, issue_id, fired_at) VALUES ('{watch}', \
+				 '{ticket}', '{project}', '1.3.9', 'issue', '{issue}', now()); INSERT \
+				 INTO support_events (ticket_id, kind, data) VALUES ('{ticket}', \
+				 'release_watch', '{{\"action\": \"fired\", \"watch_id\": \"{watch}\", \
+				 {fired}}}')"
+			))
+			.await
+			.expect("test step");
+			if let Some(delivered) = fix_sent {
+				db.execute_unprepared(&format!(
+					"INSERT INTO support_events (ticket_id, kind, data) VALUES \
+					 ('{ticket}', 'incident', '{{\"action\": \"fix_sent\", \
+					 \"incident_id\": \"{incident}\", \"delivered\": {delivered}}}')"
+				))
+				.await
+				.expect("test step");
+			}
+		}
+		let issue = SupportIssues::find_by_id(issue)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let found = context(&db, std::slice::from_ref(&issue), true)
+			.await
+			.expect("test step");
+		let delivery =
+			delivery_of(&issue, &found.links[&issue.id], &found).expect("a delivery");
+		assert!(delivery.released && delivery.done_at.is_none());
+		assert_eq!((delivery.told, delivery.total), (3, 6));
 	}
 }

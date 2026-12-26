@@ -755,15 +755,15 @@ async fn told_fixed(
 	let Some(project_id) = issue.project_id else {
 		return Ok(false);
 	};
-	let fired = SupportReleaseWatches::find()
+	let told = SupportReleaseWatches::find()
 		.filter(support_release_watches::Column::TicketId.eq(ticket.id))
 		.filter(support_release_watches::Column::ProjectId.eq(project_id))
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 		.filter(support_release_watches::Column::IssueId.eq(issue.id))
-		.filter(support_release_watches::Column::FiredAt.is_not_null())
+		.filter(releases::told_filter())
 		.count(db)
 		.await?;
-	Ok(fired > 0)
+	Ok(told > 0)
 }
 
 pub(super) async fn after_fix(
@@ -991,6 +991,7 @@ pub(super) async fn add_watches(
 			.filter(support_release_watches::Column::ProjectId.eq(project_id))
 			.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 			.filter(support_release_watches::Column::IssueId.eq(issue.id))
+			.filter(releases::owed_filter().not())
 			.all(db)
 			.await?;
 		if watches.iter().any(|watch| {

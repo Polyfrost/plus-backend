@@ -63,8 +63,9 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listSupportReleaseWatches")
 		.summary("A ticket's release watches")
 		.description(
-			"Every watch on the ticket, fired or not, oldest first. Requires read \
-			 access to the ticket."
+			"Every watch on the ticket, fired or not, oldest first. `told` says whether \
+			 the player got its message: a fired watch can also have sent nothing. \
+			 Requires read access to the ticket."
 		)
 		.tag("support")
 }
