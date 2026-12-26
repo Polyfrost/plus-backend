@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
 	join::SharedJoinRequests,
-	models::{LocationKind, MemberState, VoiceProviderId},
+	models::{LocationKind, MemberLocation, MemberState, VoiceProviderId},
 	play::ActivePlays,
 };
 use crate::api::state::{ConnectionId, PlayerLocks};
@@ -142,7 +142,8 @@ impl PartyRuntime {
 		Some(LiveParty {
 			leader: inner.leaders.get(&party).copied(),
 			members: inner.live_members(&roster),
-			moved: inner.moved.remove(&player),
+			moved: inner.party_of.get(&player) == Some(&party)
+				&& inner.moved.remove(&player),
 			roster,
 		})
 	}
@@ -232,10 +233,13 @@ impl PartyRuntime {
 		}
 	}
 
-	pub(super) async fn restore_move(&self, player: Uuid) {
-		let mut inner = self.inner.write().await;
-		if inner.states.contains_key(&player) {
-			inner.moved.insert(player);
+	pub(super) async fn forget_location(&self, player: Uuid) {
+		if let Some(state) = self.inner.write().await.states.get_mut(&player) {
+			state.location = MemberLocation {
+				kind: LocationKind::Menu,
+				key: None,
+				display: None,
+			};
 		}
 	}
 
@@ -426,7 +430,7 @@ mod tests {
 	use tokio::{task::yield_now, time::timeout};
 
 	use super::*;
-	use crate::api::v1::party::models::{MemberLocation, MemberVoice};
+	use crate::api::v1::party::models::MemberVoice;
 
 	#[tokio::test]
 	async fn schedule_forward_coalesces_within_the_interval() {
@@ -751,21 +755,34 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_restored_move_survives_only_while_online() {
+	async fn a_flush_for_the_old_party_leaves_the_move_for_the_new_one() {
 		let runtime = PartyRuntime::new();
-		let (party, player) = (Uuid::new_v4(), Uuid::new_v4());
-		runtime.sync_roster(party, player, vec![player]).await;
+		let (old, new, player) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		runtime.sync_roster(old, player, vec![player]).await;
+		runtime.sync_roster(new, player, vec![player]).await;
 		runtime
 			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("a")))
 			.await;
+
+		assert!(!moved(&runtime, old, player).await);
+		assert!(moved(&runtime, new, player).await);
+	}
+
+	#[tokio::test]
+	async fn a_forgotten_location_is_a_move_once_reported_again() {
+		let runtime = PartyRuntime::new();
+		let (party, player) = (Uuid::new_v4(), Uuid::new_v4());
+		runtime.sync_roster(party, player, vec![player]).await;
+		let state = at(LocationKind::Server, Some("a"));
+		runtime.set_state(player, Uuid::nil(), state.clone()).await;
 		assert!(moved(&runtime, party, player).await);
 
-		runtime.restore_move(player).await;
-		assert!(moved(&runtime, party, player).await);
+		runtime.forget_location(player).await;
+		let live = runtime.live_party(party, player).await.unwrap();
+		assert_eq!(live.members.states[&player].location.server_key(), None);
 
-		runtime.went_offline(player, true).await;
-		runtime.restore_move(player).await;
-		assert!(!moved(&runtime, party, player).await);
+		assert!(runtime.set_state(player, Uuid::nil(), state).await.unsent);
+		assert!(moved(&runtime, party, player).await);
 	}
 
 	#[tokio::test]

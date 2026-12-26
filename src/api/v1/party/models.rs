@@ -307,6 +307,10 @@ impl MemberLocation {
 			.then_some(self.key.as_deref())
 			.flatten()
 	}
+
+	pub(super) fn hides_server(&self) -> bool {
+		self.kind == LocationKind::Server && self.display.is_none()
+	}
 }
 
 impl MemberState {
@@ -316,8 +320,7 @@ impl MemberState {
 	pub(in crate::api) fn seen_by(&self, viewer: Option<&MemberState>) -> MemberState {
 		let mut seen = self.clone();
 		let location = &mut seen.location;
-		if location.kind == LocationKind::Server
-			&& location.display.is_none()
+		if location.hides_server()
 			&& location.server_key()
 				!= viewer.and_then(|viewer| viewer.location.server_key())
 		{
