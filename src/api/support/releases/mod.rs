@@ -334,6 +334,8 @@ pub(in crate::api) fn default_message(
 	version: &str
 ) -> String {
 	match project.release_source.as_str() {
+		SOURCE_MODRINTH | SOURCE_GITHUB if version.is_empty() =>
+			copy::INCIDENT_FIXED_PLAIN.to_owned(),
 		SOURCE_MODRINTH => copy::release_modrinth(&project.name, version),
 		SOURCE_BUNDLES => copy::RELEASE_BUNDLES.to_owned(),
 		SOURCE_GITHUB => copy::release_github(version),
