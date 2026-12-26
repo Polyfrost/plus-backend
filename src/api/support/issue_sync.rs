@@ -549,10 +549,9 @@ pub(super) async fn fix_outdated(
 		.filter(support_needs_you::Column::Kind.eq(FIXED_VERSION))
 		.all(db)
 		.await?;
-	let (done, open): (Vec<_>, Vec<_>) = questions
-		.into_iter()
-		.partition(|question| question.done_at.is_some());
-	Ok(!open.is_empty() && (issue.fixed_in_version.is_some() || !done.is_empty()))
+	Ok(questions.iter().any(|question| question.done_at.is_none())
+		&& (issue.fixed_in_version.is_some()
+			|| questions.iter().any(|question| question.done_at.is_some())))
 }
 
 pub(super) async fn forget_outdated_fix(

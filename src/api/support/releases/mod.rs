@@ -1180,7 +1180,8 @@ async fn told_same_fix(
 			 (support_release_watches.ticket_id IN {PLAYER_TICKETS_SQL} AND ($2 OR \
 			 EXISTS (SELECT 1 FROM support_events e WHERE e.kind = 'release_watch' AND \
 			 e.created_at >= support_release_watches.created_at AND e.data->>'watch_id' \
-			 = support_release_watches.id::text AND e.data->>'by_link' = 'true'))))"
+			 = support_release_watches.id::text AND e.data->>'by_link' = 'true' AND \
+			 e.data->>'delivered' = 'true'))))"
 		),
 		[SqlValue::from(watch.ticket_id), by_link.into()]
 	);
@@ -1790,7 +1791,7 @@ pub(in crate::api) async fn shipped(
 }
 
 /// The version that shipped can differ from the one the waiting watches name.
-async fn retarget_watches(
+pub(in crate::api) async fn retarget_watches(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model
 ) -> Result<(), DbErr> {
@@ -2558,6 +2559,15 @@ mod tests {
 			scratch.link(&issue, &ticket, staff).await,
 			scratch.link(&issue, &other, staff).await
 		];
+		// a message that was skipped here doesn't count for the next ticket
+		let [old, recent] = [
+			scratch.ticket(contact, 100, None).await,
+			scratch.ticket(contact, 1, None).await
+		];
+		let after_skipped = [
+			scratch.link(&issue, &old, staff).await,
+			scratch.link(&issue, &recent, None).await
+		];
 
 		let ticket = scratch.ticket(scratch.contact().await, 100, None).await;
 		scratch.fix_sent(ticket.id, incident, true).await;
@@ -2772,6 +2782,7 @@ mod tests {
 		assert_eq!(by_agent, [vec![false], vec![]]);
 		assert_eq!(by_staff, [vec![true], vec![], vec![false]]);
 		assert_eq!(active, [[true], [true]]);
+		assert_eq!(after_skipped, [[false], [true]]);
 		assert_eq!(after_incident, [false]);
 	}
 

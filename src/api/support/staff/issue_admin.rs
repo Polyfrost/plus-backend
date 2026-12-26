@@ -912,6 +912,7 @@ async fn set_fix(
 	settle(&txn, issue.id, &[FIXED_VERSION]).await?;
 	tickets.retain(|ticket| !told.contains(&ticket.id));
 	add_watches(&txn, &issue, &tickets, Some(staff.user.id), false).await?;
+	releases::retarget_watches(&txn, &issue).await?;
 	txn.commit().await?;
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	Ok(())
