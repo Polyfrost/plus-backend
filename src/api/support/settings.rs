@@ -339,9 +339,9 @@ pub(crate) struct SupportAltSettings {
 impl Default for SupportAltSettings {
 	fn default() -> Self {
 		Self {
-			min_account_age_days: 30,
-			min_member_days: 1,
-			discord_only_unsolved: 2
+			min_account_age_days: 0,
+			min_member_days: 0,
+			discord_only_unsolved: 3
 		}
 	}
 }

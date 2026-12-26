@@ -61,20 +61,22 @@ pub(crate) fn too_long(max_chars: usize) -> String {
 		plain_count(max_chars as u64)
 	)
 }
-pub(crate) const ALT_ACCOUNT: &str =
-	"Link your Minecraft account to open a ticket, then send your message again.";
+pub(crate) const ALT_ACCOUNT: &str = "Open your ticket from the Support page in \
+                                      OneClient, or link your Minecraft account and \
+                                      send your message again.";
 pub(crate) fn alt_unsolved(limit: u32) -> String {
 	let tickets = match limit {
 		1 => "1 ticket".to_owned(),
 		count => format!("{count} tickets")
 	};
 	format!(
-		"Accounts without a link can open {tickets}. Link your Minecraft account, then \
-		 send your message again."
+		"Accounts without a link can open {tickets}. Open this one from the Support \
+		 page in OneClient, or link your Minecraft account and send your message again."
 	)
 }
-pub(crate) const ALT_PRESS: &str =
-	"Link your Minecraft account to open a ticket, then press Open a ticket again.";
+pub(crate) const ALT_PRESS: &str = "Open your ticket from the Support page in \
+                                    OneClient, or link your Minecraft account and press \
+                                    Open a ticket again.";
 pub(crate) const ACCEPTED_TYPES: &str = "Save logs as .log, .txt or .json, pictures as \
                                          .png, .jpg, .webp or .gif and videos as .mp4, \
                                          .mov or .webm (up to 50 MB), then send them \
@@ -423,7 +425,8 @@ pub(crate) fn discord_unlinked_in_game(name: &str) -> String {
 }
 
 pub(crate) fn welcome_link_line() -> &'static str {
-	"Play with PolyPlus? Link your Minecraft account so your tickets show in game too."
+	"You can also open tickets from the Support page in OneClient. Linking your \
+	 Minecraft account is optional: it makes your tickets here show there too."
 }
 
 pub(crate) const PICK_CATEGORY: &str = "Pick a category";

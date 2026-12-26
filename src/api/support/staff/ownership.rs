@@ -439,9 +439,14 @@ pub(super) async fn hand_back(
 	if from.is_some_and(|owner| owner != me) && !staff.holds(perm::ASSIGN_SUPPORT) {
 		return Err(needs_assign());
 	}
-	if agent.needs_category(ticket.category.as_deref())
-		|| agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
-			== AgentMode::Off
+	if agent.enabled && agent.needs_category(ticket.category.as_deref()) {
+		return Err(SupportError::conflict(
+			"agent_off",
+			"Pick a category first, then hand it back"
+		));
+	}
+	if agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+		== AgentMode::Off
 	{
 		return Err(SupportError::conflict(
 			"agent_off",

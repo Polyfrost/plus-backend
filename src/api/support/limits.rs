@@ -248,9 +248,11 @@ fn account_old_enough(discord_user_id: &str, settings: &SupportSettings) -> bool
 }
 
 fn member_long_enough(facts: AltFacts, settings: &SupportSettings) -> bool {
-	facts.guild_joined_at.is_some_and(|joined| {
-		Utc::now() - joined >= TimeDelta::days(i64::from(settings.alt.min_member_days))
-	})
+	settings.alt.min_member_days == 0
+		|| facts.guild_joined_at.is_some_and(|joined| {
+			Utc::now() - joined
+				>= TimeDelta::days(i64::from(settings.alt.min_member_days))
+		})
 }
 
 #[derive(Debug, Clone, Copy)]
