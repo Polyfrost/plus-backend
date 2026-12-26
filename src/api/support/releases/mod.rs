@@ -104,18 +104,18 @@ pub(in crate::api) const SOURCE_BUNDLES: &str = "oneclient_bundles";
 // merging moves a ticket's watches but not its events, so this looks at the
 // incidents of all of the player's tickets
 const HELD_BACK_SQL: &str = concat!(
-	"support_release_watches.id::text IN (SELECT w.id::text FROM support_events e ",
-	"JOIN support_release_watches w ON w.id::text = e.data->>'watch_id' ",
-	"WHERE e.kind = 'release_watch' AND e.data->>'action' = 'fired' ",
-	"AND e.data->>'delivered' = 'false' ",
-	"AND coalesce(e.data->>'skipped', 'incident') = 'incident' ",
-	"AND NOT EXISTS (SELECT 1 FROM support_events f ",
-	"JOIN support_tickets t ON t.id = f.ticket_id ",
-	"JOIN support_tickets o ON o.contact_id = t.contact_id AND o.id = w.ticket_id ",
+	"(support_release_watches.id::text IN (SELECT e.data->>'watch_id' ",
+	"FROM support_events e WHERE e.kind = 'release_watch' ",
+	"AND e.data->>'action' = 'fired' AND e.data->>'delivered' = 'false' ",
+	"AND coalesce(e.data->>'skipped', 'incident') = 'incident') ",
+	"AND NOT EXISTS (SELECT 1 FROM support_tickets o ",
+	"JOIN support_tickets t ON t.contact_id = o.contact_id ",
+	"JOIN support_events f ON f.ticket_id = t.id ",
 	"JOIN support_incidents n ON n.id::text = f.data->>'incident_id' ",
-	"JOIN support_issues i ON i.id = w.issue_id AND rtrim(lower(i.url), '/') = ",
+	"JOIN support_issues i ON rtrim(lower(i.url), '/') = ",
 	"rtrim(lower(trim(n.github_issue_url)), '/') ",
-	"WHERE f.kind = 'incident' ",
+	"WHERE o.id = support_release_watches.ticket_id ",
+	"AND i.id = support_release_watches.issue_id AND f.kind = 'incident' ",
 	"AND f.data->>'action' = 'fix_sent' AND f.data->>'delivered' = 'true'))"
 );
 const LINKED_SINCE_SQL: &str = concat!(
