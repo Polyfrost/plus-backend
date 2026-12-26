@@ -258,14 +258,15 @@ const TICKETS_SQL: &str =
 	 t.subject, j.joined_at, r.replied_at, COALESCE(r.replied_at > j.joined_at, false) \
 	 AS player_replied, EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id \
 	 AND e.kind = 'incident' AND e.data->>'action' = 'fix_sent' AND \
-	 e.data->>'incident_id' = $1) AS fix_sent FROM support_tickets t LEFT JOIN LATERAL \
-	 (SELECT max(e.created_at) AS joined_at FROM support_events e WHERE e.ticket_id = \
-	 t.id AND e.kind = 'incident' AND e.data->>'action' = 'join' AND \
-	 e.data->>'incident_id' = $1) j ON true LEFT JOIN LATERAL (SELECT max(m.created_at) \
-	 AS replied_at FROM support_messages m WHERE m.ticket_id = t.id AND m.author_kind = \
-	 'contact' AND m.deleted_at IS NULL AND NOT m.awaiting_choice) r ON true WHERE \
-	 t.incident_id = $2 AND ($3 OR t.category IS DISTINCT FROM $4) ORDER BY \
-	 player_replied DESC, r.replied_at DESC NULLS LAST, t.number DESC";
+	 e.data->>'delivered' = 'true' AND e.data->>'incident_id' = $1) AS fix_sent FROM \
+	 support_tickets t LEFT JOIN LATERAL (SELECT max(e.created_at) AS joined_at FROM \
+	 support_events e WHERE e.ticket_id = t.id AND e.kind = 'incident' AND \
+	 e.data->>'action' = 'join' AND e.data->>'incident_id' = $1) j ON true LEFT JOIN \
+	 LATERAL (SELECT max(m.created_at) AS replied_at FROM support_messages m WHERE \
+	 m.ticket_id = t.id AND m.author_kind = 'contact' AND m.deleted_at IS NULL AND NOT \
+	 m.awaiting_choice) r ON true WHERE t.incident_id = $2 AND ($3 OR t.category IS \
+	 DISTINCT FROM $4) ORDER BY player_replied DESC, r.replied_at DESC NULLS LAST, \
+	 t.number DESC";
 
 pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 	op.id("getSupportIncident")
@@ -814,4 +815,61 @@ pub(super) async fn fix(
 		Some(_) => {}
 	}
 	Ok(Json(view(&state.database, staff.user.id, fixed).await?))
+}
+
+#[cfg(test)]
+mod tests {
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ConnectionTrait, Database, DbBackend, FromQueryResult, Statement};
+	use uuid::Uuid;
+
+	use super::{APPEAL, IncidentTicket, TICKETS_SQL};
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn a_fix_that_reached_nobody_does_not_show_as_sent() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let incident = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{incident}', \
+			 '{incident}'); INSERT INTO support_incidents (id, title, public_message) \
+			 VALUES ('{incident}', 'Crash', 'Crash')"
+		))
+		.await
+		.expect("test step");
+		for delivered in [false, true] {
+			let ticket = Uuid::new_v4();
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_tickets (id, contact_id, source, status, subject, \
+				 incident_id) VALUES ('{ticket}', '{incident}', 'discord', 'resolved', \
+				 '{delivered}', '{incident}'); INSERT INTO support_events (ticket_id, \
+				 kind, data) VALUES ('{ticket}', 'incident', '{{\"action\": \
+				 \"fix_sent\", \"incident_id\": \"{incident}\", \"delivered\": \
+				 {delivered}}}')"
+			))
+			.await
+			.expect("test step");
+		}
+		let tickets = IncidentTicket::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			TICKETS_SQL,
+			[
+				incident.to_string().into(),
+				incident.into(),
+				true.into(),
+				APPEAL.into()
+			]
+		))
+		.all(&db)
+		.await
+		.expect("test step");
+		assert_eq!(tickets.len(), 2);
+		for ticket in tickets {
+			assert_eq!(ticket.fix_sent.to_string(), ticket.subject);
+		}
+	}
 }
