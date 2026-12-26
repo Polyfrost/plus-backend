@@ -16,6 +16,7 @@ pub(in crate::api::support) mod issues;
 mod library;
 pub(in crate::api) mod org_usage;
 pub(in crate::api) mod pacing;
+mod progress;
 pub(in crate::api) mod quality;
 pub(in crate::api) mod regression;
 mod releases;
@@ -339,6 +340,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/agent/support/tickets/{id}/turn/{turn_id}",
 			delete_with(turns::end, turns::end_doc)
+		)
+		.api_route(
+			"/agent/support/tickets/{id}/progress",
+			post_with(progress::progress, progress::progress_doc)
 		)
 		.api_route(
 			"/agent/support/tickets/{id}/screen",

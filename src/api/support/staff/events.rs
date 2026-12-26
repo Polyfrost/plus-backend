@@ -45,6 +45,7 @@ use crate::api::{
 const CAPACITY: usize = 1024;
 const RECHECK: Duration = Duration::from_secs(60);
 pub(in crate::api) const TICKET_REMOVED: &str = "ticket_removed";
+const AGENT_PROGRESS: &str = "agent_progress";
 pub(in crate::api) const REMOVED_AUDIENCE: &str = "maintainer_ids";
 const STREAM_ANY: u64 = READ_ANY | perm::MANAGE_ISSUES;
 
@@ -96,6 +97,19 @@ impl StaffEvents {
 
 	pub(in crate::api) fn ticket_updated(&self, ticket: &support_tickets::Model) {
 		self.publish(ticket_event("ticket_updated", ticket));
+	}
+
+	pub(in crate::api) fn agent_progress(
+		&self,
+		ticket: &support_tickets::Model,
+		data: Value
+	) {
+		self.publish(StaffEvent {
+			name: AGENT_PROGRESS,
+			ticket_id: ticket.id,
+			appeal: is_appeal(ticket),
+			data
+		});
 	}
 
 	pub(in crate::api) fn test_build_updated(
@@ -205,6 +219,11 @@ fn ticket_event(name: &'static str, ticket: &support_tickets::Model) -> StaffEve
 	}
 }
 
+/// The agent's reasoning can quote whispers, which maintainers don't get.
+fn sees_progress(staff: &SupportStaff, event: &StaffEvent) -> bool {
+	staff.full_view() && (!event.appeal || staff.sees_appeals())
+}
+
 async fn may_see(state: &ApiState, staff: &SupportStaff, event: &StaffEvent) -> bool {
 	if event.data.pointer("/alert/kind").and_then(Value::as_str)
 		== Some(alerts::ISSUE_ALERT)
@@ -214,6 +233,9 @@ async fn may_see(state: &ApiState, staff: &SupportStaff, event: &StaffEvent) -> 
 			.and_then(Value::as_i64)
 	{
 		return target == i64::from(staff.user.id);
+	}
+	if event.name == AGENT_PROGRESS {
+		return sees_progress(staff, event);
 	}
 	if matches!(event.name, "feed_upsert" | "feed_remove") && !staff.full_view() {
 		return false;
@@ -270,18 +292,21 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 with `{ticket}`, and `message` with the ticket and message IDs, author and \
 			 flags but no content. `feed_upsert` carries one feed item shaped like an \
 			 item of `GET /admin/support/feed`, and `feed_remove` carries `{kind, \
-			 ticket_id}` or `{kind, id, alert}`. `handover_request` carries `{ticket_id, \
-			 number, request_id, requester_id, owner_id}`, and `handover_kept` the same \
-			 fields when the owner keeps the ticket. `test_build_updated` carries \
-			 `{test_build_id, ticket_id, number, project_id, bad, released_at, \
-			 sent_at}`. `ticket_removed` carries `{ticket_id, number}` after a privacy \
-			 deletion. `link_approval` carries `{action: opened, message_id, \
-			 approval_ids}` or `{action: decided, reply_sent}`. `resync` means updates \
-			 were dropped, so reload the queue and the feed. Only tickets the caller \
-			 can see are sent. Permissions are checked again every minute, and the \
-			 stream ends once the caller loses access. Requires `VIEW_SUPPORT`, \
-			 `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_ISSUES`; `MANAGE_ISSUES` \
-			 alone gets only the issue alerts sent to the caller."
+			 ticket_id}` or `{kind, id, alert}`. `handover_request` carries \
+			 `{ticket_id, number, request_id, requester_id, owner_id}`, and \
+			 `handover_kept` the same fields when the owner keeps the ticket. \
+			 `test_build_updated` carries `{test_build_id, ticket_id, number, \
+			 project_id, bad, released_at, sent_at}`. `ticket_removed` carries \
+			 `{ticket_id, number}` after a privacy deletion. `link_approval` carries \
+			 `{action: opened, message_id, approval_ids}` or `{action: decided, \
+			 reply_sent}`. `agent_progress` carries `{ticket_id, turn_id, kind, text, \
+			 at}` while the agent works, with `kind` `thinking`, `text` or `tool`; it \
+			 isn't stored, and maintainers don't get it. `resync` means updates were \
+			 dropped, so reload the queue and the feed. Only tickets the caller can see \
+			 are sent. Permissions are checked again every minute, and the stream ends \
+			 once the caller loses access. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT`, \
+			 `SUPPORT_DEV` or `MANAGE_ISSUES`; `MANAGE_ISSUES` alone gets only the \
+			 issue alerts sent to the caller."
 		)
 		.tag("support")
 }
@@ -364,4 +389,60 @@ pub(super) async fn events(
 	Sse::new(updates)
 		.keep_alive(KeepAlive::default())
 		.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+	use chrono::Utc;
+	use entities::{sea_orm_active_enums::SharedEmotePrivacy, user};
+
+	use super::*;
+
+	fn staff(bits: u64) -> SupportStaff {
+		SupportStaff {
+			user: user::Model {
+				id: 1,
+				minecraft_uuid: Uuid::nil(),
+				created_at: Utc::now().fixed_offset(),
+				blacklisted: false,
+				particle_color: None,
+				refund_count: 0,
+				eos_product_user_id: None,
+				username: None,
+				chargeback_count: 0,
+				paynow_customer_id: None,
+				active_outfit_id: None,
+				outfits_seeded: false,
+				status_override: None,
+				eos_product_user_id_verified_at: None,
+				shared_emote_privacy: SharedEmotePrivacy::Everyone,
+				invite_code: None,
+				first_login_at: None,
+				invite_adjustment: 0,
+				erased_at: None
+			},
+			bits
+		}
+	}
+
+	#[test]
+	fn agent_progress_reaches_only_staff_who_read_whispers() {
+		let event = |appeal| StaffEvent {
+			name: AGENT_PROGRESS,
+			ticket_id: Uuid::nil(),
+			appeal,
+			data: json!({})
+		};
+		for (bits, normal, appeal) in [
+			(perm::VIEW_SUPPORT, true, false),
+			(perm::MANAGE_SUPPORT | perm::VIEW_REPORTS, true, true),
+			(perm::ADMINISTRATOR, true, true),
+			(perm::SUPPORT_DEV | perm::VIEW_REPORTS, false, false),
+			(perm::MANAGE_ISSUES, false, false)
+		] {
+			let staff = staff(bits);
+			assert_eq!(sees_progress(&staff, &event(false)), normal, "{bits}");
+			assert_eq!(sees_progress(&staff, &event(true)), appeal, "{bits}");
+		}
+	}
 }
