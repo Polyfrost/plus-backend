@@ -45,6 +45,7 @@ use sea_orm::{
 	Set,
 	Statement,
 	TransactionTrait,
+	Value as SqlValue,
 	prelude::DateTimeWithTimeZone,
 	sea_query::{Expr, LockBehavior, LockType, SimpleExpr}
 };
@@ -1164,15 +1165,15 @@ async fn told_same_fix(
 ) -> Result<bool, DbErr> {
 	// a player with several tickets gets the message in each of them, but not
 	// once more because one was linked again
-	let ticket_filter = if relinked {
-		Expr::cust_with_values(
-			"support_release_watches.ticket_id IN (SELECT t.id FROM support_tickets t \
-			 JOIN support_tickets o ON o.contact_id = t.contact_id WHERE o.id = $1)",
-			[watch.ticket_id]
-		)
-	} else {
-		support_release_watches::Column::TicketId.eq(watch.ticket_id)
-	};
+	let ticket_filter = Expr::cust_with_values(
+		"(support_release_watches.ticket_id = $1 OR (support_release_watches.ticket_id \
+		 IN (SELECT t.id FROM support_tickets t JOIN support_tickets o ON o.contact_id \
+		 = t.contact_id WHERE o.id = $1) AND ($2 OR EXISTS (SELECT 1 FROM \
+		 support_events e WHERE e.kind = 'release_watch' AND e.created_at >= \
+		 support_release_watches.created_at AND e.data->>'watch_id' = \
+		 support_release_watches.id::text AND e.data->>'relinked' = 'true'))))",
+		[SqlValue::from(watch.ticket_id), relinked.into()]
+	);
 	let mod_filter = match &watch.mod_id {
 		Some(mod_id) =>
 			Expr::cust_with_values("lower(support_release_watches.mod_id) = lower($1)", [
@@ -1775,25 +1776,34 @@ mod tests {
 		};
 		let db = Database::connect(url).await.expect("test step");
 		Migrator::up(&db, None).await.expect("test step");
-		let [contact, ticket, project, told, same, later] =
-			[(); 6].map(|()| Uuid::new_v4());
+		let [
+			contact,
+			ticket,
+			other,
+			project,
+			told,
+			same,
+			later,
+			elsewhere
+		] = [(); 8].map(|()| Uuid::new_v4());
 		db.execute_unprepared(&format!(
 			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
 			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status) \
-			 VALUES ('{ticket}', '{contact}', 'discord', 'open'); INSERT INTO \
-			 support_projects (id, slug, name) VALUES ('{project}', '{project}', \
-			 'Test'); INSERT INTO support_release_watches (id, ticket_id, project_id, \
-			 mod_id, version, source, fired_at) VALUES ('{told}', '{ticket}', \
-			 '{project}', 'test', 'v1.3.9', 'issue', now()), ('{same}', '{ticket}', \
-			 '{project}', 'Test', '1.3.9+26.4-fabric', 'issue', NULL), ('{later}', \
-			 '{ticket}', '{project}', 'test', '1.3.10', 'issue', NULL); INSERT INTO \
-			 support_events (ticket_id, kind, data) VALUES ('{ticket}', \
-			 'release_watch', '{{\"action\": \"fired\", \"watch_id\": \"{told}\", \
-			 \"delivered\": true}}')"
+			 VALUES ('{ticket}', '{contact}', 'discord', 'open'), ('{other}', \
+			 '{contact}', 'discord', 'open'); INSERT INTO support_projects (id, slug, \
+			 name) VALUES ('{project}', '{project}', 'Test'); INSERT INTO \
+			 support_release_watches (id, ticket_id, project_id, mod_id, version, \
+			 source, fired_at) VALUES ('{told}', '{ticket}', '{project}', 'test', \
+			 'v1.3.9', 'issue', now()), ('{same}', '{ticket}', '{project}', 'Test', \
+			 '1.3.9+26.4-fabric', 'issue', NULL), ('{later}', '{ticket}', '{project}', \
+			 'test', '1.3.10', 'issue', NULL), ('{elsewhere}', '{other}', '{project}', \
+			 'test', '1.3.9', 'issue', NULL); INSERT INTO support_events (ticket_id, \
+			 kind, data) VALUES ('{ticket}', 'release_watch', '{{\"action\": \"fired\", \
+			 \"watch_id\": \"{told}\", \"delivered\": true}}')"
 		))
 		.await
 		.expect("test step");
-		for (id, expected) in [(same, true), (later, false)] {
+		for (id, expected) in [(same, true), (later, false), (elsewhere, false)] {
 			let watch = SupportReleaseWatches::find_by_id(id)
 				.one(&db)
 				.await
@@ -1832,7 +1842,8 @@ mod tests {
 			SupportSettings,
 			SupportTickets,
 			events,
-			fire_locked
+			fire_locked,
+			told_same_fix
 		};
 		use crate::{
 			api::support::issue_sync::{EVENT_KIND, after_fix, linked_watches},
@@ -1854,7 +1865,7 @@ mod tests {
 		let [ticket, merged, project, first, second, unversioned, held] =
 			[(); 7].map(|()| Uuid::new_v4());
 		let [covered, incident, held_too, again] = [(); 4].map(|()| Uuid::new_v4());
-		let [shared, held_here, told_there] = [(); 3].map(|()| Uuid::new_v4());
+		let [shared, held_here, told_there, newer] = [(); 4].map(|()| Uuid::new_v4());
 		db.execute_unprepared(&format!(
 			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
 			 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, status) \
@@ -2020,6 +2031,22 @@ mod tests {
 			(link(&shared).await, fire(&shared).await),
 			(false, vec![false])
 		);
+		// the other ticket's own watch for a fix that linking again already
+		// sent
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_release_watches (id, ticket_id, project_id, version, \
+			 source, issue_id) VALUES ('{newer}', '{merged}', '{project}', '1.3.9', \
+			 'issue', '{}')",
+			first.id
+		))
+		.await
+		.expect("test step");
+		let newer = SupportReleaseWatches::find_by_id(newer)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		assert!(told_same_fix(&db, &newer, false).await.expect("test step"));
 		// a merged ticket keeps its events when its watches move
 		db.execute_unprepared(&format!(
 			"UPDATE support_events SET ticket_id = '{merged}' WHERE ticket_id = '{}'",
