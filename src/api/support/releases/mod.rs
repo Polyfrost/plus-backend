@@ -1327,10 +1327,10 @@ async fn fire_locked(
 		// late messages are held back so that nobody gets one about a forgotten
 		// ticket out of the blue, but linking it is a deliberate choice
 		Some(
-			if by_link {
-				deliver_any_age(db, cipher, ticket.clone(), text).await?
-			} else {
+			if links.is_empty() {
 				deliver(db, cipher, settings, ticket.clone(), text).await?
+			} else {
+				deliver_any_age(db, cipher, ticket.clone(), text).await?
 			}
 		)
 	};
@@ -1618,13 +1618,12 @@ async fn resend_held_fix(
 		return Ok(None);
 	};
 	let fixed = incident.fixed_in_version.as_deref();
-	if issue
-		.fixed_in_version
-		.as_deref()
-		.is_some_and(|version| !same_fix(fixed, version))
-	{
-		return Ok(None);
-	}
+	// the issue can have been closed again for a newer fix than the incident's
+	let since = match &issue.fixed_in_version {
+		Some(version) if !same_fix(fixed, version) => return Ok(None),
+		Some(_) => None,
+		None => issue.closed_at
+	};
 	let sent = SupportEvents::find()
 		.filter(support_events::Column::Kind.eq(incidents::EVENT_KIND))
 		.filter(Expr::cust_with_values(
@@ -1638,8 +1637,10 @@ async fn resend_held_fix(
 		.all(db)
 		.await?;
 	// without an attempt the incident still sends the message itself
-	if !sent.iter().any(|event| event.ticket_id == ticket.id)
-		|| sent.iter().any(|event| event.data["delivered"] == true)
+	if !sent.iter().any(|event| {
+		event.ticket_id == ticket.id
+			&& since.is_none_or(|since| event.created_at >= since)
+	}) || sent.iter().any(|event| event.data["delivered"] == true)
 	{
 		return Ok(None);
 	}
@@ -1939,6 +1940,7 @@ pub(in crate::api) async fn issue_shipped(
 mod tests {
 	use std::slice;
 
+	use chrono::Utc;
 	use entities::{support_issues, support_release_watches, support_tickets};
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
@@ -2833,18 +2835,27 @@ mod tests {
 			.await
 			.expect("test step");
 		closed_again.fixed_in_version = Some("1.3.10".to_owned());
+		// the new fix shipped without a version
+		let unnamed = support_issues::Model {
+			fixed_in_version: None,
+			closed_at: Some(Utc::now().fixed_offset()),
+			..closed_again.clone()
+		};
 		let not_sent = [
 			resend(&issue, &waiting).await,
 			resend(&issue, &delivered).await,
 			resend(&issue, &told_elsewhere).await,
 			resend(&reopened, &unfixed).await,
 			unanswered,
-			resend(&closed_again, &outdated).await
+			resend(&closed_again, &outdated).await,
+			resend(&unnamed, &outdated).await
 		];
+		scratch.fix_sent(outdated.id, incident, false).await;
+		assert!(resend(&unnamed, &outdated).await);
 
 		assert!(unlinked.is_none());
 		assert_eq!(sent, [true, false, false, false]);
 		assert_eq!(scratch.fire(&recent).await, [false]);
-		assert_eq!(not_sent, [false; 6]);
+		assert_eq!(not_sent, [false; 7]);
 	}
 }
