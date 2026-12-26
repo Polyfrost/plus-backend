@@ -60,6 +60,7 @@ use crate::{
 			account::{AuthenticatedPlayer, ClientKind, Impersonated, TokenAccess},
 			bonuses::{self, refresh_bonuses},
 			cosmetics::{Catalog, EmoteInfo, may_wear},
+			groups::{announce_typing, calls},
 			outfits::mirror_active_outfit_particle_color,
 			social::{
 				self, activity, custom_status,
@@ -207,6 +208,7 @@ fn empty_snapshot(
 		bonuses: HashMap::new(),
 		pet_interactions_off: Vec::new(),
 		pet_interactions_friends: HashMap::new(),
+		phones_out: Vec::new(),
 		users: Vec::new(),
 		badges: Vec::new(),
 		role_badges: HashMap::new(),
@@ -694,6 +696,7 @@ async fn load_runtime(
 		show_activity: show_activity.unwrap_or(true),
 		bonuses: Vec::new(),
 		pet_play: pet_preferences::play_of(pet_interactions.unwrap_or(true), pet_play),
+		phone_out: false,
 		aura_defaults: stored_colors.aura_defaults,
 		heights: stored_heights,
 		live: true,
@@ -987,7 +990,7 @@ impl Drop for Teardown {
 	}
 }
 
-async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
+pub(crate) async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 	state.realtime.socket_retirements.forget(connection_id);
 	let Some(connection) = state
 		.realtime
@@ -1029,6 +1032,7 @@ async fn unregister_connection(state: &ApiState, connection_id: ConnectionId) {
 	)
 	.await;
 	on_connection_closed(state, connection_id, connection.owner, game_ended).await;
+	calls::connection_closed(state, &connection).await;
 
 	if owner_still_connected {
 		crate::api::v1::party::voice_connection_closed(
@@ -1123,6 +1127,7 @@ pub(super) async fn detach_connection(
 
 	if game_ended || !still_connected {
 		end_emote_on_disconnect(realtime, owner, departed).await;
+		change_phone(realtime, owner, false).await;
 	}
 
 	still_connected
@@ -1474,6 +1479,7 @@ async fn snapshot_of(
 					show_activity: false,
 					bonuses,
 					pet_play,
+					phone_out: false,
 					aura_defaults: stored.aura_defaults,
 					heights: loaded_heights.remove(&profile.id).unwrap_or_default(),
 					live: false,
@@ -1596,6 +1602,7 @@ async fn snapshot_of(
 		bonuses,
 		pet_interactions_off,
 		pet_interactions_friends,
+		phones_out: phones_out(&state.realtime, players).await,
 		users,
 		badges,
 		role_badges,
@@ -2493,9 +2500,51 @@ pub(crate) async fn announce_presence(
 	.await;
 }
 
+async fn set_phone_out(realtime: &RealtimeState, player: Uuid, out: bool) {
+	let _updates = realtime.player_updates.lock(player).await;
+	change_phone(realtime, player, out).await;
+}
+
+/// Needs the player's `player_updates` lock.
+async fn change_phone(realtime: &RealtimeState, player: Uuid, out: bool) {
+	let changed = realtime
+		.player_runtime
+		.write()
+		.await
+		.get_mut(&player)
+		.filter(|runtime| runtime.phone_out != out && (runtime.live || !out))
+		.map(|runtime| runtime.phone_out = out)
+		.is_some();
+	if changed {
+		broadcast_to_watchers_where(
+			realtime,
+			player,
+			|connection| connection.features.contains(&ClientFeature::Phone),
+			|| ClientBoundPacket::PlayerPhone { player, out },
+		)
+		.await;
+	}
+}
+
+async fn phones_out(realtime: &RealtimeState, players: &[Uuid]) -> Vec<Uuid> {
+	let player_runtime = realtime.player_runtime.read().await;
+	let holds_phone =
+		|player: &Uuid| player_runtime.get(player).is_some_and(|runtime| runtime.phone_out);
+	players.iter().copied().filter(holds_phone).collect()
+}
+
 pub(crate) async fn broadcast_to_watchers(
 	realtime: &RealtimeState,
 	player: Uuid,
+	make_packet: impl FnMut() -> ClientBoundPacket,
+) {
+	broadcast_to_watchers_where(realtime, player, |_| true, make_packet).await;
+}
+
+async fn broadcast_to_watchers_where(
+	realtime: &RealtimeState,
+	player: Uuid,
+	include: impl Fn(&RealtimeConnection) -> bool,
 	make_packet: impl FnMut() -> ClientBoundPacket,
 ) {
 	let watchers = realtime.watchers.read().await;
@@ -2505,7 +2554,9 @@ pub(crate) async fn broadcast_to_watchers(
 	let connections = realtime.connections.read().await;
 	let mut broadcast = Broadcast::new(make_packet);
 	for connection in watching.iter().filter_map(|id| connections.get(id)) {
-		broadcast.send(&connection.tx);
+		if include(connection) {
+			broadcast.send(&connection.tx);
+		}
 	}
 }
 
@@ -2704,7 +2755,7 @@ fn is_request(msg: &Message) -> bool {
 	matches!(msg, Message::Text(_) | Message::Binary(_))
 }
 
-async fn handle_packet(
+pub(crate) async fn handle_packet(
 	state: &ApiState,
 	player: &user::Model,
 	connection_id: ConnectionId,
@@ -2793,6 +2844,16 @@ async fn handle_packet(
 				return Err(WebsocketError::RateLimited);
 			}
 			set_pet_preferences(state, player, interactions.setting()).await?;
+		}
+		ServerBoundPacket::SetTyping { group_id } => {
+			Box::pin(announce_typing(state, group_id, player)).await?;
+		}
+		ServerBoundPacket::SetPhoneOut { out } => {
+			// Putting it away always works, so nobody is stuck with a phone in their hand.
+			if out && state.phone_limit.check(player.id).await.is_some() {
+				return Err(WebsocketError::RateLimited);
+			}
+			set_phone_out(&state.realtime, player.minecraft_uuid, out).await;
 		}
 		ServerBoundPacket::PlayEmote {
 			emote_id,
@@ -3152,7 +3213,9 @@ fn impersonated_packet(packet: &ServerBoundPacket) -> ImpersonatedPacket {
 		ServerBoundPacket::SubscribePlayers { .. }
 		| ServerBoundPacket::UnsubscribePlayers { .. } => ImpersonatedPacket::Ignored,
 		ServerBoundPacket::SetPartyState { .. }
-		| ServerBoundPacket::SetActivity { .. } => ImpersonatedPacket::Hidden,
+		| ServerBoundPacket::SetActivity { .. }
+		| ServerBoundPacket::SetPhoneOut { .. }
+		| ServerBoundPacket::SetTyping { .. } => ImpersonatedPacket::Hidden,
 		_ => ImpersonatedPacket::Write,
 	}
 }
@@ -3382,10 +3445,12 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
-		ActiveEmote, ClientBoundPacket, ConnectionId, EmoteAnchor, PetPlay, PlayerRuntimeState,
-		RealtimeConnection, RealtimeState, attach_connection, change_pet_preferences,
+		ActiveEmote, ClientBoundPacket, ConnectionId, EmoteAnchor, ImpersonatedPacket, PetPlay,
+		PlayerRuntimeState, RealtimeConnection, RealtimeState, ServerBoundPacket,
+		attach_connection, change_pet_preferences,
 		drop_watchers, emote_definitions_for, empty_snapshot, end_emote_on_disconnect,
-		equip_under_rules, last_game_connection_closed, pet_play_of, prune_player_runtime,
+		equip_under_rules, impersonated_packet, last_game_connection_closed, pet_play_of,
+		prune_player_runtime,
 		read_runtime, remember_emote_definition, reslot_under_rules, seed_runtime,
 		send_to_owner_connections, send_to_realtime_owner, shrink_map_if_sparse,
 		shrink_set_if_sparse, snapshot_players, stale_slots, stamp_send_time, start_emote,
@@ -3942,6 +4007,15 @@ mod tests {
 		connect_as(&rt, player, ClientKind::Game).await;
 		assert!(!last_game_connection_closed(&rt, &connection_of(player, ClientKind::Game)).await);
 		assert!(!last_game_connection_closed(&rt, &connection_of(player, ClientKind::Other)).await);
+	}
+
+	#[test]
+	fn staff_signed_in_as_a_player_never_type_for_them() {
+		let typing = ServerBoundPacket::SetTyping { group_id: 7 };
+		let phone = ServerBoundPacket::SetPhoneOut { out: true };
+		for packet in [typing, phone] {
+			assert_eq!(impersonated_packet(&packet), ImpersonatedPacket::Hidden);
+		}
 	}
 
 	#[test]

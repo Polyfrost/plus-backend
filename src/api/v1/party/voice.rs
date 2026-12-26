@@ -13,7 +13,7 @@ use axum::{
 };
 use axum_client_ip::ClientIp;
 use chrono::Utc;
-use entities::{parties, party_members, prelude::*, user};
+use entities::{prelude::*, user};
 use jsonwebtoken::{Algorithm, Header, encode};
 use schemars::JsonSchema;
 use sea_orm::{ActiveModelTrait, DbErr, EntityTrait, Set};
@@ -29,7 +29,7 @@ use super::{
 use crate::api::{
 	ApiState,
 	eos::{EosClient, EosError},
-	v0::account::AuthenticatedPlayer,
+	v0::{account::AuthenticatedPlayer, groups::{calls, paddle}},
 };
 
 const PASS_AUDIENCE: &str = "polyplus-party-voice";
@@ -62,13 +62,22 @@ impl FromRequestParts<ApiState> for CallerIp {
 	}
 }
 
+/// The claim that names what the pass is for: `party` or `call`, with its id.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PassRoom {
+	Party(Uuid),
+	Call(Uuid),
+}
+
 #[derive(Serialize)]
 struct PassClaims {
 	iss: String,
 	aud: &'static str,
 	sub: String,
 	puid: String,
-	party: String,
+	#[serde(flatten)]
+	room: PassRoom,
 	iat: i64,
 	exp: i64,
 }
@@ -94,10 +103,15 @@ fn credentials_doc(op: TransformOperation) -> TransformOperation {
 	op.id("createVoiceCredentials")
 		.summary("Get credentials for a voice room")
 		.description(
-			"Returns what the client needs to join `room` with `provider`. Only \
-			 `party:<id>` rooms exist for now, and `provider` has to match the party's \
-			 `voice_provider`. `eos_rtc` returns an EOS participant token and \
-			 `eos_p2p` returns a signed pass, tagged by `provider`. Returns 409 \
+			"Returns what the client needs to join `room` with `provider`. Rooms are \
+			 `party:<id>`, `call:<id>` and `match:<id>`, and `provider` has to match the \
+			 `voice_provider` of the party or call. A call's room is only for people who \
+			 are `joined`, while it's live; for everyone else it's 404 `room_not_found`. \
+			 The room of a Paddle match is always `eos_rtc`, carries no voice, and is \
+			 only for its players and viewers while it's `playing`. \
+			 `eos_rtc` returns an EOS participant token and `eos_p2p` returns a signed \
+			 pass, tagged by `provider`. The pass has a `party` or `call` claim with the \
+			 id. Returns 409 \
 			 `wrong_provider` when the party picked another provider and 409 \
 			 `cant_join_voice` when the caller shares no provider with the members in \
 			 voice. Limited to 10 per minute per provider.",
@@ -284,7 +298,15 @@ async fn token(
 	}
 
 	Ok(Json(
-		issue_token(&state, &eos, &player, client_ip, &party, &membership).await?,
+		issue_token(
+			&state,
+			&eos,
+			&player,
+			client_ip,
+			room_name(party.id),
+			membership.voice_hard_muted,
+		)
+		.await?,
 	))
 }
 
@@ -293,18 +315,17 @@ async fn issue_token(
 	eos: &EosClient,
 	player: &user::Model,
 	client_ip: Option<IpAddr>,
-	party: &parties::Model,
-	membership: &party_members::Model,
+	room: String,
+	hard_muted: bool,
 ) -> Result<VoiceToken, PartyError> {
 	let puid = verified_puid(state, player).await?;
-	let room = room_name(party.id);
 	let issued = eos
 		.create_room_token(
 			&state.client,
 			&room,
 			&puid,
 			client_ip,
-			membership.voice_hard_muted,
+			hard_muted,
 		)
 		.await
 		.map_err(|error| {
@@ -330,13 +351,15 @@ async fn pass(
 	}
 	let (party, _) = require_party(&state, player.id).await?;
 
-	Ok(Json(issue_pass(&state, &player, &party).await?))
+	Ok(Json(
+		issue_pass(&state, &player, PassRoom::Party(party.id)).await?,
+	))
 }
 
 async fn issue_pass(
 	state: &ApiState,
 	player: &user::Model,
-	party: &parties::Model,
+	room: PassRoom,
 ) -> Result<VoicePass, PartyError> {
 	let puid = verified_puid(state, player).await?;
 	let issued_at = Utc::now();
@@ -347,7 +370,7 @@ async fn issue_pass(
 		aud: PASS_AUDIENCE,
 		sub: player.minecraft_uuid.to_string(),
 		puid,
-		party: party.id.to_string(),
+		room,
 		iat: issued_at.timestamp(),
 		exp: expires_at.timestamp(),
 	};
@@ -375,22 +398,59 @@ async fn credentials(
 		return Err(PartyError::RateLimited(wait));
 	}
 
-	let (party, membership) = require_party(&state, player.id).await?;
-	let room = request
+	if let Some(game) = request
 		.room
-		.strip_prefix("party:")
-		.and_then(|id| Uuid::parse_str(id).ok());
-	if room != Some(party.id) {
-		return Err(PartyError::RoomNotFound);
+		.strip_prefix("match:")
+		.and_then(|id| Uuid::parse_str(id).ok())
+	{
+		if !paddle::may_enter_room(&state, game, player.id).await? {
+			return Err(PartyError::RoomNotFound);
+		}
+		if provider != VoiceProviderId::EosRtc {
+			return Err(PartyError::WrongProvider);
+		}
+		let eos = state.eos.clone().ok_or(PartyError::VoiceUnavailable)?;
+		let name = paddle::room_name(game);
+		// The room only carries game data, so nobody in it may talk.
+		let token = issue_token(&state, &eos, &player, client_ip, name, true).await?;
+		return Ok(Json(VoiceCredentials::EosRtc(token)));
 	}
 
-	let view = party_view_in_sync(&state, &party).await?;
-	if view.voice_provider != provider {
-		return Err(PartyError::WrongProvider);
-	}
-	if !can_join_voice(&view, player.minecraft_uuid) {
-		return Err(PartyError::CantJoinVoice);
-	}
+	let call = request
+		.room
+		.strip_prefix("call:")
+		.and_then(|id| Uuid::parse_str(id).ok());
+	let (room, name, hard_muted) = if let Some(call) = call {
+		if !calls::is_joined(&state, call, player.id).await? {
+			return Err(PartyError::RoomNotFound);
+		}
+		if calls::voice_provider(&state) != provider {
+			return Err(PartyError::WrongProvider);
+		}
+		(PassRoom::Call(call), calls::room_name(call), false)
+	} else {
+		let (party, membership) = require_party(&state, player.id).await?;
+		let room = request
+			.room
+			.strip_prefix("party:")
+			.and_then(|id| Uuid::parse_str(id).ok());
+		if room != Some(party.id) {
+			return Err(PartyError::RoomNotFound);
+		}
+
+		let view = party_view_in_sync(&state, &party).await?;
+		if view.voice_provider != provider {
+			return Err(PartyError::WrongProvider);
+		}
+		if !can_join_voice(&view, player.minecraft_uuid) {
+			return Err(PartyError::CantJoinVoice);
+		}
+		(
+			PassRoom::Party(party.id),
+			room_name(party.id),
+			membership.voice_hard_muted,
+		)
+	};
 
 	let credentials = match provider {
 		VoiceProviderId::EosRtc => {
@@ -398,12 +458,11 @@ async fn credentials(
 				return Err(PartyError::VoiceUnavailable);
 			};
 			VoiceCredentials::EosRtc(
-				issue_token(&state, &eos, &player, client_ip, &party, &membership)
-					.await?,
+				issue_token(&state, &eos, &player, client_ip, name, hard_muted).await?,
 			)
 		}
 		VoiceProviderId::EosP2p => {
-			VoiceCredentials::EosP2p(issue_pass(&state, &player, &party).await?)
+			VoiceCredentials::EosP2p(issue_pass(&state, &player, room).await?)
 		}
 		VoiceProviderId::Discord => return Err(PartyError::WrongProvider),
 	};

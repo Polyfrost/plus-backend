@@ -12,12 +12,18 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::commands::ServeArgs;
+#[cfg(test)]
+use fake_epic::epic_api;
 
-const EPIC_API: &str = "https://api.epicgames.dev";
 const EPIC_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 const OPENID_PROVIDER: &str = "openid";
 const BACKGROUND_RETRIES: u32 = 3;
+
+#[cfg(not(test))]
+fn epic_api() -> &'static str {
+	"https://api.epicgames.dev"
+}
 
 #[derive(Clone)]
 pub(in crate::api) struct EosClient {
@@ -124,7 +130,7 @@ impl EosClient {
 		}
 
 		let response: TokenResponse = http
-			.post(format!("{EPIC_API}/auth/v1/oauth/token"))
+			.post(format!("{}/auth/v1/oauth/token", epic_api()))
 			.timeout(EPIC_TIMEOUT)
 			.basic_auth(&self.client_id, Some(&self.client_secret))
 			.form(&[
@@ -155,7 +161,7 @@ impl EosClient {
 		let token = self.access_token(http).await?;
 
 		let response: AccountsResponse = http
-			.get(format!("{EPIC_API}/user/v1/accounts"))
+			.get(format!("{}/user/v1/accounts", epic_api()))
 			.timeout(EPIC_TIMEOUT)
 			.bearer_auth(token)
 			.query(&[
@@ -257,7 +263,7 @@ impl EosClient {
 	}
 
 	fn room_url(&self, room: &str) -> String {
-		format!("{EPIC_API}/rtc/v1/{}/room/{room}", self.deployment_id)
+		format!("{}/rtc/v1/{}/room/{room}", epic_api(), self.deployment_id)
 	}
 
 	fn participant_url(&self, room: &str, puid: &str) -> String {
@@ -286,4 +292,80 @@ where
 			}
 		}
 	});
+}
+
+/// Answers instead of Epic in tests, and remembers what was asked about each room.
+#[cfg(test)]
+pub(in crate::api) mod fake_epic {
+	use std::{
+		net::TcpListener,
+		sync::{LazyLock, Mutex},
+		thread,
+		time::Duration,
+	};
+
+	use axum::{
+		Json, Router,
+		body::Bytes,
+		http::{Method, Uri},
+		serve,
+	};
+	use serde_json::{Value, json};
+	use tokio::{runtime::Runtime, time::sleep};
+
+	static ASKED: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+
+	/// Outlives the runtime of the test that needs it first.
+	static ADDRESS: LazyLock<String> = LazyLock::new(|| {
+		let listener = TcpListener::bind("127.0.0.1:0").expect("test step");
+		let address = listener.local_addr().expect("test step");
+		listener.set_nonblocking(true).expect("test step");
+		thread::spawn(move || {
+			Runtime::new().expect("test step").block_on(async move {
+				let listener =
+					tokio::net::TcpListener::from_std(listener).expect("test step");
+				serve(listener, Router::new().fallback(answer)).await
+			})
+		});
+		format!("http://{address}")
+	});
+
+	pub(super) fn epic_api() -> &'static str {
+		&ADDRESS
+	}
+
+	async fn answer(method: Method, uri: Uri, body: Bytes) -> Json<Value> {
+		if let Some((_, room)) = uri.path().split_once("/room/") {
+			let (room, participant) =
+				room.split_once("/participants/").unwrap_or((room, ""));
+			let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+			let asked = json!([method.as_str(), participant, body]);
+			ASKED
+				.lock()
+				.expect("test step")
+				.push((room.to_owned(), asked));
+		}
+		Json(json!({
+			"access_token": "test", "expires_in": 3600,
+			"clientBaseUrl": "wss://test", "participants": [{ "token": "test" }],
+		}))
+	}
+
+	/// The first `count` requests about a room, as `[method, participant, body]`.
+	pub(in crate::api) async fn asked(room: &str, count: usize) -> Vec<Value> {
+		for _ in 0..200 {
+			let asked = ASKED
+				.lock()
+				.expect("test step")
+				.iter()
+				.filter(|(about, _)| about == room)
+				.map(|(_, asked)| asked.clone())
+				.collect::<Vec<_>>();
+			if asked.len() >= count {
+				return asked;
+			}
+			sleep(Duration::from_millis(20)).await;
+		}
+		panic!("Epic wasn't asked {count} times about {room}");
+	}
 }

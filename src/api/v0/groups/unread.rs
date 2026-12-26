@@ -24,7 +24,8 @@ use uuid::Uuid;
 use crate::api::{
 	ApiState,
 	v0::{
-		groups::{ChatPlayer, GroupError, require_membership},
+		account::TokenAccess,
+		groups::{ChatPlayer, GroupError, receipts::send_receipt, require_membership},
 		websocket::{send_to_owner, structs::ClientBoundPacket},
 	},
 };
@@ -236,11 +237,13 @@ async fn totals(
 	})
 }
 
-pub(crate) async fn mark_read_up_to(
+/// `staff_view` moves the unread marker without telling the other members.
+pub(super) async fn mark_read_up_to(
 	state: &ApiState,
 	group_id: i32,
 	player: &entities::user::Model,
 	message_id: i64,
+	staff_view: bool,
 ) -> Result<Totals, DbErr> {
 	let db = &state.database;
 	let newest = GroupMessages::find()
@@ -263,6 +266,9 @@ pub(crate) async fn mark_read_up_to(
 			[group_id.into(), player.id.into(), newest.into()],
 		))
 		.await?;
+		if !staff_view {
+			send_receipt(state, group_id, player, newest).await?;
+		}
 	}
 
 	let _guard = state
@@ -302,7 +308,9 @@ fn read_doc(op: TransformOperation) -> TransformOperation {
 			"Moves the caller's read marker up to `up_to_message_id`, or the newest \
 			 message at or below it in this conversation. The marker never moves back. \
 			 Returns the conversation's unread count and the caller's new total, and \
-			 sends the same numbers to the caller's other connections.",
+			 sends the same numbers to the caller's other connections. Members the caller \
+			 trades read receipts with get `GroupReadChanged`, unless staff read it for \
+			 them.",
 		)
 		.tag("groups")
 }
@@ -347,17 +355,19 @@ async fn read(
 	State(state): State<ApiState>,
 	ChatPlayer {
 		player,
+		actual_id,
 		impersonation,
-		..
 	}: ChatPlayer,
+	access: TokenAccess,
 	Path(id): Path<i32>,
 	Json(body): Json<ReadRequest>,
 ) -> Result<Json<ReadResponse>, GroupError> {
 	require_membership(&state, id, player.id).await?;
+	let staff_view = access == TokenAccess::SpecialChat || actual_id != player.id;
 	let totals = if impersonation.is_some() {
 		totals(&state.database, id, player.id).await?
 	} else {
-		mark_read_up_to(&state, id, &player, body.up_to_message_id).await?
+		mark_read_up_to(&state, id, &player, body.up_to_message_id, staff_view).await?
 	};
 	Ok(Json(ReadResponse {
 		group_id: id,

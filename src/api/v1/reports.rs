@@ -11,6 +11,7 @@ use axum::{
 	Json,
 	extract::{Path, Query, State},
 	http::StatusCode,
+	response::Response,
 };
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entities::{
@@ -35,7 +36,14 @@ use crate::{
 		ApiState,
 		message_privacy::{open, seal_if_plain},
 		permissions::{Require, perm},
-		v0::{account::AuthenticatedPlayer, social::SocialApiError},
+		v0::{
+			account::AuthenticatedPlayer,
+			groups::attachments::{
+				self, AttachmentError, MessageAttachment, STAFF_CACHE, copy_for_report,
+				keep_for_report, load_report_attachments,
+			},
+			social::SocialApiError,
+		},
 		v1::staff_access::{Access, record},
 	},
 	utils::pagination::{Cursor, CursorPage, Page, keyset_by_id, split_page},
@@ -110,6 +118,8 @@ struct ReportedMessage {
 	content: String,
 	edits: Vec<EditVersion>,
 	is_context: bool,
+	/// The report's own copy, with an id of its own.
+	attachment: Option<MessageAttachment>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -137,9 +147,9 @@ fn create_doc(op: TransformOperation) -> TransformOperation {
 			"Needs at least one of `target_player`, `message_ids` or `lfg_card_id`. \
 			 Messages must come from one chat the caller is in; their content and every \
 			 earlier version are copied into the report, with the 10 messages before and \
-			 after each one as context (at most 100). A deleted message can be \
-			 reported until its content is erased, 30 days after deletion (410 \
-			 `message_unavailable` after that). `reason` is one of `harassment`, \
+			 after each one as context (at most 100), and any photos and voice messages. A \
+			 deleted message can be reported until its content is erased, 30 days after \
+			 deletion (410 `message_unavailable` after that). `reason` is one of `harassment`, \
 			 `hate_speech`, `spam`, `inappropriate_profile` or `other`. Limited to 3 an \
 			 hour; the 429 carries `retry_after` in seconds.",
 		)
@@ -166,7 +176,19 @@ fn view_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"The report with the messages it captured, including deleted ones and every \
 			 earlier version of edited ones. Messages copied as context around the \
-			 reported ones have `is_context`. Requires `VIEW_REPORTS`.",
+			 reported ones have `is_context`. An `attachment` is the report's own copy, \
+			 for `adminGetReportAttachment`. Requires `VIEW_REPORTS`.",
+		)
+		.tag("reports")
+}
+
+fn attachment_doc(op: TransformOperation) -> TransformOperation {
+	op.id("adminGetReportAttachment")
+		.summary("Open a photo or voice message from a report")
+		.description(
+			"The copy the report kept, also after the message was deleted. Each view goes \
+			 in the staff access log with the report and message. Requires \
+			 `VIEW_REPORTS`.",
 		)
 		.tag("reports")
 }
@@ -176,6 +198,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route("/reports", post_with(self::create, self::create_doc))
 		.api_route("/admin/reports", get_with(self::list, self::list_doc))
 		.api_route("/admin/reports/{id}", get_with(self::view, self::view_doc))
+		.api_route(
+			"/admin/reports/{id}/attachments/{attachment_id}",
+			get_with(self::attachment, self::attachment_doc),
+		)
 }
 
 struct Snapshot {
@@ -414,6 +440,13 @@ async fn create(
 		});
 	}
 
+	let with_content = snapshots
+		.iter()
+		.filter(|snapshot| !snapshot.message.content.is_empty())
+		.map(|snapshot| snapshot.message.id)
+		.collect();
+	let copies = copy_for_report(&state, with_content).await?;
+
 	let txn = state.database.begin().await?;
 	let report = Reports::insert(reports::ActiveModel {
 		id: NotSet,
@@ -431,7 +464,7 @@ async fn create(
 	.exec_with_returning(&txn)
 	.await?;
 	if !snapshots.is_empty() {
-		ReportMessages::insert_many(snapshots.into_iter().map(|snapshot| {
+		let messages = ReportMessages::insert_many(snapshots.into_iter().map(|snapshot| {
 			report_messages::ActiveModel {
 				id: NotSet,
 				report_id: Set(report.id),
@@ -445,8 +478,13 @@ async fn create(
 				is_context: Set(snapshot.is_context),
 			}
 		}))
-		.exec_without_returning(&txn)
+		.exec_with_returning_many(&txn)
 		.await?;
+		for message in messages {
+			if let Some(&copy) = copies.get(&message.message_id) {
+				keep_for_report(&txn, copy, message.id).await?;
+			}
+		}
 	}
 	txn.commit().await?;
 
@@ -594,9 +632,13 @@ async fn view(
 		.all(&state.database)
 		.await?;
 	let senders = uuids_of(&state, rows.iter().filter_map(|row| row.sender_id)).await?;
+	let mut attachments =
+		load_report_attachments(&state.database, rows.iter().map(|row| row.id).collect())
+			.await?;
 	let messages = rows
 		.into_iter()
 		.map(|row| ReportedMessage {
+			attachment: attachments.remove(&row.id),
 			message_id: row.message_id,
 			sender: row.sender_id.and_then(|id| senders.get(&id).copied()),
 			sent_at: row.sent_at,
@@ -620,4 +662,37 @@ async fn view(
 		.pop()
 		.ok_or(SocialApiError::NotFound)?;
 	Ok(Json(ReportDetail { summary, messages }))
+}
+
+#[tracing::instrument(level = "debug", skip(state, auth))]
+async fn attachment(
+	State(state): State<ApiState>,
+	auth: Require<{ perm::VIEW_REPORTS }>,
+	Path((id, attachment_id)): Path<(i32, Uuid)>,
+) -> Result<Response, AttachmentError> {
+	let attachment = GroupMessageAttachments::find_by_id(attachment_id)
+		.one(&state.database)
+		.await?
+		.ok_or(AttachmentError::Missing)?;
+	let (message, report) =
+		ReportMessages::find_by_id(attachment.report_message_id.unwrap_or_default())
+			.filter(report_messages::Column::ReportId.eq(id))
+			.find_also_related(Reports)
+			.one(&state.database)
+			.await?
+			.and_then(|(message, report)| Some((message, report?)))
+			.ok_or(AttachmentError::Missing)?;
+	record(
+		&state.database,
+		StaffAccessScope::Report,
+		Access {
+			target_id: message.sender_id,
+			group_id: report.group_id,
+			message_id: Some(message.message_id),
+			report_id: Some(report.id),
+			..Access::by(&auth.0)
+		},
+	)
+	.await?;
+	attachments::serve(&state, attachment, STAFF_CACHE).await
 }

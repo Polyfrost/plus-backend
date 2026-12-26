@@ -11,6 +11,8 @@ pub struct Model {
 	pub user_id: i32,
 	pub last_read_message_id: Option<i64>,
 	pub updated_at: DateTimeWithTimeZone,
+	pub receipt_message_id: Option<i64>,
+	pub receipt_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -39,6 +41,14 @@ pub enum Relation {
 		on_delete = "SetNull"
 	)]
 	GroupMessages,
+	#[sea_orm(
+		belongs_to = "super::group_messages::Entity",
+		from = "Column::ReceiptMessageId",
+		to = "super::group_messages::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	ReceiptMessage,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

@@ -38,7 +38,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::api::{ApiState, error_response};
+use crate::api::{ApiState, error_response, v0::groups::attachments::AttachmentError};
 
 #[derive(thiserror::Error, Debug, OperationIo)]
 pub enum SocialError {
@@ -144,6 +144,8 @@ pub(crate) enum SocialApiError {
 		message: String,
 		retry_after: Duration,
 	},
+	#[error(transparent)]
+	Attachment(#[from] AttachmentError),
 	#[error("Unable to query database: {0}")]
 	Database(#[from] DbErr),
 }
@@ -159,7 +161,7 @@ impl SocialApiError {
 			Self::NotFound => StatusCode::NOT_FOUND,
 			Self::Gone { .. } => StatusCode::GONE,
 			Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-			Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+			Self::Attachment(_) | Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
 		}
 	}
 
@@ -169,7 +171,7 @@ impl SocialApiError {
 			Self::NotFound => "not_found",
 			Self::Gone { code, .. } => code,
 			Self::RateLimited { .. } => "rate_limited",
-			Self::Database(_) => "internal",
+			Self::Attachment(_) | Self::Database(_) => "internal",
 		}
 	}
 }

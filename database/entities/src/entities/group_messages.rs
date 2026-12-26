@@ -20,6 +20,9 @@ pub struct Model {
 	pub deleted_by: Option<MessageDeletedBy>,
 	pub impersonation_id: Option<Uuid>,
 	pub sent_by_token_id: Option<i32>,
+	pub reply_to_id: Option<i64>,
+	pub content_generated: bool,
+	pub paddle_match_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -32,6 +35,22 @@ pub enum Relation {
 		on_delete = "Cascade"
 	)]
 	Groups,
+	#[sea_orm(
+		belongs_to = "super::paddle_matches::Entity",
+		from = "Column::PaddleMatchId",
+		to = "super::paddle_matches::Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	PaddleMatches,
+	#[sea_orm(
+		belongs_to = "Entity",
+		from = "Column::ReplyToId",
+		to = "Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	SelfRef,
 	#[sea_orm(
 		belongs_to = "super::user::Entity",
 		from = "Column::SenderId",

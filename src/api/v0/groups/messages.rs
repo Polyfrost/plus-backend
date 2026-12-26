@@ -14,7 +14,7 @@ use std::{collections::HashMap, time::Duration as StdDuration};
 
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entities::{
-	group_message_edits, group_messages, groups, parties,
+	chat_games, group_message_edits, group_message_reactions, group_messages, groups, parties,
 	prelude::*,
 	sea_orm_active_enums::{GroupKind, MessageDeletedBy, SessionInviteStatus},
 	session_invites, user,
@@ -36,8 +36,17 @@ use crate::api::{
 	message_privacy::{open, seal, seal_if_plain},
 	v0::account::{TokenAccess, TokenStaff},
 	v0::groups::{
-		ChatPlayer, GroupError, enforce_special_chat_cooldown, load_group, load_members,
-		outside_delegates, require_membership,
+		ChatPlayer, GroupError,
+		attachments::{self, MessageAttachment, attach, find_sendable, load_attachments},
+		calls,
+		enforce_special_chat_cooldown,
+		games::{self, ChatGame, StartRequest, load_game, load_games},
+		load_group, load_members,
+		outside_delegates,
+		paddle::{self, SharedMatch, load_shared, load_shared_by},
+		reactions::{MessageReaction, load_reactions},
+		receipts::{ReadPosition, load_reads},
+		require_membership,
 		unread::{mark_read_up_to, push_for_group, push_for_members},
 	},
 	v0::social::{are_friends, is_blocked_either_way},
@@ -111,6 +120,48 @@ async fn require_dm_still_open(
 	Ok(())
 }
 
+/// The chat's members, once `player_id` may send to it.
+pub(super) async fn sendable_chat(
+	state: &ApiState,
+	group_id: i32,
+	player_id: i32,
+) -> Result<(groups::Model, Vec<user::Model>), GroupError> {
+	let members = load_members(&state.database, group_id).await?;
+	if !members.iter().any(|member| member.id == player_id) {
+		return Err(GroupError::NotAMember);
+	}
+	let group = load_group(state, group_id).await?;
+	require_dm_still_open(state, &group, &members, player_id).await?;
+	require_not_blocked_by_members(state, &group, &members, player_id).await?;
+	Ok((group, members))
+}
+
+/// [`sendable_chat`] for what is quietly skipped where sending is refused.
+pub(super) async fn open_chat_members(
+	state: &ApiState,
+	group_id: i32,
+	player_id: i32,
+) -> Result<Option<Vec<user::Model>>, DbErr> {
+	match sendable_chat(state, group_id, player_id).await {
+		Ok((_, members)) => Ok(Some(members)),
+		Err(GroupError::Database(error)) => Err(error),
+		Err(_) => Ok(None),
+	}
+}
+
+/// Puts what staff do with a Special Chat token in the audit log.
+pub(super) fn note_staff(staff: Option<Actor>) {
+	if let Some(staff) = staff {
+		let via = match staff {
+			Actor::Player(_) => Via::Panel,
+			Actor::Token(_) => Via::Api,
+		};
+		admin_audit::note_actor(staff, via);
+		admin_audit::note_gated();
+	}
+}
+
+const REPLY_PREVIEW_CHARS: usize = 100;
 const DEFAULT_PAGE_SIZE: u64 = 50;
 const MAX_PAGE_SIZE: u64 = 200;
 
@@ -127,6 +178,89 @@ pub struct GroupMessage {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	sent_by: Option<SentBy>,
 	sent_by_staff: bool,
+	reply_to: Option<ReplyTo>,
+	reactions: Vec<MessageReaction>,
+	attachment: Option<MessageAttachment>,
+	game: Option<ChatGame>,
+	r#match: Option<SharedMatch>,
+	/// The text only stands in for `attachment`, `game` or `match`, so apps that show those can hide it.
+	content_generated: bool,
+}
+
+/// The message a reply answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ReplyTo {
+	pub(crate) id: i64,
+	pub(crate) sender: Uuid,
+	/// The start of the message on one line, or null once it's deleted.
+	pub(crate) preview: Option<String>,
+}
+
+fn reply_preview(content: &str) -> String {
+	let line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+	match line.char_indices().nth(REPLY_PREVIEW_CHARS) {
+		Some((end, _)) => format!("{}…", &line[..end]),
+		None => line,
+	}
+}
+
+pub(super) async fn load_authors(
+	db: &impl ConnectionTrait,
+	user_ids: Vec<i32>,
+) -> Result<HashMap<i32, Uuid>, DbErr> {
+	Ok(User::find()
+		.filter(user::Column::Id.into_expr().eq(PgFunc::any(user_ids)))
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|user| (user.id, author_uuid(&user)))
+		.collect())
+}
+
+async fn load_replied(
+	state: &ApiState,
+	message_ids: impl IntoIterator<Item = i64>,
+) -> Result<HashMap<i64, ReplyTo>, DbErr> {
+	let message_ids = message_ids.into_iter().collect::<Vec<_>>();
+	if message_ids.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let messages = GroupMessages::find()
+		.filter(
+			group_messages::Column::Id
+				.into_expr()
+				.eq(PgFunc::any(message_ids)),
+		)
+		.all(&state.database)
+		.await?;
+	let senders = load_authors(
+		&state.database,
+		messages.iter().map(|message| message.sender_id).collect(),
+	)
+	.await?;
+	Ok(messages
+		.into_iter()
+		.filter_map(|message| {
+			Some((
+				message.id,
+				ReplyTo {
+					id: message.id,
+					sender: *senders.get(&message.sender_id)?,
+					preview: message
+						.deleted_at
+						.is_none()
+						.then(|| reply_preview(&open(state, &message.content))),
+				},
+			))
+		})
+		.collect())
+}
+
+async fn load_reply(
+	state: &ApiState,
+	reply_to_id: Option<i64>,
+) -> Result<Option<ReplyTo>, DbErr> {
+	Ok(load_replied(state, reply_to_id).await?.into_values().next())
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -139,13 +273,28 @@ pub struct SentBy {
 struct GroupHistory {
 	messages: Vec<GroupMessage>,
 	edit_window_secs: u64,
+	/// How far the other members have read, for those who share it. Empty when the
+	/// caller's own read receipts are off.
+	reads: Vec<ReadPosition>,
+	/// Whether photos and voice messages can be sent and opened right now.
+	attachments_enabled: bool,
+	/// Whether calls work right now. Without it, don't show a call button.
+	calls_enabled: bool,
+	/// Whether Paddle matches work right now. Without it, don't show a challenge button.
+	paddle_enabled: bool,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-struct SendMessageRequest {
-	content: String,
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(super) struct SendMessageRequest {
+	/// May be left out when there is an `attachment_id`.
+	#[serde(default)]
+	pub(super) content: String,
 	/// Optional client-generated key to make retried sends idempotent.
-	idempotency_key: Option<Uuid>,
+	pub(super) idempotency_key: Option<Uuid>,
+	/// The message in this chat that this one answers.
+	pub(super) reply_to: Option<i64>,
+	/// What uploading a photo or voice message to this chat returned.
+	pub(super) attachment_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -170,7 +319,12 @@ fn history_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listConversationMessages")
 		.summary("List messages in a DM or group chat")
 		.description(
-			"Newest first. `edit_window_secs` is how long a sender can still edit a 			 message after sending it (`chat.edit_window_secs`).",
+			"Newest first. `edit_window_secs` is how long a sender can still edit a 			 message after sending it (`chat.edit_window_secs`). `reads` is each other \
+			 member's read position, kept current by `GroupReadChanged`. \
+			 `attachments_enabled` tells whether photos and voice messages work now \
+			 (`chat.attachments_enabled`), and `calls_enabled` and `paddle_enabled` the \
+			 same for calls (`chat.calls_enabled`) and Paddle matches \
+			 (`chat.paddle_enabled`).",
 		)
 		.tag("groups")
 }
@@ -178,6 +332,13 @@ fn history_doc(op: TransformOperation) -> TransformOperation {
 fn send_doc(op: TransformOperation) -> TransformOperation {
 	op.id("sendGroupMessage")
 		.summary("Send a message to a DM or group chat")
+		.description(
+			"`reply_to` must be a message in this chat that isn't deleted, or it returns \
+			 404. `attachment_id` comes from `uploadGroupAttachment` and works once, for \
+			 the player and chat it was uploaded for, within an hour; otherwise 404 \
+			 `attachment_missing`. Without `content` the text becomes `Sent a photo` or \
+			 `Sent a voice message`, with `content_generated` set.",
+		)
 		.tag("groups")
 }
 
@@ -186,7 +347,8 @@ fn edit_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Edit a message you sent")
 		.description(
 			"Only inside the edit window (`chat.edit_window_secs`, 15 minutes by default). \
-			 After it, returns 409 `edit_window_closed`.",
+			 After it, returns 409 `edit_window_closed`. An attachment, game or match stays, and new \
+			 text clears `content_generated`.",
 		)
 		.tag("groups")
 }
@@ -197,7 +359,8 @@ fn delete_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Senders can delete their own messages. A group owner can delete any message \
 			 in their group, and a party leader any message in party chat. \
-			 `GroupMessageDeleted.deleted_by` tells members who did it.",
+			 `GroupMessageDeleted.deleted_by` tells members who did it. A game on the \
+			 message ends and is removed with it.",
 		)
 		.tag("groups")
 }
@@ -248,7 +411,7 @@ pub(crate) async fn notify_members(
 }
 
 /// [`notify_members`] for callers that already hold the group's members.
-async fn notify_loaded(
+pub(super) async fn notify_loaded(
 	state: &ApiState,
 	members: &[user::Model],
 	exclude: Option<i32>,
@@ -293,9 +456,14 @@ async fn history(
 ) -> Result<Json<GroupHistory>, GroupError> {
 	let staff_view = access == TokenAccess::SpecialChat || actual_id != player.id;
 	let messages = load_history(&state, &player, id, query, true, staff_view).await?;
+	let reads = load_reads(&state, id, player.id).await?;
 	Ok(Json(GroupHistory {
+		reads,
 		messages,
 		edit_window_secs: state.settings.get().chat.edit_window_secs,
+		attachments_enabled: state.settings.get().chat.attachments_enabled,
+		calls_enabled: state.settings.get().chat.calls_enabled,
+		paddle_enabled: paddle::is_on(&state),
 	}))
 }
 
@@ -325,14 +493,20 @@ async fn load_history(
 		.all(&state.database)
 		.await?;
 
-	let sender_ids = rows.iter().map(|row| row.sender_id).collect::<Vec<_>>();
-	let senders = User::find()
-		.filter(user::Column::Id.into_expr().eq(PgFunc::any(sender_ids)))
-		.all(&state.database)
-		.await?
-		.into_iter()
-		.map(|user| (user.id, author_uuid(&user)))
-		.collect::<HashMap<_, _>>();
+	let senders = load_authors(
+		&state.database,
+		rows.iter().map(|row| row.sender_id).collect(),
+	)
+	.await?;
+	let replied =
+		load_replied(state, rows.iter().filter_map(|row| row.reply_to_id)).await?;
+	let mut reactions =
+		load_reactions(&state.database, rows.iter().map(|row| row.id).collect()).await?;
+	let live = rows.iter().filter(|row| row.deleted_at.is_none());
+	let mut attachments =
+		load_attachments(&state.database, live.map(|row| row.id).collect()).await?;
+	let mut games = load_games(state, rows.iter().map(|row| row.id).collect()).await?;
+	let matches = load_shared(state, &rows).await?;
 
 	let staff_ids = rows
 		.iter()
@@ -407,6 +581,12 @@ async fn load_history(
 				session_invite,
 				sent_by,
 				sent_by_staff: row.impersonation_id.is_some(),
+				reply_to: row.reply_to_id.and_then(|id| replied.get(&id)).cloned(),
+				reactions: reactions.remove(&row.id).unwrap_or_default(),
+				attachment: attachments.remove(&row.id),
+				game: games.remove(&row.id),
+				r#match: row.paddle_match_id.and_then(|id| matches.get(&id)).cloned(),
+				content_generated: row.content_generated,
 			})
 		})
 		.collect())
@@ -417,7 +597,7 @@ async fn load_history(
 #[allow(clippy::too_many_arguments)]
 async fn deliver(
 	state: &ApiState,
-	group_id: i32,
+	group: &groups::Model,
 	members: &[user::Model],
 	sender: &user::Model,
 	sent_by_id: Option<i32>,
@@ -426,7 +606,15 @@ async fn deliver(
 	impersonation_id: Option<Uuid>,
 	content: &str,
 	idempotency_key: Option<Uuid>,
-) -> Result<group_messages::Model, sea_orm::DbErr> {
+	reply_to: Option<&ReplyTo>,
+	attachment: Option<&MessageAttachment>,
+	game: Option<&StartRequest>,
+	paddle_match_id: Option<Uuid>,
+) -> Result<(group_messages::Model, Option<ChatGame>, Option<SharedMatch>), GroupError> {
+	let group_id = group.id;
+	let generated = attachment.filter(|_| content.is_empty());
+	let content = generated.map_or(content, |attachment| attachment.generated_text());
+	let txn = state.database.begin().await?;
 	let mut message = GroupMessages::insert(group_messages::ActiveModel {
 		group_id: Set(group_id),
 		sender_id: Set(sender.id),
@@ -438,11 +626,28 @@ async fn deliver(
 		deleted_at: Set(None),
 		idempotency_key: Set(idempotency_key),
 		impersonation_id: Set(impersonation_id),
+		reply_to_id: Set(reply_to.map(|reply| reply.id)),
+		content_generated: Set(
+			generated.is_some() || game.is_some() || paddle_match_id.is_some(),
+		),
+		paddle_match_id: Set(paddle_match_id),
 		..Default::default()
 	})
-	.exec_with_returning(&state.database)
+	.exec_with_returning(&txn)
 	.await?;
+	if let Some(attachment) = attachment {
+		attach(&txn, attachment, &message).await?;
+	}
+	if let Some(game) = game {
+		games::create(state, &txn, group, members, &message, game).await?;
+	}
+	txn.commit().await?;
 	message.content = content.to_owned();
+	let game = match game {
+		Some(_) => load_game(state, message.id).await?,
+		None => None,
+	};
+	let shared = load_shared_by(state, &message).await?;
 	push_for_members(
 		state,
 		group_id,
@@ -459,49 +664,54 @@ async fn deliver(
 			session_invite_id: None,
 			session_invite_status: None,
 			sent_by_staff: impersonation_id.is_some(),
+			reply_to: reply_to.cloned(),
+			attachment: attachment.cloned(),
+			game: game.clone(),
+			r#match: shared.clone(),
+			content_generated: message.content_generated,
 		}
 	})
 	.await?;
 
-	Ok(message)
+	Ok((message, game, shared))
 }
 
 #[tracing::instrument(level = "debug", skip(state, body))]
 async fn send(
 	State(state): State<ApiState>,
+	caller: ChatPlayer,
+	TokenStaff(staff): TokenStaff,
+	Path(id): Path<i32>,
+	Json(body): Json<SendMessageRequest>,
+) -> Result<(StatusCode, Json<GroupMessage>), GroupError> {
+	post_message(&state, caller, staff, id, body, None, None).await
+}
+
+pub(super) async fn post_message(
+	state: &ApiState,
 	ChatPlayer {
 		player,
 		actual_id,
 		impersonation,
 	}: ChatPlayer,
-	TokenStaff(staff): TokenStaff,
-	Path(id): Path<i32>,
-	Json(body): Json<SendMessageRequest>,
+	staff: Option<Actor>,
+	id: i32,
+	body: SendMessageRequest,
+	game: Option<&StartRequest>,
+	paddle_match_id: Option<Uuid>,
 ) -> Result<(StatusCode, Json<GroupMessage>), GroupError> {
-	if let Some(staff) = staff {
-		let via = match staff {
-			Actor::Player(_) => Via::Panel,
-			Actor::Token(_) => Via::Api,
-		};
-		admin_audit::note_actor(staff, via);
-		admin_audit::note_gated();
-	}
+	note_staff(staff);
 	let (staff_user, staff_token) = match staff {
 		Some(Actor::Player(id)) => (Some(id), None),
 		Some(Actor::Token(id)) => (None, Some(id)),
 		None => (None, None),
 	};
-	let members = load_members(&state.database, id).await?;
-	if !members.iter().any(|member| member.id == player.id) {
-		return Err(GroupError::NotAMember);
-	}
-	let group = load_group(&state, id).await?;
-	require_dm_still_open(&state, &group, &members, player.id).await?;
-	require_not_blocked_by_members(&state, &group, &members, player.id).await?;
+	let (group, members) = sendable_chat(state, id, player.id).await?;
 
 	let content = body.content.trim();
 	let max = state.settings.get().chat.max_message_length;
-	if content.is_empty() || content.chars().count() > max {
+	let missing = content.is_empty() && body.attachment_id.is_none();
+	if missing || content.chars().count() > max {
 		return Err(GroupError::InvalidContent(max));
 	}
 
@@ -512,6 +722,14 @@ async fn send(
 			.one(&state.database)
 			.await?
 	{
+		let reactions = load_reactions(&state.database, vec![existing.id])
+			.await?
+			.remove(&existing.id)
+			.unwrap_or_default();
+		let attachment = load_attachments(&state.database, vec![existing.id])
+			.await?
+			.remove(&existing.id)
+			.filter(|_| existing.deleted_at.is_none());
 		return Ok((
 			StatusCode::OK,
 			Json(GroupMessage {
@@ -520,7 +738,7 @@ async fn send(
 				content: if existing.deleted_at.is_some() {
 					String::new()
 				} else {
-					open(&state, &existing.content)
+					open(state, &existing.content)
 				},
 				sent_at: existing.sent_at,
 				edited_at: existing.edited_at,
@@ -529,19 +747,34 @@ async fn send(
 				session_invite: None,
 				sent_by: None,
 				sent_by_staff: existing.impersonation_id.is_some(),
+				reply_to: load_reply(state, existing.reply_to_id).await?,
+				reactions,
+				attachment,
+				game: load_game(state, existing.id).await?,
+				r#match: load_shared_by(state, &existing).await?,
+				content_generated: existing.content_generated,
 			}),
 		));
 	}
+
+	if let Some(target) = body.reply_to {
+		load_live_message(state, id, target).await?;
+	}
+	let reply_to = load_reply(state, body.reply_to).await?;
+	let attachment = match body.attachment_id {
+		Some(attachment) => Some(find_sendable(state, attachment, id, player.id).await?),
+		None => None,
+	};
 
 	if state.chat_limit.check(player.id).await.is_some() {
 		return Err(GroupError::TooManyMessages);
 	}
 
-	enforce_special_chat_cooldown(&state, &group, &members, player.id).await?;
+	enforce_special_chat_cooldown(state, &group, &members, player.id).await?;
 
-	let message = deliver(
-		&state,
-		id,
+	let (message, game, shared) = deliver(
+		state,
+		&group,
 		&members,
 		&player,
 		staff_user.or((actual_id != player.id).then_some(actual_id)),
@@ -550,6 +783,10 @@ async fn send(
 		impersonation,
 		content,
 		body.idempotency_key,
+		reply_to.as_ref(),
+		attachment.as_ref(),
+		game,
+		paddle_match_id,
 	)
 	.await?;
 
@@ -566,6 +803,12 @@ async fn send(
 			session_invite: None,
 			sent_by: None,
 			sent_by_staff: impersonation.is_some(),
+			reply_to,
+			reactions: Vec::new(),
+			attachment,
+			game,
+			r#match: shared,
+			content_generated: message.content_generated,
 		}),
 	))
 }
@@ -654,6 +897,7 @@ async fn edit(
 		.await?;
 		let mut active: group_messages::ActiveModel = message.into();
 		active.content = Set(seal(&state, content));
+		active.content_generated = Set(false);
 		active.edited_at = Set(Some(Utc::now().into()));
 		active.update(&txn).await?
 	};
@@ -669,6 +913,15 @@ async fn edit(
 	})
 	.await?;
 
+	let reactions = load_reactions(&state.database, vec![message.id])
+		.await?
+		.remove(&message.id)
+		.unwrap_or_default();
+	let attachment = load_attachments(&state.database, vec![message.id])
+		.await?
+		.remove(&message.id);
+	let game = load_game(&state, message.id).await?;
+	let shared = load_shared_by(&state, &message).await?;
 	Ok(Json(GroupMessage {
 		id: message.id,
 		sender: player.minecraft_uuid,
@@ -680,6 +933,12 @@ async fn edit(
 		session_invite: load_invite_info(&state, session_invite_id).await?,
 		sent_by: None,
 		sent_by_staff: message.impersonation_id.is_some(),
+		reply_to: load_reply(&state, message.reply_to_id).await?,
+		reactions,
+		attachment,
+		game,
+		r#match: shared,
+		content_generated: message.content_generated,
 	}))
 }
 
@@ -735,7 +994,17 @@ pub(crate) async fn mark_deleted(
 	let mut active: group_messages::ActiveModel = message.into();
 	active.deleted_at = Set(Some(Utc::now().into()));
 	active.deleted_by = Set(Some(deleted_by));
-	active.update(&state.database).await?;
+	let txn = state.database.begin().await?;
+	active.update(&txn).await?;
+	GroupMessageReactions::delete_many()
+		.filter(group_message_reactions::Column::MessageId.eq(message_id))
+		.exec(&txn)
+		.await?;
+	ChatGames::delete_many()
+		.filter(chat_games::Column::MessageId.eq(message_id))
+		.exec(&txn)
+		.await?;
+	txn.commit().await?;
 	push_for_group(state, group_id);
 
 	notify_members(state, group_id, exclude, || {
@@ -760,7 +1029,7 @@ pub(in crate::api) fn spawn_deleted_content_sweeper(state: ApiState) {
 	});
 }
 
-async fn blank_deleted_content(state: &ApiState) -> Result<(), DbErr> {
+pub(super) async fn blank_deleted_content(state: &ApiState) -> Result<(), DbErr> {
 	let retention = Duration::seconds(
 		i64::try_from(state.settings.get().chat.deleted_content_retention_secs)
 			.unwrap_or(i64::MAX),
@@ -793,7 +1062,9 @@ async fn blank_deleted_content(state: &ApiState) -> Result<(), DbErr> {
 			"Blanked deleted message content"
 		);
 	}
-	Ok(())
+	attachments::sweep(state, cutoff).await?;
+	calls::prune(state).await?;
+	paddle::prune(state).await
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -801,9 +1072,10 @@ async fn mark_read(
 	State(state): State<ApiState>,
 	ChatPlayer {
 		player,
+		actual_id,
 		impersonation,
-		..
 	}: ChatPlayer,
+	access: TokenAccess,
 	Path((id, message_id)): Path<(i32, i64)>,
 ) -> Result<StatusCode, GroupError> {
 	require_membership(&state, id, player.id).await?;
@@ -835,7 +1107,8 @@ async fn mark_read(
 		return Ok(StatusCode::NO_CONTENT);
 	};
 
-	mark_read_up_to(&state, id, &player, message_id).await?;
+	let staff_view = access == TokenAccess::SpecialChat || actual_id != player.id;
+	mark_read_up_to(&state, id, &player, message_id, staff_view).await?;
 
 	Ok(StatusCode::NO_CONTENT)
 }

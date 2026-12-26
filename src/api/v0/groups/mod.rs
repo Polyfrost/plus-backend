@@ -1,11 +1,21 @@
+pub(crate) mod attachments;
+pub(crate) mod calls;
 mod create;
+pub(crate) mod games;
+mod media;
 mod members;
 pub(crate) mod messages;
 mod mute;
+pub(crate) mod paddle;
+mod reactions;
+mod receipts;
+#[cfg(test)]
+mod tests;
 pub(crate) mod unread;
 
 pub(crate) use create::get_or_create_dm_group;
 pub(crate) use members::hand_over;
+pub(crate) use receipts::announce_typing;
 
 use std::{collections::HashMap, time::Duration};
 
@@ -37,6 +47,10 @@ use crate::api::{
 	text_filter,
 	v0::{
 		account::{AuthenticatedPlayer, TokenAccess},
+		groups::{
+			attachments::AttachmentError, calls::CallError, games::GameError,
+			paddle::PaddleError,
+		},
 		websocket::{send_to_owner, structs::ClientBoundPacket},
 	},
 };
@@ -284,12 +298,36 @@ pub enum GroupError {
 	OwnerUnavailable,
 	#[error("You're changing this too quickly. Try again in a moment.")]
 	TooManyChanges,
+	#[error("You can't react with that emoji")]
+	ReactionNotAllowed,
+	#[error("You can't add more reactions to this message.")]
+	TooManyReactions,
+	#[error(transparent)]
+	Attachment(#[from] AttachmentError),
+	#[error(transparent)]
+	Game(#[from] GameError),
+	#[error(transparent)]
+	Call(#[from] CallError),
+	#[error(transparent)]
+	Paddle(#[from] PaddleError),
 	#[error("Unable to query database: {0}")]
 	Database(#[from] sea_orm::error::DbErr),
 }
 
 impl IntoResponse for GroupError {
 	fn into_response(self) -> axum::response::Response {
+		if let Self::Attachment(error) = self {
+			return error.into_response();
+		}
+		if let Self::Game(error) = self {
+			return error.into_response();
+		}
+		if let Self::Call(error) = self {
+			return error.into_response();
+		}
+		if let Self::Paddle(error) = self {
+			return error.into_response();
+		}
 		if let Self::EditWindowClosed(minutes) = self {
 			let body = serde_json::json!({
 				"error": "edit_window_closed",
@@ -312,6 +350,7 @@ impl IntoResponse for GroupError {
 			Self::NoLongerFriends => Some("not_friends"),
 			Self::AccountUnavailable | Self::OwnerUnavailable => Some("account_unavailable"),
 			Self::TargetNotMember => Some("not_member"),
+			Self::TooManyReactions => Some("too_many_reactions"),
 			_ => None,
 		};
 		if let Some(code) = code {
@@ -337,10 +376,12 @@ impl IntoResponse for GroupError {
 				| Self::AlreadyMember
 				| Self::NotSpecialChatGroup
 				| Self::NotSpecialChatAccount
+				| Self::TooManyReactions
 				| Self::EditWindowClosed(_) => StatusCode::CONFLICT,
-				Self::InvalidContent(_) | Self::InvalidName | Self::NameNotAllowed => {
-					StatusCode::BAD_REQUEST
-				}
+				Self::InvalidContent(_)
+				| Self::InvalidName
+				| Self::NameNotAllowed
+				| Self::ReactionNotAllowed => StatusCode::BAD_REQUEST,
 				Self::NotAMember
 				| Self::NotOwner
 				| Self::MessageForbidden
@@ -348,7 +389,13 @@ impl IntoResponse for GroupError {
 				Self::RateLimited | Self::TooManyMessages | Self::TooManyChanges => {
 					StatusCode::TOO_MANY_REQUESTS
 				}
-				Self::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
+				Self::Attachment(_)
+				| Self::Game(_)
+				| Self::Call(_)
+				| Self::Paddle(_)
+				| Self::Database(_) => {
+					StatusCode::INTERNAL_SERVER_ERROR
+				}
 			},
 			self,
 		)
@@ -412,6 +459,7 @@ pub(crate) async fn announce_member_left(
 	removed_by: Option<Uuid>,
 	was_owner: bool,
 ) -> Result<(), sea_orm::DbErr> {
+	calls::left_chat(state, group_id, player).await?;
 	let packet = || ClientBoundPacket::GroupMemberLeft {
 		group_id,
 		player,
@@ -623,7 +671,9 @@ pub(super) async fn special_chat_cooldown_until(
 
 pub(crate) fn v1_router() -> ApiRouter<ApiState> {
 	ApiRouter::new()
+		.merge(attachments::v1_router())
 		.merge(create::v1_router())
+		.merge(games::v1_router())
 		.merge(members::v1_router())
 		.merge(messages::v1_router())
 		.merge(mute::v1_router())
@@ -636,6 +686,7 @@ pub(super) async fn setup_router() -> ApiRouter<ApiState> {
 		ApiRouter::new()
 			.merge(create::router())
 			.merge(members::router())
-			.merge(messages::router()),
+			.merge(messages::router())
+			.merge(reactions::router()),
 	)
 }

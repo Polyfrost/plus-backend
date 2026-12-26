@@ -26,8 +26,8 @@ pub(in crate::api) use self::{
 	ping::{Ping, PingReply, PingRequest, clear_ping, reply_to_ping, send_ping},
 	play::{cancel_play_together, respond_to_play_together, start_play_together},
 	roster::{
-		apply_member_state, on_player_offline, on_player_online, refresh_party,
-		spawn_offline_sweep, voice_connection_closed,
+		apply_member_state, leave_voice_room, on_player_offline, on_player_online,
+		refresh_party, spawn_offline_sweep, voice_connection_closed,
 	},
 	voice::spawn_puid_verification,
 };

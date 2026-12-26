@@ -70,6 +70,7 @@ use crate::{
 			account::links::{self, DiscordOAuth},
 			bonuses::{self, BonusCatalog},
 			cosmetics::{CachedAssetInfo, Catalog, spawn_catalog_notifier},
+			groups::{calls::CallRuntime, paddle::PaddleRuntime},
 			oidc::{self, AuthorizationCode, OidcSigningKey},
 			players::seen::SeenPlayers,
 			websocket::sessions_closed,
@@ -108,6 +109,16 @@ const ASSET_REQUESTS_PER_WINDOW: u32 = 6000;
 /// The window one player's chat messages are counted over.
 const CHAT_WINDOW: Duration = Duration::from_secs(10);
 const CHAT_MESSAGES_PER_WINDOW: u32 = 10;
+const REACTIONS_PER_WINDOW: u32 = 20;
+const TYPING_PER_WINDOW: u32 = 10;
+const ATTACHMENT_WINDOW: Duration = Duration::from_secs(60);
+const ATTACHMENTS_PER_WINDOW: u32 = 10;
+const GAME_WINDOW: Duration = Duration::from_secs(60);
+const GAMES_PER_WINDOW: u32 = 10;
+const GAME_MOVES_PER_WINDOW: u32 = 30;
+const CALL_WINDOW: Duration = Duration::from_secs(60);
+const CALLS_PER_WINDOW: u32 = 6;
+const PADDLE_CHALLENGES_PER_WINDOW: u32 = 6;
 
 const STATUS_WINDOW: Duration = Duration::from_secs(10);
 const STATUS_CHANGES_PER_WINDOW: u32 = 5;
@@ -152,6 +163,8 @@ const COLOR_WINDOW: Duration = Duration::from_secs(10);
 const COLOR_CHANGES_PER_WINDOW: u32 = 10;
 const PET_PREFERENCE_WINDOW: Duration = Duration::from_secs(10);
 const PET_PREFERENCE_CHANGES_PER_WINDOW: u32 = 10;
+const PHONE_WINDOW: Duration = Duration::from_secs(10);
+const PHONES_PER_WINDOW: u32 = 5;
 const BONUS_PREVIEW_WINDOW: Duration = Duration::from_secs(60);
 const BONUS_PREVIEWS_PER_WINDOW: u32 = 30;
 const COLOR_SLOT_SCANS: u64 = 10_000;
@@ -203,6 +216,15 @@ pub(super) struct ApiStateInner {
 	pub(super) request_limits: RequestLimits,
 	pub(super) api_tokens: ApiTokens,
 	pub(super) chat_limit: RateLimiter<i32>,
+	pub(super) reaction_limit: RateLimiter<i32>,
+	pub(super) typing_limit: RateLimiter<i32>,
+	pub(super) attachment_limit: RateLimiter<i32>,
+	pub(super) game_start_limit: RateLimiter<i32>,
+	pub(super) game_move_limit: RateLimiter<i32>,
+	pub(super) call_start_limit: RateLimiter<i32>,
+	pub(super) calls: CallRuntime,
+	pub(super) paddle_start_limit: RateLimiter<i32>,
+	pub(super) paddle: PaddleRuntime,
 	pub(super) status_limit: RateLimiter<i32>,
 	pub(super) oidc_issuer: String,
 	pub(super) oidc_signing_key: Arc<OidcSigningKey>,
@@ -237,6 +259,7 @@ pub(super) struct ApiStateInner {
 	pub(super) catalog_updates: Debouncer,
 	pub(super) color_limit: RateLimiter<i32>,
 	pub(super) pet_preference_limit: RateLimiter<i32>,
+	pub(super) phone_limit: RateLimiter<i32>,
 	pub(super) bonus_catalog: BonusCatalog,
 	pub(super) bonus_preview_limit: RateLimiter<i32>,
 	pub(super) color_slot_scans: Cache<i32, Vec<String>>,
@@ -359,6 +382,39 @@ impl ApiState {
 			},
 			api_tokens: ApiTokens::new(database.clone(), &lockouts),
 			chat_limit: lockouts.limiter("chat", CHAT_MESSAGES_PER_WINDOW, CHAT_WINDOW),
+			reaction_limit: lockouts.limiter(
+				"reactions",
+				REACTIONS_PER_WINDOW,
+				CHAT_WINDOW,
+			),
+			typing_limit: lockouts.limiter("typing", TYPING_PER_WINDOW, CHAT_WINDOW),
+			attachment_limit: lockouts.limiter(
+				"attachments",
+				ATTACHMENTS_PER_WINDOW,
+				ATTACHMENT_WINDOW,
+			),
+			game_start_limit: lockouts.limiter(
+				"game_starts",
+				GAMES_PER_WINDOW,
+				GAME_WINDOW,
+			),
+			game_move_limit: lockouts.limiter(
+				"game_moves",
+				GAME_MOVES_PER_WINDOW,
+				GAME_WINDOW,
+			),
+			call_start_limit: lockouts.limiter(
+				"call_starts",
+				CALLS_PER_WINDOW,
+				CALL_WINDOW,
+			),
+			calls: CallRuntime::default(),
+			paddle_start_limit: lockouts.limiter(
+				"paddle_starts",
+				PADDLE_CHALLENGES_PER_WINDOW,
+				CALL_WINDOW,
+			),
+			paddle: PaddleRuntime::default(),
 			status_limit: lockouts.limiter(
 				"status",
 				STATUS_CHANGES_PER_WINDOW,
@@ -469,6 +525,7 @@ impl ApiState {
 				PET_PREFERENCE_CHANGES_PER_WINDOW,
 				PET_PREFERENCE_WINDOW,
 			),
+			phone_limit: lockouts.limiter("phones", PHONES_PER_WINDOW, PHONE_WINDOW),
 			bonus_catalog,
 			bonus_preview_limit: lockouts.limiter(
 				"bonus_previews",
@@ -666,7 +723,8 @@ fn open_file_limit(limits: &str) -> Option<usize> {
 
 fn build_http_client() -> Client {
 	ClientBuilder::new()
-		.https_only(true)
+		// The tests answer in place of Epic.
+		.https_only(cfg!(not(test)))
 		.timeout(HTTP_TIMEOUT)
 		.pool_max_idle_per_host(HTTP_IDLE_PER_HOST)
 		.user_agent(USER_AGENT)

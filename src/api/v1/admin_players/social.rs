@@ -34,7 +34,10 @@ use crate::{
 		ApiState,
 		permissions::Require,
 		v0::{
-			groups::{announce_member_left, is_special},
+			groups::{
+				announce_member_left, calls::end_dm_call, is_special,
+				paddle::friendship_ended,
+			},
 			social::presence::forget_friends,
 			websocket::{send_to_owner, structs::ClientBoundPacket},
 		},
@@ -423,6 +426,8 @@ pub(super) async fn unfriend(
 		return Err(AdminPlayerError::Missing("They are not friends"));
 	}
 	forget_friends(&state, &[player.minecraft_uuid, other.minecraft_uuid]);
+	end_dm_call(&state, player.id, other.id).await?;
+	friendship_ended(&state, player.id, other.id).await?;
 	for (to, gone) in [(&player, &other), (&other, &player)] {
 		send_to_owner(&state, to.minecraft_uuid, || ClientBoundPacket::FriendRemoved {
 			player: gone.minecraft_uuid,

@@ -254,6 +254,11 @@ async fn status(
 				session_invite_id: None,
 				session_invite_status: None,
 				sent_by_staff: false,
+				reply_to: None,
+				attachment: None,
+				game: None,
+				r#match: None,
+				content_generated: false,
 			}
 		})
 		.await;

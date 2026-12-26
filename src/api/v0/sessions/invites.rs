@@ -79,6 +79,11 @@ async fn post_invite_message(
 		session_invite_id: Some(invite_id),
 		session_invite_status: Some(SessionInviteStatus::Pending),
 		sent_by_staff: impersonation.is_some(),
+		reply_to: None,
+		attachment: None,
+		game: None,
+		r#match: None,
+		content_generated: false,
 	};
 	send_to_owner(state, recipient.minecraft_uuid, packet).await;
 	if impersonation.is_some() {

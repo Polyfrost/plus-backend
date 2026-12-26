@@ -1456,6 +1456,112 @@ pub enum FriendRequestsFrom {
 	serde :: Serialize,
 	Hash,
 )]
+#[sea_orm(
+	rs_type = "String",
+	db_type = "Enum",
+	enum_name = "message_attachment_kind"
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageAttachmentKind {
+	#[sea_orm(string_value = "photo")]
+	Photo,
+	#[sea_orm(string_value = "voice")]
+	Voice,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "call_member_state")]
+#[serde(rename_all = "snake_case")]
+pub enum CallMemberState {
+	#[sea_orm(string_value = "ringing")]
+	Ringing,
+	#[sea_orm(string_value = "joined")]
+	Joined,
+	#[sea_orm(string_value = "declined")]
+	Declined,
+	#[sea_orm(string_value = "missed")]
+	Missed,
+	#[sea_orm(string_value = "left")]
+	Left,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "paddle_match_status")]
+#[serde(rename_all = "snake_case")]
+pub enum PaddleMatchStatus {
+	#[sea_orm(string_value = "waiting")]
+	Waiting,
+	#[sea_orm(string_value = "playing")]
+	Playing,
+	#[sea_orm(string_value = "finished")]
+	Finished,
+	#[sea_orm(string_value = "declined")]
+	Declined,
+	#[sea_orm(string_value = "expired")]
+	Expired,
+	#[sea_orm(string_value = "void")]
+	Void,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
+#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "chat_game_status")]
+#[serde(rename_all = "snake_case")]
+pub enum ChatGameStatus {
+	#[sea_orm(string_value = "open")]
+	Open,
+	#[sea_orm(string_value = "active")]
+	Active,
+	#[sea_orm(string_value = "finished")]
+	Finished,
+	#[sea_orm(string_value = "expired")]
+	Expired,
+}
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	EnumIter,
+	DeriveActiveEnum,
+	schemars :: JsonSchema,
+	serde :: Deserialize,
+	serde :: Serialize,
+	Hash,
+)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "message_deleted_by")]
 #[serde(rename_all = "snake_case")]
 pub enum MessageDeletedBy {

@@ -21,6 +21,13 @@ use crate::api::{
 	},
 	v0::bonuses::BonusRef,
 	v0::cosmetics::EmoteInfo,
+	v0::groups::{
+		attachments::MessageAttachment,
+		calls::Call,
+		games::ChatGame,
+		messages::ReplyTo,
+		paddle::{PaddleMatch, SharedMatch},
+	},
 	v0::social::SocialSettingsView,
 	v0::websocket::colors::SlotColors,
 	v1::{
@@ -262,6 +269,16 @@ pub enum ServerBoundPacket {
 	SetPetPreferences {
 		interactions: PetPlayChoice,
 	},
+	/// Tells the chat's other members the player is typing. Send it again every few
+	/// seconds while they type. Ignored where they can't send messages.
+	SetTyping {
+		group_id: i32,
+	},
+	/// Whether the player holds their phone, for the players around them. Forgotten when they
+	/// disconnect.
+	SetPhoneOut {
+		out: bool,
+	},
 	PlayEmote {
 		emote_id: i32,
 		#[serde(default)]
@@ -494,6 +511,9 @@ pub enum ClientBoundPacket {
 		pet_interactions_off: Vec<Uuid>,
 		#[serde(default)]
 		pet_interactions_friends: HashMap<Uuid, Vec<Uuid>>,
+		/// Who holds their phone. `PlayerPhone` tells about changes.
+		#[serde(default)]
+		phones_out: Vec<Uuid>,
 		users: Vec<Uuid>,
 		/// The subset of subscribed players to render a "uses PolyPlus" indicator for:
 		/// those running PolyPlus in game, plus those appearing offline whether connected or not.
@@ -518,6 +538,12 @@ pub enum ClientBoundPacket {
 		player: Uuid,
 		slot: BodySlot,
 		cosmetic_id: Option<i32>,
+	},
+	/// A subscribed player took out their phone or put it away. Only connections with the
+	/// `phone` feature get it.
+	PlayerPhone {
+		player: Uuid,
+		out: bool,
 	},
 	PlayerParticleColorChanged {
 		player: Uuid,
@@ -677,6 +703,17 @@ pub enum ClientBoundPacket {
 		session_invite_status: Option<SessionInviteStatus>,
 		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 		sent_by_staff: bool,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		reply_to: Option<ReplyTo>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		attachment: Option<MessageAttachment>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		game: Option<ChatGame>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		r#match: Option<SharedMatch>,
+		/// The text only stands in for `attachment`, `game` or `match`.
+		#[serde(skip_serializing_if = "std::ops::Not::not")]
+		content_generated: bool,
 	},
 	GroupMessageEdited {
 		group_id: i32,
@@ -692,6 +729,57 @@ pub enum ClientBoundPacket {
 	GroupRenamed {
 		group_id: i32,
 		name: String,
+	},
+	/// Someone added or took back a reaction. `count` is how many have that emoji now.
+	GroupReactionChanged {
+		group_id: i32,
+		message_id: i64,
+		player: Uuid,
+		emoji: String,
+		reacted: bool,
+		count: u64,
+	},
+	/// Someone joined, played a turn in, or ended the game on this message. `actor` is who.
+	/// When two arrive out of order, the one with the older `game.updated_at` is stale.
+	GroupGameUpdated {
+		group_id: i32,
+		message_id: i64,
+		game: ChatGame,
+		actor: Uuid,
+	},
+	/// Someone is calling this player. Ring until a `CallUpdated` says they aren't
+	/// `ringing` anymore, or 30 seconds after `call.created_at`. Only connections with the
+	/// `calls` feature get call packets.
+	CallRinging {
+		call: Call,
+	},
+	/// Anything in the call changed, also when it ended. Goes to every device of everyone who
+	/// is in it, was asked to join or just left. Never rings.
+	CallUpdated {
+		call: Call,
+	},
+	/// A friend challenges this player to a Paddle match, until a `PaddleMatchUpdated` says it
+	/// isn't `waiting` anymore, or 60 seconds after `match.created_at`. Only connections with
+	/// the `paddle` feature get match packets.
+	PaddleChallenge {
+		r#match: PaddleMatch,
+	},
+	/// Anything in the match changed, also when it ended. Goes to every device of its players
+	/// and viewers, and of who just stopped being one.
+	PaddleMatchUpdated {
+		r#match: PaddleMatch,
+	},
+	/// Another member is typing. Drop it after 5 seconds unless it's sent again.
+	GroupTyping {
+		group_id: i32,
+		player: Uuid,
+	},
+	/// Another member has read up to `message_id`.
+	GroupReadChanged {
+		group_id: i32,
+		player: Uuid,
+		message_id: i64,
+		read_at: DateTime<FixedOffset>,
 	},
 	GroupUnreadChanged {
 		group_id: i32,
@@ -951,6 +1039,7 @@ mod tests {
 			bonuses: HashMap::new(),
 			pet_interactions_off: Vec::new(),
 			pet_interactions_friends: HashMap::new(),
+			phones_out: Vec::new(),
 			users: Vec::new(),
 			badges: Vec::new(),
 			role_badges: HashMap::new(),
@@ -1246,6 +1335,9 @@ mod tests {
 		assert!(matches!(cancel, P::SharedEmoteCancel { request_id } if request_id == nil));
 		assert!(matches!(parse(r#"{"type":"SharedEmoteStop"}"#), P::SharedEmoteStop));
 
+		assert!(matches!(parse(r#"{"type":"SetTyping","group_id":7}"#), P::SetTyping { group_id: 7 }));
+		assert!(matches!(parse(r#"{"type":"SetPhoneOut","out":true}"#), P::SetPhoneOut { out: true }));
+
 		for (raw, expected) in [
 			("false", PetPlay::Off),
 			("true", PetPlay::Everyone),
@@ -1400,6 +1492,36 @@ mod tests {
 			(
 				ClientBoundPacket::SharedEmoteResolved { request_id: id, result: SharedEmoteResult::Declined },
 				json!({ "type": "SharedEmoteResolved", "request_id": id_s, "result": "declined" }),
+			),
+			(
+				ClientBoundPacket::GroupTyping { group_id: 7, player: a },
+				json!({ "type": "GroupTyping", "group_id": 7, "player": a_s }),
+			),
+			(
+				ClientBoundPacket::GroupReadChanged {
+					group_id: 7,
+					player: a,
+					message_id: 9,
+					read_at: DateTime::UNIX_EPOCH.fixed_offset(),
+				},
+				json!({
+					"type": "GroupReadChanged", "group_id": 7, "player": a_s, "message_id": 9,
+					"read_at": "1970-01-01T00:00:00Z"
+				}),
+			),
+			(
+				ClientBoundPacket::GroupReactionChanged {
+					group_id: 7,
+					message_id: 9,
+					player: a,
+					emoji: "👍".to_owned(),
+					reacted: true,
+					count: 2,
+				},
+				json!({
+					"type": "GroupReactionChanged", "group_id": 7, "message_id": 9, "player": a_s,
+					"emoji": "👍", "reacted": true, "count": 2
+				}),
 			),
 		] {
 			assert_eq!(serde_json::to_value(packet).expect("packet should serialize"), expected);

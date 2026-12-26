@@ -37,6 +37,43 @@ pub(crate) enum CipherError {
 	Corrupt
 }
 
+/// Seals a file under a key of its own. The key needs sealing by [`MessageCipher`], so changing
+/// the message key never means writing every file again.
+pub(crate) fn seal_file(plain: &[u8]) -> (String, Vec<u8>) {
+	let key = Aes256Gcm::generate_key(&mut OsRng);
+	(STANDARD.encode(key), seal_bytes(&Aes256Gcm::new(&key), plain))
+}
+
+pub(crate) fn open_file(key: &str, sealed: &[u8]) -> Result<Vec<u8>, CipherError> {
+	let key = STANDARD
+		.decode(key)
+		.ok()
+		.filter(|key| key.len() == 32)
+		.ok_or(CipherError::Corrupt)?;
+	open_bytes(&Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key)), sealed)
+}
+
+fn seal_bytes(cipher: &Aes256Gcm, plain: &[u8]) -> Vec<u8> {
+	let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+	let sealed = cipher
+		.encrypt(&nonce, plain)
+		.expect("AES-GCM sealing only fails past 64 GiB");
+	let mut bytes = Vec::with_capacity(NONCE_LEN + sealed.len());
+	bytes.extend_from_slice(&nonce);
+	bytes.extend_from_slice(&sealed);
+	bytes
+}
+
+fn open_bytes(cipher: &Aes256Gcm, bytes: &[u8]) -> Result<Vec<u8>, CipherError> {
+	if bytes.len() <= NONCE_LEN {
+		return Err(CipherError::Corrupt);
+	}
+	let (nonce, sealed) = bytes.split_at(NONCE_LEN);
+	cipher
+		.decrypt(Nonce::from_slice(nonce), sealed)
+		.map_err(|_| CipherError::Corrupt)
+}
+
 #[derive(Clone)]
 pub(crate) struct MessageCipher {
 	keys: HashMap<String, Aes256Gcm>,
@@ -103,14 +140,7 @@ impl MessageCipher {
 	pub(crate) fn current_key_id(&self) -> &str { &self.current }
 
 	pub(crate) fn encrypt(&self, plain: &str) -> String {
-		let cipher = &self.keys[&self.current];
-		let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-		let sealed = cipher
-			.encrypt(&nonce, plain.as_bytes())
-			.expect("AES-GCM sealing only fails past 64 GiB");
-		let mut bytes = Vec::with_capacity(NONCE_LEN + sealed.len());
-		bytes.extend_from_slice(&nonce);
-		bytes.extend_from_slice(&sealed);
+		let bytes = seal_bytes(&self.keys[&self.current], plain.as_bytes());
 		format!("{PREFIX}{}:{}", self.current, STANDARD.encode(bytes))
 	}
 
@@ -124,14 +154,7 @@ impl MessageCipher {
 			.get(id)
 			.ok_or_else(|| CipherError::UnknownKey(id.to_owned()))?;
 		let bytes = STANDARD.decode(body).map_err(|_| CipherError::Corrupt)?;
-		if bytes.len() <= NONCE_LEN {
-			return Err(CipherError::Corrupt);
-		}
-		let (nonce, sealed) = bytes.split_at(NONCE_LEN);
-		let plain = cipher
-			.decrypt(Nonce::from_slice(nonce), sealed)
-			.map_err(|_| CipherError::Corrupt)?;
-		String::from_utf8(plain).map_err(|_| CipherError::Corrupt)
+		String::from_utf8(open_bytes(cipher, &bytes)?).map_err(|_| CipherError::Corrupt)
 	}
 
 	pub(crate) fn encrypt_opt(&self, plain: Option<&str>) -> Option<String> {
@@ -176,7 +199,7 @@ impl MessageCipher {
 mod tests {
 	use serde_json::json;
 
-	use super::{CipherError, MessageCipher};
+	use super::{CipherError, MessageCipher, open_file, seal_file};
 
 	const KEY_A: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 	const KEY_B: &str = "HxweHRwbGhkYFxYVFBMSERAPDg0MCwoJCAcGBQQDAgE=";
@@ -251,6 +274,22 @@ mod tests {
 			cipher.decrypt(&unknown),
 			Err(CipherError::UnknownKey(_))
 		));
+	}
+
+	#[test]
+	fn files_open_only_with_their_own_key() {
+		let (key, sealed) = seal_file(b"a photo");
+		assert!(!sealed.windows(5).any(|window| window == b"photo"));
+		assert_eq!(open_file(&key, &sealed).expect("opens"), b"a photo");
+		let (other, _) = seal_file(b"a photo");
+		for (key, sealed) in [
+			(&other, &sealed[..]),
+			(&key, &sealed[1..]),
+			(&key, b""),
+			(&String::new(), &sealed)
+		] {
+			assert!(matches!(open_file(key, sealed), Err(CipherError::Corrupt)));
+		}
 	}
 
 	#[test]

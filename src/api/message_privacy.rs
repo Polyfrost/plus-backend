@@ -34,6 +34,14 @@ pub(crate) const COLUMNS: &[EncryptedColumn] = &[
 		"edits",
 		ColumnKind::JsonEachFields(&["content"]),
 	),
+	column(
+		"group_message_attachments",
+		IdType::Uuid,
+		"file_key",
+		ColumnKind::Text,
+	),
+	column("chat_games", IdType::Uuid, "state", ColumnKind::Text),
+	column("chat_games", IdType::Uuid, "preview", ColumnKind::Text),
 ];
 
 pub(crate) fn storage_allowed(args: &ServeArgs) -> bool {

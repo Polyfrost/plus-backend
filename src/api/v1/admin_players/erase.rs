@@ -5,12 +5,13 @@ use axum::{
 	http::StatusCode,
 };
 use entities::{
-	blocks, cosmetic_ownership_event, daily_login, daily_playtime, discount_redemption,
+	blocks, call_members, calls, chat_games, cosmetic_ownership_event, daily_login, daily_playtime, discount_redemption,
 	deletion_request, dm_delegates, event_claim, event_roll, friend_referral, friend_settings,
 	game_sessions, gift_code_attempt, gift_code_group_claim, gift_code_redemption,
-	group_members, group_message_reads, groups, linked_account, monthly_active_login,
+	group_members, group_message_attachments, group_message_reactions, group_message_reads, groups, linked_account,
+	monthly_active_login,
 	oauth_grants, oauth_requests, oneclient_share_collaborator, oneclient_sync_garbage,
-	oneclient_sync_record, oneclient_sync_upload, ownership_grant, parties, party_invites,
+	oneclient_sync_record, oneclient_sync_upload, ownership_grant, paddle_matches, paddle_ratings, parties, party_invites,
 	party_members, perf_player_day, perf_profile, perf_report, play_session,
 	player_address, player_bias, player_client_daily, player_client_info, player_device, player_cosmetic_colors, player_cosmetic_height,
 	player_custom_status,
@@ -27,7 +28,7 @@ use std::time::Duration;
 use chrono::Utc;
 use schemars::JsonSchema;
 use sea_orm::{
-	ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
+	ActiveEnum, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr,
 	EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
 	TransactionTrait,
 	sea_query::{Expr, IntoCondition},
@@ -47,6 +48,7 @@ use crate::{
 		},
 		v0::{
 			account::deletion_request::ERASE_AFTER,
+			groups::{calls::leave_calls, paddle::leave_matches},
 			social::presence::{forget_friends, load_friends},
 		},
 	},
@@ -84,7 +86,7 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"`ADMINISTRATOR` only, and only from a dashboard session. Permanently deletes \
 			 the player's personal data: social graph, profile, custom status, encounters, \
-			 last seen, friend and social settings, group and party memberships, cosmetics, outfits, skins, linked accounts, OAuth grants, play time, client, geo and performance data, \
+			 last seen, friend and social settings, group and party memberships, message reactions, photos and voice messages, chat games, call history, cosmetics, outfits, skins, linked accounts, OAuth grants, play time, client, geo and performance data, \
 			 OneClient sync records and their stored files, and all support data. Orders, \
 			 order lines, gift code redemptions and subscriptions are kept for accounting, \
 			 pointing at an anonymous row with a new random UUID and no name; billing \
@@ -140,6 +142,8 @@ pub(super) async fn erase_player(
 		return Err(AdminPlayerError::Conflict(RENEWING));
 	}
 
+	leave_calls(state, player.id).await?;
+	leave_matches(state, player.id).await?;
 	let txn = db.begin().await?;
 	if let Some(id) = request {
 		let pending = DeletionRequest::find_by_id(id)
@@ -175,6 +179,11 @@ pub(super) async fn erase_player(
 		.filter(groups::Column::OwnerId.eq(player.id))
 		.exec(&txn)
 		.await?;
+	Calls::update_many()
+		.col_expr(calls::Column::StarterId, Expr::value(Option::<i32>::None))
+		.filter(calls::Column::StarterId.eq(player.id))
+		.exec(&txn)
+		.await?;
 	OneclientSyncUpload::update_many()
 		.col_expr(oneclient_sync_upload::Column::UploaderId, Expr::value(Option::<i32>::None))
 		.filter(oneclient_sync_upload::Column::UploaderId.eq(player.id))
@@ -183,7 +192,7 @@ pub(super) async fn erase_player(
 
 	let now = Utc::now().fixed_offset();
 	DeletionRequest::update_many()
-		.col_expr(deletion_request::Column::Status, Expr::value(DeletionRequestStatus::Completed))
+		.col_expr(deletion_request::Column::Status, DeletionRequestStatus::Completed.as_enum())
 		.col_expr(deletion_request::Column::ResolvedAt, Expr::value(now))
 		.filter(deletion_request::Column::UserId.eq(player.id))
 		.filter(deletion_request::Column::Status.eq(DeletionRequestStatus::Pending))
@@ -350,6 +359,22 @@ async fn queue_files(txn: &DatabaseTransaction, player_id: i32) -> Result<(), Db
 }
 
 async fn delete_rows(txn: &DatabaseTransaction, id: i32) -> Result<(), DbErr> {
+	purge::<GroupMessageReactions>(txn, group_message_reactions::Column::UserId.eq(id)).await?;
+	// Cut loose, so nobody can open them and the attachment sweeper deletes the files.
+	GroupMessageAttachments::update_many()
+		.set(group_message_attachments::ActiveModel {
+			uploader_id: Set(None),
+			group_id: Set(None),
+			message_id: Set(None),
+			..Default::default()
+		})
+		.filter(group_message_attachments::Column::UploaderId.eq(id))
+		.exec(txn)
+		.await?;
+	purge::<CallMembers>(txn, call_members::Column::PlayerId.eq(id)).await?;
+	purge::<ChatGames>(txn, either(chat_games::Column::StarterId, chat_games::Column::OpponentId, id)).await?;
+	purge::<PaddleMatches>(txn, either(paddle_matches::Column::ChallengerId, paddle_matches::Column::OpponentId, id)).await?;
+	purge::<PaddleRatings>(txn, paddle_ratings::Column::PlayerId.eq(id)).await?;
 	purge::<GroupMessageReads>(txn, group_message_reads::Column::UserId.eq(id)).await?;
 	// DMs and Special Chats keep the placeholder as a member, so the other side's
 	// conversation still has someone in it.
@@ -479,6 +504,15 @@ mod tests {
 		// Deleted.
 		("blocks", "BlockerId"),
 		("blocks", "BlockedId"),
+		("call_members", "PlayerId"),
+		("chat_games", "NextPlayerId"),
+		("chat_games", "OpponentId"),
+		("chat_games", "StarterId"),
+		("chat_games", "WinnerId"),
+		("paddle_matches", "ChallengerId"),
+		("paddle_matches", "OpponentId"),
+		("paddle_matches", "WinnerId"),
+		("paddle_ratings", "PlayerId"),
 		("cosmetic_ownership_event", "PlayerId"),
 		("daily_login", "PlayerId"),
 		("daily_playtime", "PlayerId"),
@@ -495,6 +529,8 @@ mod tests {
 		("gift_code_attempt", "UserId"),
 		("gift_code_group_claim", "UserId"),
 		("group_members", "UserId"),
+		("group_message_attachments", "UploaderId"),
+		("group_message_reactions", "UserId"),
 		("group_message_reads", "UserId"),
 		("linked_account", "UserId"),
 		("monthly_active_login", "PlayerId"),
@@ -567,6 +603,7 @@ mod tests {
 		("gift_code_redemption", "UserId"),
 		("subscription", "PlayerId"),
 		// Cleared.
+		("calls", "StarterId"),
 		("groups", "OwnerId"),
 		// Staff attribution, left on the tombstone.
 		("admin_audit_events", "ActorUserId"),

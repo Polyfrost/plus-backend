@@ -17,6 +17,8 @@ pub(crate) use endpoint::{
 	sessions_closed, send_to_impersonations, send_to_other_connections, send_to_owner, send_to_owner_connections, send_to_owners_with, send_to_realtime_owner, change_allowed_slots, unequip_revoked,
 	under_slot_rules,
 };
+#[cfg(test)]
+pub(crate) use endpoint::{handle_packet, unregister_connection};
 pub(crate) use shared_emote::SharedEmoteRequests;
 
 pub(super) async fn setup_router() -> ApiRouter<ApiState> {

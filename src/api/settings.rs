@@ -158,6 +158,14 @@ pub(crate) struct Chat {
 	pub(crate) special_chat_cooldown_secs: u64,
 	pub(crate) edit_window_secs: u64,
 	pub(crate) deleted_content_retention_secs: u64,
+	/// Whether players can send and open photos and voice messages.
+	pub(crate) attachments_enabled: bool,
+	/// Whether players can start and join calls.
+	pub(crate) calls_enabled: bool,
+	/// Whether players can start and watch Paddle matches. Also needs EOS credentials.
+	pub(crate) paddle_enabled: bool,
+	/// Bytes of attachments one player may upload in 24 hours.
+	pub(crate) max_daily_attachment_bytes: i64,
 }
 
 impl Default for Chat {
@@ -167,6 +175,10 @@ impl Default for Chat {
 			special_chat_cooldown_secs: 3 * DAY_SECS,
 			edit_window_secs: 15 * 60,
 			deleted_content_retention_secs: 30 * DAY_SECS,
+			attachments_enabled: false,
+			calls_enabled: false,
+			paddle_enabled: false,
+			max_daily_attachment_bytes: 50 * 1024 * 1024,
 		}
 	}
 }
@@ -327,6 +339,10 @@ impl Settings {
 			(
 				self.chat.max_message_length > 0,
 				"chat.max_message_length must be positive",
+			),
+			(
+				self.chat.max_daily_attachment_bytes > 0,
+				"chat.max_daily_attachment_bytes must be positive",
 			),
 			(self.outfits.max_outfits > 0, "outfits.max_outfits must be positive"),
 			(

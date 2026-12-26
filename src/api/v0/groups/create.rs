@@ -541,7 +541,7 @@ async fn claim(
 }
 
 /// The candidates who blocked `player_id` or are blocked by them.
-async fn blocked_among(
+pub(super) async fn blocked_among(
 	db: &impl ConnectionTrait,
 	player_id: i32,
 	candidates: Vec<i32>,

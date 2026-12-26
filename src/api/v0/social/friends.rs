@@ -30,6 +30,7 @@ use crate::{
 		state::{Activity, CustomStatus, PresenceView, effective_status},
 		v0::{
 			account::AuthenticatedPlayer,
+			groups::{calls::end_dm_call, paddle::friendship_ended},
 			social::{
 				SocialError, activity::last_seen_of, canonical_pair, find_user_by_uuid,
 				presence::forget_friends,
@@ -244,6 +245,8 @@ async fn remove(
 		return Err(SocialError::NotFriends);
 	}
 	forget_friends(&state, &[player.minecraft_uuid, target.minecraft_uuid]);
+	end_dm_call(&state, player.id, target.id).await?;
+	friendship_ended(&state, player.id, target.id).await?;
 
 	send_to_owner(&state, target.minecraft_uuid, || {
 		ClientBoundPacket::FriendRemoved {

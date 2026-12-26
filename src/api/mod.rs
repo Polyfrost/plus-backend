@@ -209,6 +209,8 @@ pub(crate) async fn start(args: ServeArgs) {
 	oauth::spawn_sweeper(state.clone());
 	support::spawn_tracker(state.clone());
 	v0::groups::messages::spawn_deleted_content_sweeper(state.clone());
+	v0::groups::calls::spawn_call_sweeper(state.clone());
+	v0::groups::paddle::spawn_match_sweeper(state.clone());
 	v0::social::encounters::spawn_encounter_tracker(state.clone());
 	v0::social::custom_status::spawn_custom_status_sweeper(state.clone());
 

@@ -624,7 +624,7 @@ async fn finish_removal(
 ) -> Result<(), DbErr> {
 	state.party.forget_seen(user.minecraft_uuid).await;
 	join::cancel_hosted_joins_in_party(state, party.id, Some(user.minecraft_uuid)).await;
-	leave_voice_room(state, party.id, user);
+	leave_voice_room(state, room_name(party.id), user);
 	send_to_owner(state, user.minecraft_uuid, || {
 		ClientBoundPacket::PartyLeft {
 			party_id: party.id,
@@ -689,7 +689,7 @@ pub(super) async fn disband(
 
 	for (_, user) in members {
 		state.party.forget_seen(user.minecraft_uuid).await;
-		leave_voice_room(state, party.id, &user);
+		leave_voice_room(state, room_name(party.id), &user);
 		send_to_owner(state, user.minecraft_uuid, || {
 			ClientBoundPacket::PartyLeft {
 				party_id: party.id,
@@ -717,13 +717,16 @@ async fn delete_party(state: &ApiState, party: &parties::Model) -> Result<(), Db
 	Ok(())
 }
 
-fn leave_voice_room(state: &ApiState, party: Uuid, user: &user::Model) {
+pub(in crate::api) fn leave_voice_room(
+	state: &ApiState,
+	room: String,
+	user: &user::Model,
+) {
 	let (Some(eos), Some(puid)) = (state.eos.clone(), user.eos_product_user_id.clone())
 	else {
 		return;
 	};
 	let http = state.client.clone();
-	let room = room_name(party);
 
 	spawn_with_retries("participant removal", move || {
 		let (eos, http, room, puid) =

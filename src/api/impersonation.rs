@@ -228,6 +228,7 @@ fn blocked(method: &Method, path: &str) -> bool {
 		["support", "tickets" | "queued" | "attachments" | "test-builds", ..] => {
 			is_write(method, path)
 		}
+		["calls" | "paddle", ..] if is_write(method, path) => true,
 		["account", "links", ..] => true,
 		[
 			"account",
@@ -244,6 +245,8 @@ fn blocked(method: &Method, path: &str) -> bool {
 		| ["party", "voice", "token" | "pass"]
 		| ["party", "pass"]
 		| ["voice", _, "credentials"]
+		| ["calls", _, "peers"]
+		| ["paddle", "matches", _, "peers"]
 		| ["admin", "special-chat", "token"]
 		| ["admin", "players", _, "impersonate"] => true,
 		_ => false,

@@ -138,7 +138,8 @@ fn list_doc(op: TransformOperation) -> TransformOperation {
 			"Newest first. Each row is one impersonation, one message history view or \
 			 one report view, with who did it (a dashboard player or an API token), the \
 			 player it concerned and the reason given. Report views carry the report \
-			 instead of a reason. Impersonations also carry their mode, the separate \
+			 instead of a reason, and the message too when a photo or voice message was \
+			 opened. Impersonations also carry their mode, the separate \
 			 reason for full mode and when they ended. Filter by `staff`, `target` or \
 			 `scope`. Requires `ADMINISTRATOR`.",
 		)

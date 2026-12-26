@@ -30,6 +30,7 @@ use crate::{
 		ApiState,
 		v0::{
 			account::AuthenticatedPlayer,
+			groups::{calls::end_dm_call, paddle::friendship_ended},
 			social::{
 				SocialError, canonical_pair, find_user_by_uuid, presence::forget_friends,
 			},
@@ -242,6 +243,9 @@ async fn block(
 		)
 		.exec(&state.database)
 		.await?;
+
+	end_dm_call(&state, player.id, target.id).await?;
+	friendship_ended(&state, player.id, target.id).await?;
 
 	if unfriended > 0 {
 		send_to_owner(&state, target.minecraft_uuid, || {

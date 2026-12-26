@@ -164,6 +164,12 @@ fn special_chat_allows(method: &http::Method, path: &str) -> bool {
 		(method.as_str(), segments.as_slice()),
 		("GET", ["groups"] | ["v1", "groups"])
 			| ("GET" | "POST", ["groups", _, "messages"])
+			| ("PUT" | "DELETE", ["groups", _, "messages", _, "reactions", _])
+			| ("POST", ["v1", "groups", _, "attachments"])
+			| ("GET", ["v1", "groups", _, "attachments", _])
+			| ("POST", ["v1", "groups", _, "games"])
+			| ("GET", ["v1", "games", _])
+			| ("POST", ["v1", "games", _, "join" | "moves" | "resign"])
 			| ("POST", ["groups", _, "read", _] | ["groups", _, "claim"])
 			| ("POST", ["players", "resolve"])
 			| ("GET", ["websocket"])
@@ -648,6 +654,15 @@ mod tests {
 			(Method::GET, "/v1/groups"),
 			(Method::GET, "/groups/7/messages"),
 			(Method::POST, "/groups/7/messages"),
+			(Method::PUT, "/groups/7/messages/3/reactions/%F0%9F%91%8D"),
+			(Method::DELETE, "/groups/7/messages/3/reactions/%F0%9F%91%8D"),
+			(Method::POST, "/v1/groups/7/attachments"),
+			(Method::GET, "/v1/groups/7/attachments/abc"),
+			(Method::POST, "/v1/groups/7/games"),
+			(Method::GET, "/v1/games/abc"),
+			(Method::POST, "/v1/games/abc/join"),
+			(Method::POST, "/v1/games/abc/moves"),
+			(Method::POST, "/v1/games/abc/resign"),
 			(Method::POST, "/groups/7/read/12"),
 			(Method::POST, "/groups/7/claim"),
 			(Method::POST, "/players/resolve"),
@@ -666,6 +681,7 @@ mod tests {
 			(Method::PATCH, "/v1/groups/7"),
 			(Method::GET, "/v1/roles"),
 			(Method::GET, "/v1/me"),
+			(Method::GET, "/v1/admin/reports/7/attachments/abc"),
 			(Method::POST, "/oidc/authorize"),
 			(Method::POST, "/account/links/discord"),
 			(Method::GET, "/"),

@@ -259,7 +259,9 @@ impl RealtimeConnection {
 	}
 
 	pub fn supports(&self, feature: ClientFeature) -> bool {
-		self.features.contains(&feature)
+		// Staff with a Special Chat token have no part in the player's calls and matches.
+		let is_private = matches!(feature, ClientFeature::Calls | ClientFeature::Paddle);
+		self.features.contains(&feature) && (!is_private || self.acts_as_owner())
 	}
 }
 
@@ -280,15 +282,30 @@ impl RealtimeConnection {
 pub enum ClientFeature {
 	FriendPresence,
 	VoiceProvider,
+	/// The client can hold calls, and Minecraft lets this account chat.
+	Calls,
+	/// The client can play Paddle matches, and Minecraft lets this account chat.
+	Paddle,
+	/// The client shows the phone in other players' hands.
+	Phone,
 }
 
 impl ClientFeature {
-	pub const ALL: [Self; 2] = [Self::FriendPresence, Self::VoiceProvider];
+	pub const ALL: [Self; 5] = [
+		Self::FriendPresence,
+		Self::VoiceProvider,
+		Self::Calls,
+		Self::Paddle,
+		Self::Phone,
+	];
 
 	pub fn name(self) -> &'static str {
 		match self {
 			Self::FriendPresence => "friend_presence",
 			Self::VoiceProvider => "voice_provider",
+			Self::Calls => "calls",
+			Self::Paddle => "paddle",
+			Self::Phone => "phone",
 		}
 	}
 
@@ -373,6 +390,7 @@ pub struct PlayerRuntimeState {
 	pub show_activity: bool,
 	pub bonuses: Vec<BonusRef>,
 	pub pet_play: PetPlay,
+	pub phone_out: bool,
 	pub live: bool,
 }
 

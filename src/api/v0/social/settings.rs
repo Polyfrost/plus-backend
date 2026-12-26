@@ -44,6 +44,8 @@ pub struct SocialSettingsView {
 	pub record_encounters: bool,
 	pub friend_requests_from: FriendRequestsFrom,
 	pub group_adds_from: GroupAddsFrom,
+	/// Off hides the player's read position from others, and theirs from the player.
+	pub read_receipts: bool,
 }
 
 impl Default for SocialSettingsView {
@@ -54,6 +56,7 @@ impl Default for SocialSettingsView {
 			record_encounters: true,
 			friend_requests_from: FriendRequestsFrom::Everyone,
 			group_adds_from: GroupAddsFrom::Friends,
+			read_receipts: true,
 		}
 	}
 }
@@ -66,6 +69,7 @@ impl From<social_settings::Model> for SocialSettingsView {
 			record_encounters: row.record_encounters,
 			friend_requests_from: row.friend_requests_from,
 			group_adds_from: row.group_adds_from,
+			read_receipts: row.read_receipts,
 		}
 	}
 }
@@ -77,6 +81,7 @@ struct SocialSettingsUpdate {
 	record_encounters: Option<bool>,
 	friend_requests_from: Option<FriendRequestsFrom>,
 	group_adds_from: Option<GroupAddsFrom>,
+	read_receipts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -152,7 +157,8 @@ fn account_view_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Get your social settings")
 		.description(
 			"Online notification switches, whether encounters are recorded, who may send \
-			 friend requests and who may add the player to group chats. Defaults apply \
+			 friend requests, who may add the player to group chats and whether read \
+			 receipts are shared, which works both ways. Defaults apply \
 			 until the player changes one.",
 		)
 		.tag("account")
@@ -241,6 +247,7 @@ async fn update_account(
 			.friend_requests_from
 			.unwrap_or(current.friend_requests_from),
 		group_adds_from: body.group_adds_from.unwrap_or(current.group_adds_from),
+		read_receipts: body.read_receipts.unwrap_or(current.read_receipts),
 	};
 
 	SocialSettings::insert(social_settings::ActiveModel {
@@ -250,6 +257,7 @@ async fn update_account(
 		record_encounters: Set(next.record_encounters),
 		friend_requests_from: Set(next.friend_requests_from),
 		group_adds_from: Set(next.group_adds_from),
+		read_receipts: Set(next.read_receipts),
 		updated_at: Set(Utc::now().into()),
 	})
 	.on_conflict(
@@ -260,6 +268,7 @@ async fn update_account(
 				social_settings::Column::RecordEncounters,
 				social_settings::Column::FriendRequestsFrom,
 				social_settings::Column::GroupAddsFrom,
+				social_settings::Column::ReadReceipts,
 				social_settings::Column::UpdatedAt,
 			])
 			.to_owned(),

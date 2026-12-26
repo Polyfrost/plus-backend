@@ -12,6 +12,7 @@ pub struct Model {
 	pub friend_requests_from: FriendRequestsFrom,
 	pub group_adds_from: GroupAddsFrom,
 	pub updated_at: DateTimeWithTimeZone,
+	pub read_receipts: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -194,8 +194,8 @@ mod tests {
 		assert_eq!(counts[&(ClientKind::Other, ClientFeature::VoiceProvider)], (0, 1));
 
 		let statement = flush_statement(DbBackend::Postgres, &counts);
-		assert_eq!(statement.sql.matches("(CURRENT_DATE,").count(), 4);
-		assert!(statement.sql.contains("$16)"));
-		assert_eq!(statement.values.map(|values| values.0.len()), Some(16));
+		assert_eq!(statement.sql.matches("(CURRENT_DATE,").count(), 10);
+		assert!(statement.sql.contains("$40)"));
+		assert_eq!(statement.values.map(|values| values.0.len()), Some(40));
 	}
 }
