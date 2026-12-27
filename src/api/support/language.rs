@@ -218,14 +218,22 @@ async fn written(
 		.filter(support_messages::Column::TicketId.eq(ticket_id))
 		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
 		.filter(support_messages::Column::Internal.eq(false))
+		.filter(support_messages::Column::DeletedAt.is_null())
 		.order_by_desc(support_messages::Column::Id)
 		.limit(RECENT_MESSAGES)
 		.all(db)
 		.await?;
 	let mut text = String::new();
 	for row in rows {
-		text.push_str(&cipher.decrypt(&row.content)?);
-		text.push('\n');
+		match cipher.decrypt(&row.content) {
+			Ok(content) => {
+				text.push_str(&content);
+				text.push('\n');
+			}
+			Err(error) => {
+				tracing::error!(%error, message = row.id, "could not read a message");
+			}
+		}
 	}
 	Ok(detect_clear(&text))
 }
@@ -298,6 +306,7 @@ mod tests {
 
 	fn cipher() -> MessageCipher {
 		MessageCipher::from_config("a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "a")
+			.expect("test step")
 			.expect("test step")
 	}
 
