@@ -39,25 +39,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 use uuid::Uuid;
 
-use crate::{
-	api::{
-		ApiState,
-		permissions::perm,
-		support::{
-			SupportError,
-			SupportResult,
-			copy,
-			incidents::{self, DiscordNote, normalize_issue_url},
-			releases::{self, SOURCE_SELF, lock_ticket},
-			rules::{self, RuleMatch},
-			staff::{
-				access::{APPEAL, ManageGate, Need, StaffGate, SupportStaff},
-				macros::IdPath,
-				views::{staff_unread, user_names}
-			},
-			tickets::Release,
-			tracker::guess_incident_issue
-		}
+use crate::api::{
+	ApiState,
+	permissions::perm,
+	support::{
+		SupportError,
+		SupportResult,
+		copy,
+		incidents::{self, DiscordNote, normalize_issue_url},
+		releases::{self, SOURCE_SELF, lock_ticket},
+		rules::{self, RuleMatch},
+		staff::{
+			access::{APPEAL, ManageGate, Need, StaffGate, SupportStaff},
+			macros::IdPath,
+			views::{staff_unread, user_names}
+		},
+		tickets::Release,
+		tracker::guess_incident_issue
 	}
 };
 
@@ -384,12 +382,13 @@ pub(super) fn create_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Create an incident")
 		.description(
 			"`match` has the rule shape (`categories`, `keywords`, `log_signatures`, \
-			 `log_mods`); new tickets that match it join on their own. An empty `match` \
-			 means tickets only join by hand. `public_message` defaults to the standard \
-			 known-issue reply and goes to every ticket that joins. `show_banner` \
-			 defaults to true; `outage` forces it on. `ticket_ids` joins those tickets \
-			 at once (\"This is a known issue\" from a ticket). If you can't manage one \
-			 of them, nothing is saved. Requires `MANAGE_SUPPORT`."
+			 `log_mods`); new tickets that match it join on their own, but never on a \
+			 category alone. An empty `match` means tickets only join by hand. \
+			 `public_message` defaults to the standard known-issue reply and goes to \
+			 every ticket that joins. `show_banner` defaults to true; `outage` forces \
+			 it on. `ticket_ids` joins those tickets at once (\"This is a known issue\" \
+			 from a ticket). If you can't manage one of them, nothing is saved. \
+			 Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -653,8 +652,8 @@ pub(super) fn add_tickets_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Add tickets to an incident")
 		.description(
 			"Each ticket that joins gets the public message as an automatic reply, \
-			 moves to `on_hold` (a resolved ticket too) and leaves Up for \
-			 grabs; agent-owned tickets stay with the agent. Closed tickets and tickets \
+			 moves to `on_hold` (a resolved ticket too) and leaves Up for grabs; \
+			 agent-owned tickets stay with the agent. Closed tickets and tickets \
 			 already in it are skipped. At most 200 per call. If you can't manage one \
 			 of them, none join. `409 not_active` unless the incident is active. \
 			 Requires `MANAGE_SUPPORT`."
