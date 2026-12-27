@@ -39,23 +39,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, to_value};
 use uuid::Uuid;
 
-use crate::api::{
-	ApiState,
-	permissions::perm,
-	support::{
-		SupportError,
-		SupportResult,
-		copy,
-		incidents::{self, DiscordNote, normalize_issue_url},
-		releases::{self, SOURCE_SELF, lock_ticket},
-		rules::{self, RuleMatch},
-		staff::{
-			access::{APPEAL, ManageGate, Need, StaffGate, SupportStaff},
-			macros::IdPath,
-			views::{staff_unread, user_names}
-		},
-		tickets::Release,
-		tracker::guess_incident_issue
+use crate::{
+	api::{
+		ApiState,
+		permissions::perm,
+		support::{
+			SupportError,
+			SupportResult,
+			copy,
+			incidents::{self, DiscordNote, normalize_issue_url},
+			releases::{self, SOURCE_SELF, lock_ticket},
+			rules::{self, RuleMatch},
+			staff::{
+				access::{APPEAL, ManageGate, Need, StaffGate, SupportStaff},
+				macros::IdPath,
+				views::{staff_unread, user_names}
+			},
+			tickets::Release,
+			tracker::guess_incident_issue
+		}
 	}
 };
 
@@ -652,8 +654,8 @@ pub(super) fn add_tickets_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Add tickets to an incident")
 		.description(
 			"Each ticket that joins gets the public message as an automatic reply, \
-			 moves to `on_hold` (a resolved ticket too) and leaves Up for grabs; \
-			 agent-owned tickets stay with the agent. Closed tickets and tickets \
+			 moves to `on_hold` (a resolved ticket too) and leaves Up for \
+			 grabs; agent-owned tickets stay with the agent. Closed tickets and tickets \
 			 already in it are skipped. At most 200 per call. If you can't manage one \
 			 of them, none join. `409 not_active` unless the incident is active. \
 			 Requires `MANAGE_SUPPORT`."

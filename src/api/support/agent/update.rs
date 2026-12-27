@@ -755,13 +755,8 @@ pub(super) async fn apply(
 		|| ticket.project_ids.first().copied() != project_before)
 		&& ticket.assignment == Some(SupportAssignment::Agent)
 		&& ticket.status != SupportTicketStatus::Resolved
-		&& let Some(reason) = category_stop(
-			db,
-			&settings.support_agent,
-			&ticket,
-			category_before.is_none()
-		)
-		.await?
+		&& let Some(reason) =
+			category_stop(db, &settings.support_agent, &ticket, category_before.is_none()).await?
 	{
 		let outcome = hand_off(db, cipher, &settings.support_agent, ticket, Handoff {
 			reason,
@@ -773,10 +768,7 @@ pub(super) async fn apply(
 		.await?;
 		return Ok(match outcome {
 			Outcome::Handed {
-				ticket,
-				line,
-				alert,
-				..
+				ticket, line, alert, ..
 			} => Applied {
 				ticket,
 				lines: vec![*line],

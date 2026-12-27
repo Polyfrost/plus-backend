@@ -309,8 +309,7 @@ async fn answered_reply(
 		.one(db)
 		.await?
 		.filter(|message| {
-			message.delivery == SupportMessageDelivery::Held
-				&& message.deleted_at.is_none()
+			message.delivery == SupportMessageDelivery::Held && message.deleted_at.is_none()
 		})
 	else {
 		return Ok(None);
@@ -382,9 +381,7 @@ async fn send_held(
 		.and_then(Value::as_array)
 		.into_iter()
 		.flatten()
-		.filter(|action| {
-			action.get("kind").and_then(Value::as_str) == Some(update::ACTION)
-		})
+		.filter(|action| action.get("kind").and_then(Value::as_str) == Some(update::ACTION))
 		.filter_map(|action| action.get("fields").cloned())
 		.filter_map(|fields| serde_json::from_value(fields).ok())
 		.collect();
