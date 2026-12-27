@@ -179,6 +179,7 @@ pub(in crate::api) fn from_locale(raw: &str) -> Option<String> {
 }
 
 pub(in crate::api) const SET_BY_STAFF: &str = "staff";
+const SET_BY_AGENT: &str = "agent";
 const SET_BY_DISCORD_LOCALE: &str = "discord_locale";
 
 pub(super) async fn apply_interaction_locale(
@@ -202,15 +203,16 @@ pub(super) async fn apply_interaction_locale(
 	{
 		return Ok(None);
 	}
-	let set_by_staff = SupportEvents::find()
+	let chosen = SupportEvents::find()
 		.filter(support_events::Column::TicketId.eq(ticket.id))
 		.filter(support_events::Column::Kind.eq("language"))
-		.filter(Expr::cust_with_values("support_events.data->>'by' = $1", [
-			SET_BY_STAFF
-		]))
+		.filter(Expr::cust_with_values(
+			"support_events.data->>'by' IN ($1, $2)",
+			[SET_BY_STAFF, SET_BY_AGENT]
+		))
 		.count(&txn)
 		.await?;
-	if set_by_staff > 0 {
+	if chosen > 0 {
 		return Ok(None);
 	}
 	let previous = ticket.language.clone();
@@ -233,8 +235,49 @@ pub(super) async fn apply_interaction_locale(
 #[cfg(test)]
 mod tests {
 	use entities::sea_orm_active_enums::SupportChannel;
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ConnectionTrait, Database};
+	use serde_json::json;
+	use uuid::Uuid;
 
-	use super::{WORDS, detect, for_new_ticket, from_locale};
+	use super::{
+		WORDS,
+		apply_interaction_locale,
+		detect,
+		events,
+		for_new_ticket,
+		from_locale
+	};
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn the_discord_locale_never_replaces_a_language_the_agent_set() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let id = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+			 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 language) VALUES ('{id}', '{id}', 'discord', 'open', 'en')"
+		))
+		.await
+		.expect("test step");
+		let apply = async |locale| {
+			apply_interaction_locale(&db, id, Some(locale))
+				.await
+				.expect("test step")
+				.and_then(|ticket| ticket.language)
+		};
+		assert_eq!(apply("de").await.as_deref(), Some("de"));
+		let data = json!({ "from": "de", "to": "en", "by": "agent" });
+		events::write(&db, id, None, "language", data)
+			.await
+			.expect("test step");
+		assert_eq!(apply("fr").await, None);
+	}
 
 	#[test]
 	fn first_messages_are_detected() {
