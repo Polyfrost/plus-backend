@@ -62,15 +62,18 @@ use crate::{
 			copy,
 			discord,
 			events,
+			guardrails::{self, Problem},
 			held::LINK_APPROVAL,
 			incidents,
 			macros::MacroActions,
 			messages,
 			persona,
 			player::{announce_messages, announce_ticket},
+			redaction,
 			releases,
 			reviews,
 			rules,
+			settings::{AgentMode, SupportAgentSettings},
 			snooze::{self, SnoozeRelease},
 			staff::tickets::{
 				SUBJECT_EVENT,
@@ -182,36 +185,37 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Change the ticket's fields as the agent")
 		.description(
 			"`subject` is the ticket's title: one line of 1 to 100 characters. The \
-			 player sees it. It's ignored once staff have renamed the ticket. \
-			 `priority` can only be raised. `status` is `pending`, `on_hold` or \
-			 `resolved`; `on_hold` needs `snoozed_until` or `snooze_release`, every \
-			 unfinished tracked issue waiting on a release, or puts back a ticket the \
-			 Solved check took off hold. With tracked issues (`support_agent_issues`), \
-			 `resolved` needs every one `done`, and `on_hold` and `pending` need none \
-			 `open` (`422 issues_open` names them). `pending` is also refused while \
-			 every unfinished one waits on a release (`422 issues_waiting_release`: use \
-			 `on_hold`). Tracked issues never set either one themselves. `resolved` \
-			 needs a `resolution`: `fixed`, `answered`, `user_error`, `third_party_mod` \
-			 (with `resolution_detail`), `player_setup`, `self_resolved`, `bug_filed` \
-			 (with a filed linked issue), and `not_support`, `unsupported` or \
-			 `wont_fix` only after a reply that used a macro setting them (or \
-			 `wont_fix` when a linked issue closed as not planned). A ticket tagged \
-			 `workaround` resolves only as `bug_filed` (`422 workaround`). \
-			 `self_resolved` needs a player message this turn covers (`422 \
-			 not_confirmed`). `agent_notes` is at most 40 lines. While gathering info \
-			 only `agent_notes` is allowed (`409 gathering_only`). On a ticket a person \
-			 owns, a Solved check may only resolve it or put it back on hold, with \
-			 `agent_notes` (`409 not_agent_owned` otherwise). In shadow and draft modes \
-			 the other fields wait with the turn's draft, and `409 reply_first` until \
-			 the turn has one. An update that gives an uncategorised ticket its \
-			 category doesn't wait, unless it also changes the status or a snooze. In \
-			 `send` mode, when the turn's reply is held for link approval, the other \
-			 fields wait with it and apply once it goes out (`waiting: link_approval`); \
-			 they're dropped with it if it never does, and if one stops passing these \
-			 checks before then, only that change is dropped. Once the turn's reply is \
-			 dropped or discarded, the turn can only change `agent_notes` (`409 \
-			 reply_discarded`). `409 turn_stale` when the turn no longer holds the \
-			 ticket."
+			 player sees it, so it can't hold links, mentions or requests for secrets. \
+			 It's ignored once staff have renamed the ticket. `priority` can only be \
+			 raised. `status` is `pending`, `on_hold` or `resolved`; `on_hold` needs \
+			 `snoozed_until` or `snooze_release`, every unfinished tracked issue \
+			 waiting on a release, or puts back a ticket the Solved check took off \
+			 hold. With tracked issues (`support_agent_issues`), `resolved` needs every \
+			 one `done`, and `on_hold` and `pending` need none `open` (`422 \
+			 issues_open` names them). `pending` is also refused while every unfinished \
+			 one waits on a release (`422 issues_waiting_release`: use `on_hold`). \
+			 Tracked issues never set either one themselves. `resolved` needs a \
+			 `resolution`: `fixed`, `answered`, `user_error`, `third_party_mod` (with \
+			 `resolution_detail`), `player_setup`, `self_resolved`, `bug_filed` (with a \
+			 filed linked issue), and `not_support`, `unsupported` or `wont_fix` only \
+			 after a reply that used a macro setting them (or `wont_fix` when a linked \
+			 issue closed as not planned). A ticket tagged `workaround` resolves only \
+			 as `bug_filed` (`422 workaround`). `self_resolved` needs a player message \
+			 this turn covers (`422 not_confirmed`). `agent_notes` is at most 40 lines. \
+			 While gathering info only `agent_notes` is allowed (`409 gathering_only`). \
+			 On a ticket a person owns, a Solved check may only resolve it or put it \
+			 back on hold, with `agent_notes` (`409 not_agent_owned` otherwise). In \
+			 shadow and draft modes the other fields wait with the turn's draft, and \
+			 `409 reply_first` until the turn has one. An update that gives an \
+			 uncategorised ticket its category doesn't wait, unless it also changes the \
+			 status or a snooze, and can't set `subject` too in those modes (`409 \
+			 reply_first`). In `send` mode, when the turn's reply is held for link \
+			 approval, the other fields wait with it and apply once it goes out \
+			 (`waiting: link_approval`); they're dropped with it if it never does, and \
+			 if one stops passing these checks before then, only that change is \
+			 dropped. Once the turn's reply is dropped or discarded, the turn can only \
+			 change `agent_notes` (`409 reply_discarded`). `409 turn_stale` when the \
+			 turn no longer holds the ticket."
 		)
 		.tag("support-agent")
 }
@@ -250,9 +254,51 @@ pub(super) fn check_issue_resolution(resolution: SupportResolution) -> SupportRe
 
 fn note_lines(notes: &str) -> usize { notes.lines().count() }
 
+/// The player sees the title, so it passes the same checks as other agent text.
+fn agent_subject(raw: &str, agent: &SupportAgentSettings) -> SupportResult<String> {
+	let subject = clean_subject(&redaction::redact(raw))?;
+	match guardrails::check_agent_text(&subject, agent) {
+		Ok(()) | Err(Problem::Money) => {}
+		Err(problem) =>
+			return Err(SupportError::unprocessable(
+				problem.code(),
+				"subject can't hold mentions, invites or requests for secrets"
+			)),
+	}
+	if guardrails::links(&subject).is_none_or(|links| !links.is_empty()) {
+		return Err(SupportError::unprocessable(
+			"link",
+			"subject can't hold a link"
+		));
+	}
+	Ok(subject)
+}
+
+/// Whether the update only sorts an uncategorised ticket. Only a set category
+/// says which mode the ticket is in, so it can't wait for a draft written under
+/// another one. A title would go live with it.
+fn sorts(
+	category: Option<&str>,
+	fields: &Fields,
+	mode: AgentMode
+) -> SupportResult<bool> {
+	let sorts = category.is_none()
+		&& fields.category.is_some()
+		&& fields.status.is_none()
+		&& fields.resolution.is_none()
+		&& !fields.snoozing();
+	if sorts && fields.subject.is_some() && drafts::draft_mode(mode) {
+		return Err(SupportError::conflict(
+			"reply_first",
+			"Set the category on its own first. The subject waits for the turn's draft"
+		));
+	}
+	Ok(sorts)
+}
+
 fn check(settings: &Settings, fields: &mut Fields) -> SupportResult<()> {
 	if let Some(subject) = fields.subject.take() {
-		fields.subject = Some(clean_subject(&subject)?);
+		fields.subject = Some(agent_subject(&subject, &settings.support_agent)?);
 	}
 	if let Some(category) = &fields.category
 		&& !settings.support.categories.contains(category)
@@ -709,8 +755,13 @@ pub(super) async fn apply(
 		|| ticket.project_ids.first().copied() != project_before)
 		&& ticket.assignment == Some(SupportAssignment::Agent)
 		&& ticket.status != SupportTicketStatus::Resolved
-		&& let Some(reason) =
-			category_stop(db, &settings.support_agent, &ticket, category_before.is_none()).await?
+		&& let Some(reason) = category_stop(
+			db,
+			&settings.support_agent,
+			&ticket,
+			category_before.is_none()
+		)
+		.await?
 	{
 		let outcome = hand_off(db, cipher, &settings.support_agent, ticket, Handoff {
 			reason,
@@ -722,7 +773,10 @@ pub(super) async fn apply(
 		.await?;
 		return Ok(match outcome {
 			Outcome::Handed {
-				ticket, line, alert, ..
+				ticket,
+				line,
+				alert,
+				..
 			} => Applied {
 				ticket,
 				lines: vec![*line],
@@ -1033,9 +1087,7 @@ pub(super) async fn put(
 	let projects_before = ticket.project_ids.clone();
 	let mut drafted = false;
 	let mut waiting = None;
-	// Only a set category says which mode the ticket is in, so it can't wait for a
-	// draft written under another one.
-	let sorts = ticket.category.is_none() && fields.category.is_some() && !moves;
+	let sorts = sorts(ticket.category.as_deref(), &fields, mode)?;
 	let applied = if fields.notes_only() || sorts {
 		apply(&txn, cipher, &settings, ticket, fields, Some(caller.run_id)).await?
 	} else {
@@ -1153,10 +1205,12 @@ mod tests {
 		ACTION,
 		Fields,
 		WORKAROUND,
+		agent_subject,
 		apply,
 		apply_queued,
 		macro_allows,
 		macro_resolve,
+		sorts,
 		tracked_gate,
 		wait_with
 	};
@@ -1169,6 +1223,7 @@ mod tests {
 				events,
 				macros::MacroActions,
 				messages::{self, NewMessage},
+				settings::AgentMode,
 				staff::tickets::SUBJECT_EVENT
 			}
 		},
@@ -1344,6 +1399,40 @@ mod tests {
 				.await
 				.expect("test step")
 		);
+	}
+
+	#[test]
+	fn a_subject_is_checked_like_other_agent_text() {
+		let agent = Settings::default().support_agent;
+		let clean = |raw: &str| agent_subject(raw, &agent);
+		assert_eq!(
+			clean(" Can't join 203.0.113.7 on 1.8.9 ").expect("clean"),
+			"Can't join <ip> on 1.8.9"
+		);
+		for raw in [
+			"Crash, see https://example.com/x",
+			"Crash, see example.com",
+			"Ping @everyone",
+			"Join discord.gg/abc"
+		] {
+			assert!(clean(raw).is_err(), "{raw}");
+		}
+	}
+
+	#[test]
+	fn a_subject_never_goes_live_with_the_category_in_draft_mode() {
+		let fields = Fields {
+			category: Some("crash".to_owned()),
+			..Fields::default()
+		};
+		let named = Fields {
+			subject: Some("Crash on launch".to_owned()),
+			..fields.clone()
+		};
+		assert!(sorts(None, &fields, AgentMode::Draft).expect("sorts"));
+		assert!(sorts(None, &named, AgentMode::Send).expect("sorts"));
+		assert!(sorts(None, &named, AgentMode::Draft).is_err());
+		assert!(!sorts(Some("bug"), &named, AgentMode::Draft).expect("waits"));
 	}
 
 	#[tokio::test]
