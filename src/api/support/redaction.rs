@@ -176,16 +176,21 @@ static VERSION_LABEL: LazyLock<Option<Regex>> = LazyLock::new(|| {
 	.ok()
 });
 
+// Keeps a file that is one long run of dotted numbers from taking quadratic
+// time.
+const RUN_BYTES: usize = 32;
+
 /// Whether four dotted numbers are a version and not an address: they're part
 /// of five or more, or a Java or version label is right before them.
 fn is_version(text: &str, start: usize, end: usize) -> bool {
-	let dotted = |c: char| c.is_ascii_digit() || c == '.';
+	let dotted = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
 	let before = &text[..start];
 	let after = &text[end..];
-	let head = &before[before.trim_end_matches(dotted).len()..];
-	let tail = &after[..after.len() - after.trim_start_matches(dotted).len()];
-	let run = format!("{head}{}{tail}", &text[start..end]);
-	let parts: Vec<&str> = run.trim_end_matches('.').split('.').collect();
+	let head = before.bytes().rev().take(RUN_BYTES);
+	let tail = after.bytes().take(RUN_BYTES);
+	let run =
+		start - head.take_while(dotted).count()..end + tail.take_while(dotted).count();
+	let parts: Vec<&str> = text[run].trim_end_matches('.').split('.').collect();
 	if parts.iter().any(|part| part.parse::<u8>().is_err()) {
 		return false;
 	}
@@ -438,6 +443,12 @@ mod tests {
 		] {
 			assert_eq!(redact(raw), expected);
 		}
+	}
+
+	#[test]
+	fn a_long_run_of_dotted_numbers_is_read_in_linear_time() {
+		let run = format!("1{}", ".1".repeat(2_000_000));
+		assert_eq!(redact(&run), run);
 	}
 
 	#[test]
