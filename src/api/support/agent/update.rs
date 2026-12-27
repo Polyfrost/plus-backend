@@ -65,6 +65,7 @@ use crate::{
 			guardrails::{self, Problem},
 			held::LINK_APPROVAL,
 			incidents,
+			language,
 			macros::MacroActions,
 			messages,
 			persona,
@@ -727,6 +728,12 @@ pub(super) async fn apply(
 		pending_events.push(write("language", json!(ticket.language), json!(language)));
 		active.language = Set(Some(language));
 		changed = true;
+	} else if let Some(language) = &fields.language
+		&& !language::is_chosen(db, ticket.id).await?
+	{
+		// Agreeing with a guess still makes it a choice, so the player's Discord
+		// language can't replace it.
+		pending_events.push(write("language", json!(ticket.language), json!(language)));
 	}
 	if let Some(priority) = fields
 		.priority
@@ -1176,6 +1183,7 @@ mod tests {
 			SupportResolution,
 			SupportTicketStatus
 		},
+		support_events,
 		support_messages,
 		support_tickets,
 		user
@@ -1183,10 +1191,13 @@ mod tests {
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
 		ActiveModelTrait,
+		ColumnTrait,
 		ConnectionTrait,
 		Database,
 		DatabaseConnection,
 		EntityTrait,
+		PaginatorTrait,
+		QueryFilter,
 		Set
 	};
 	use serde_json::{Value, json};
@@ -1425,6 +1436,34 @@ mod tests {
 		assert!(sorts(None, &named, AgentMode::Send).expect("sorts"));
 		assert!(sorts(None, &named, AgentMode::Draft).is_err());
 		assert!(!sorts(Some("bug"), &named, AgentMode::Draft).expect("waits"));
+	}
+
+	#[tokio::test]
+	async fn agreeing_with_the_guessed_language_makes_it_a_choice_once() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let (cipher, settings) = (cipher(), Settings::default());
+		let mut ticket = new_ticket(&db, AGENT).await;
+		ticket.language = Some("en".to_owned());
+		let id = ticket.id;
+		for _ in 0..3 {
+			let fields = Fields {
+				language: Some("en".to_owned()),
+				..Fields::default()
+			};
+			ticket = apply(&db, &cipher, &settings, ticket, fields, None)
+				.await
+				.expect("test step")
+				.ticket;
+		}
+		let events = SupportEvents::find()
+			.filter(support_events::Column::TicketId.eq(id))
+			.filter(support_events::Column::Kind.eq("language"))
+			.count(&db)
+			.await
+			.expect("test step");
+		assert_eq!(events, 1);
 	}
 
 	#[tokio::test]
