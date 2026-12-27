@@ -218,26 +218,36 @@ async fn ask_rewrite(
 		.filter(|approval| refused(approval))
 		.map(|approval| approval.url.as_str())
 		.collect();
-	let waiting = SupportMessages::find_by_id(message_id)
+	let Some(message) = SupportMessages::find_by_id(message_id)
 		.one(db)
 		.await?
-		.is_some_and(|message| {
+		.filter(|message| {
 			message.delivery == SupportMessageDelivery::Held
 				&& message.deleted_at.is_none()
 				&& message.draft_state.is_none()
-		});
+		})
+	else {
+		return Ok(None);
+	};
 	if refused.is_empty()
-		|| !waiting
 		|| held::rewriting(db, ticket.id).await?.is_some()
 		|| over_caps(db, agent, ticket, now).await?.is_some()
 	{
 		return Ok(None);
 	}
-	let wake = format!(
+	let mut wake = format!(
 		"link_not_approved: staff didn't approve {} so your last reply wasn't sent. \
 		 Answer the player again without it",
 		refused.join(" or ")
 	);
+	let changes = queued_changes(&message);
+	if !changes.is_empty() {
+		wake.push_str(&format!(
+			". The ticket changes waiting on that reply ({}) weren't made. After the \
+			 new reply, send the ones that still fit again",
+			changes.join(", ")
+		));
+	}
 	events::write(
 		db,
 		ticket.id,
@@ -247,6 +257,23 @@ async fn ask_rewrite(
 	)
 	.await?;
 	Ok(Some(wake))
+}
+
+fn queued_changes(message: &support_messages::Model) -> Vec<&str> {
+	let actions = message
+		.draft_actions
+		.as_ref()
+		.and_then(|value| value.get("actions"))
+		.and_then(Value::as_array);
+	let mut names: Vec<&str> = actions
+		.into_iter()
+		.flatten()
+		.filter_map(|action| action.get("fields")?.as_object())
+		.flat_map(|fields| fields.keys().map(String::as_str))
+		.collect();
+	names.sort_unstable();
+	names.dedup();
+	names
 }
 
 fn refused(approval: &support_link_approvals::Model) -> bool {
@@ -282,7 +309,8 @@ async fn answered_reply(
 		.one(db)
 		.await?
 		.filter(|message| {
-			message.delivery == SupportMessageDelivery::Held && message.deleted_at.is_none()
+			message.delivery == SupportMessageDelivery::Held
+				&& message.deleted_at.is_none()
 		})
 	else {
 		return Ok(None);
@@ -354,7 +382,9 @@ async fn send_held(
 		.and_then(Value::as_array)
 		.into_iter()
 		.flatten()
-		.filter(|action| action.get("kind").and_then(Value::as_str) == Some(update::ACTION))
+		.filter(|action| {
+			action.get("kind").and_then(Value::as_str) == Some(update::ACTION)
+		})
 		.filter_map(|action| action.get("fields").cloned())
 		.filter_map(|fields| serde_json::from_value(fields).ok())
 		.collect();
@@ -1001,7 +1031,15 @@ mod tests {
 		let approved = held_with(&db, &ticket, "approved").await;
 		assert_eq!(ask(approved).await, None);
 		let expired = held_with(&db, &ticket, "expired").await;
+		db.execute_unprepared(&format!(
+			"UPDATE support_messages SET draft_actions = '{{\"actions\": [{{\"kind\": \
+			 \"update\", \"fields\": {{\"status\": \"resolved\", \"resolution\": \
+			 \"answered\"}}}}]}}' WHERE id = {expired}"
+		))
+		.await
+		.expect("test step");
 		let wake = ask(expired).await.expect("woken");
+		assert!(wake.contains("(resolution, status) weren't made"), "{wake}");
 		assert!(
 			wake.starts_with("link_not_approved: ") && wake.contains(URL),
 			"{wake}"
