@@ -557,7 +557,9 @@ pub(super) struct LinkApprovalView {
 	always_allow: bool,
 	created_at: DateTime<FixedOffset>,
 	expires_at: DateTime<FixedOffset>,
-	decided_at: Option<DateTime<FixedOffset>>
+	decided_at: Option<DateTime<FixedOffset>>,
+	reason: Option<String>,
+	suggest_site: bool
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -620,7 +622,9 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 set) and `author_account_name` is the account name. A `rule` event's \
 			 `reply_id` is the automatic reply it sent; `resolved` says whether the \
 			 rule resolved the ticket, with the resolution in `resolved_as` and \
-			 `resolved_detail`."
+			 `resolved_detail`. Each of `link_approvals` has the agent's `reason` for \
+			 the link (`null` without one) and `suggest_site` when it suggested always \
+			 allowing the site."
 		)
 		.tag("support")
 }
@@ -830,7 +834,9 @@ pub(super) async fn get(
 			always_allow: approval.always_allow,
 			created_at: approval.created_at,
 			expires_at: approval.expires_at,
-			decided_at: approval.decided_at
+			decided_at: approval.decided_at,
+			reason: approval.reason,
+			suggest_site: approval.suggest_site
 		})
 		.collect();
 	Ok(Json(StaffTicketDetail {

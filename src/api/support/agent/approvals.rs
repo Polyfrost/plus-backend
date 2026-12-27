@@ -1,9 +1,10 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
-	extract::{Path, Query, State}
+	extract::{Path, Query, State},
+	http::StatusCode
 };
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use entities::{
@@ -17,6 +18,7 @@ use entities::{
 		SupportTicketStatus
 	},
 	support_alerts,
+	support_dismissed_link_sites,
 	support_events,
 	support_link_approvals,
 	support_messages,
@@ -38,7 +40,7 @@ use sea_orm::{
 	Set,
 	Statement,
 	TransactionTrait,
-	sea_query::Expr
+	sea_query::{Expr, OnConflict}
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,7 +50,7 @@ use crate::{
 	api::{
 		ApiState,
 		permissions::perm,
-		settings::Settings,
+		settings::{Settings, SettingsError},
 		support::{
 			SupportError,
 			SupportResult,
@@ -69,15 +71,15 @@ use crate::{
 			},
 			alerts,
 			events,
-			guardrails,
+			guardrails::{self, Target},
 			held::{self, LINK_APPROVAL},
 			history::{self, ReasonQuery},
 			persona,
 			player::{announce_messages, announce_ticket},
 			read_log::{self, Reach},
-			settings::AgentMode,
+			settings::{AgentMode, SupportAgentSettings},
 			staff::{
-				access::{ManageGate, StaffGate},
+				access::{ManageGate, StaffGate, SupportStaff},
 				events::StaffEvent,
 				replies::{Reply, SentReply, after_reply, deliver_held},
 				views::user_names
@@ -479,7 +481,9 @@ pub(super) struct ApprovalView {
 	decided_by: Option<i32>,
 	created_at: DateTime<FixedOffset>,
 	expires_at: DateTime<FixedOffset>,
-	decided_at: Option<DateTime<FixedOffset>>
+	decided_at: Option<DateTime<FixedOffset>>,
+	reason: Option<String>,
+	suggest_site: bool
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -498,8 +502,10 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 the link's text from the reply (`link_text`, `null` for a bare link), \
 			 `text_names_other_site` when that text names a different site than the \
 			 link goes to, `shared_host` when the host is on \
-			 `support_agent.shared_hosts` (so it can't be always allowed) and the held \
-			 reply as it stands. Requires `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
+			 `support_agent.shared_hosts` (so it can't be always allowed), the agent's \
+			 `reason` for the link (`null` without one), `suggest_site` when it \
+			 suggested always allowing the site, and the held reply as it stands. \
+			 Requires `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
@@ -570,7 +576,7 @@ pub(super) async fn list(
 				text_names_other_site: link_text
 					.as_deref()
 					.is_some_and(|label| guardrails::names_other_site(label, &row.host)),
-				shared_host: guardrails::shared(
+				shared_host: guardrails::covers_shared(
 					&row.host,
 					&settings.support_agent.shared_hosts
 				),
@@ -587,7 +593,9 @@ pub(super) async fn list(
 				decided_by: row.decided_by,
 				created_at: row.created_at,
 				expires_at: row.expires_at,
-				decided_at: row.decided_at
+				decided_at: row.decided_at,
+				reason: row.reason,
+				suggest_site: row.suggest_site
 			}
 		})
 		.collect();
@@ -607,6 +615,13 @@ pub(super) async fn list(
 
 fn decided() -> SupportError {
 	SupportError::conflict("decided", "This link request was already answered")
+}
+
+fn shared_host() -> SupportError {
+	SupportError::conflict(
+		"shared_host",
+		"Anyone can post on this site, so approve its links one at a time"
+	)
 }
 
 pub(super) async fn decide(
@@ -629,12 +644,9 @@ pub(super) async fn decide(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	if body.decision == Decision::AlwaysAllow
-		&& guardrails::shared(&peek.host, &settings.support_agent.shared_hosts)
+		&& guardrails::covers_shared(&peek.host, &settings.support_agent.shared_hosts)
 	{
-		return Err(SupportError::conflict(
-			"shared_host",
-			"Anyone can post on this site, so approve its links one at a time"
-		));
+		return Err(shared_host());
 	}
 	let txn = state.database.begin().await?;
 	let ticket = lock_ticket(&txn, peek.ticket_id).await?;
@@ -686,7 +698,17 @@ pub(super) async fn decide(
 	.await?;
 	txn.commit().await?;
 	if body.decision == Decision::AlwaysAllow {
-		allow_host(&state, &approval, number, staff.user.id, reason).await;
+		let data = json!({
+			"via": "always_allow",
+			"approval_id": approval.id,
+			"ticket_id": approval.ticket_id,
+			"ticket_number": number,
+		});
+		if let Err(error) =
+			allow_host(&state, &approval.host, data, staff.user.id, reason).await
+		{
+			tracing::warn!(%error, host = approval.host, "couldn't add a host to the link allowlist");
+		}
 	}
 	let reply_sent = sent.as_ref().is_some_and(Released::went_out);
 	finish(&state, approval.ticket_id, sent).await;
@@ -695,46 +717,232 @@ pub(super) async fn decide(
 
 async fn allow_host(
 	state: &ApiState,
-	approval: &support_link_approvals::Model,
-	number: i64,
+	host: &str,
+	data: Value,
 	actor: i32,
 	reason: Option<String>
-) {
-	let host = approval.host.as_str();
+) -> Result<(), SettingsError> {
 	let current = state.settings.get();
 	let mut list = current.support_agent.link_allowlist.clone();
 	if list
 		.iter()
 		.any(|entry| entry.trim().eq_ignore_ascii_case(host))
 	{
-		return;
+		return Ok(());
 	}
 	list.push(host.to_owned());
-	match state
+	let (before, after) = state
 		.settings
-		.update(json!({ "support_agent": { "link_allowlist": list } }))
-	{
-		Ok((before, after)) => {
-			history::record_or_log(
-				state,
-				&before,
-				&after,
-				Some(actor),
-				history::with_reason(
-					json!({
-						"via": "always_allow",
-						"approval_id": approval.id,
-						"ticket_id": approval.ticket_id,
-						"ticket_number": number,
-					}),
-					reason
-				)
-			)
-			.await;
+		.update(json!({ "support_agent": { "link_allowlist": list } }))?;
+	history::record_or_log(
+		state,
+		&before,
+		&after,
+		Some(actor),
+		history::with_reason(data, reason)
+	)
+	.await;
+	Ok(())
+}
+
+#[derive(Debug, Serialize, JsonSchema, FromQueryResult)]
+pub(super) struct LinkSite {
+	host: String,
+	asks: i64,
+	reason: Option<String>,
+	url: String,
+	ticket_id: Uuid,
+	ticket_number: i64,
+	last_asked_at: DateTime<FixedOffset>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct LinkSites {
+	items: Vec<LinkSite>,
+	total: usize
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SiteDecision {
+	Allow,
+	Dismiss
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct DecideSite {
+	decision: SiteDecision
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct SitePath {
+	host: String
+}
+
+async fn pending_sites(
+	db: &impl ConnectionTrait,
+	agent: &SupportAgentSettings
+) -> Result<Vec<LinkSite>, DbErr> {
+	let dismissed: HashSet<String> = SupportDismissedLinkSites::find()
+		.all(db)
+		.await?
+		.into_iter()
+		.map(|site| site.host)
+		.collect();
+	let rows = SupportLinkApprovals::find()
+		.inner_join(SupportTickets)
+		.select_only()
+		.columns([
+			support_link_approvals::Column::Host,
+			support_link_approvals::Column::Reason,
+			support_link_approvals::Column::Url,
+			support_link_approvals::Column::TicketId
+		])
+		.column_as(Expr::cust("1::bigint"), "asks")
+		.column_as(support_tickets::Column::Number, "ticket_number")
+		.column_as(support_link_approvals::Column::CreatedAt, "last_asked_at")
+		.filter(support_link_approvals::Column::SuggestSite.eq(true))
+		.filter(
+			support_link_approvals::Column::Status.ne(SupportLinkApprovalStatus::Denied)
+		)
+		.order_by_desc(support_link_approvals::Column::CreatedAt)
+		.order_by_desc(support_link_approvals::Column::Id)
+		.into_model::<LinkSite>()
+		.all(db)
+		.await?;
+	let mut sites: Vec<LinkSite> = Vec::new();
+	for row in rows {
+		let whole = Target {
+			host: row.host.clone(),
+			path: "/".to_owned()
+		};
+		let host = guardrails::site(&row.host).to_owned();
+		if dismissed.contains(&host)
+			|| guardrails::allowed(&whole, &agent.link_allowlist)
+			|| guardrails::covers_shared(&host, &agent.shared_hosts)
+		{
+			continue;
 		}
-		Err(error) =>
-			tracing::warn!(%error, host, "couldn't add a host to the link allowlist"),
+		match sites.iter_mut().find(|site| site.host == host) {
+			Some(site) => site.asks += 1,
+			None => sites.push(LinkSite { host, ..row })
+		}
 	}
+	Ok(sites)
+}
+
+pub(super) fn list_sites_doc(op: TransformOperation) -> TransformOperation {
+	op.id("listSupportLinkSites")
+		.summary("Sites the agent suggests always allowing")
+		.description(
+			"One item per site the agent suggested with a held link, newest first, \
+			 whatever happened to the reply. `asks` counts the links it suggested the \
+			 site with; `reason`, `url` and the ticket come from the newest one. \
+			 `www.x.com` and `x.com` are one site, `x.com`. Leaves out sites already on \
+			 `support_agent.link_allowlist`, dismissed ones, links staff denied, and those on \
+			 `support_agent.shared_hosts` or with a subdomain there. Requires \
+			 `VIEW_SUPPORT` or `MANAGE_SUPPORT`."
+		)
+		.tag("support")
+}
+
+pub(super) async fn list_sites(
+	State(state): State<ApiState>,
+	StaffGate(staff): ApprovalReadGate
+) -> SupportResult<Json<LinkSites>> {
+	let settings = state.settings.get();
+	let items = pending_sites(&state.database, &settings.support_agent).await?;
+	read_log::panel_read(
+		&state.database,
+		&staff,
+		"GET /admin/support/link-sites",
+		Reach::Many,
+		items.iter().map(|site| site.ticket_id)
+	)
+	.await;
+	Ok(Json(LinkSites {
+		total: items.len(),
+		items
+	}))
+}
+
+pub(super) fn decide_site_doc(op: TransformOperation) -> TransformOperation {
+	op.id("decideSupportLinkSite")
+		.summary("Always allow or dismiss a suggested site")
+		.description(
+			"`allow` adds the site and its subdomains to `support_agent.link_allowlist` \
+			 (`reason`, at most 500 characters, goes on its settings history row). \
+			 `dismiss` hides the site for good, even when the agent suggests it again. \
+			 Links already waiting for approval stay as they are. Answers `204`. `404` \
+			 when the site has no pending suggestion, `409 shared_host` when it or a \
+			 subdomain of it is on `support_agent.shared_hosts`. Requires \
+			 `ADMINISTRATOR`."
+		)
+		.tag("support")
+}
+
+async fn site_to_decide(
+	db: &impl ConnectionTrait,
+	agent: &SupportAgentSettings,
+	staff: &SupportStaff,
+	host: &str
+) -> SupportResult<LinkSite> {
+	if !staff.holds(perm::ADMINISTRATOR) {
+		return Err(SupportError::Forbidden(
+			"Only administrators can decide on a suggested site"
+		));
+	}
+	let host = host.trim().to_ascii_lowercase();
+	let host = guardrails::site(&host);
+	if guardrails::covers_shared(host, &agent.shared_hosts) {
+		return Err(shared_host());
+	}
+	pending_sites(db, agent)
+		.await?
+		.into_iter()
+		.find(|site| site.host == host)
+		.ok_or(SupportError::NotFound)
+}
+
+async fn dismiss_site(db: &impl ConnectionTrait, host: String) -> Result<(), DbErr> {
+	SupportDismissedLinkSites::insert(support_dismissed_link_sites::ActiveModel {
+		host: Set(host),
+		dismissed_at: Set(Utc::now().fixed_offset())
+	})
+	.on_conflict(
+		OnConflict::column(support_dismissed_link_sites::Column::Host)
+			.do_nothing()
+			.to_owned()
+	)
+	.exec_without_returning(db)
+	.await?;
+	Ok(())
+}
+
+pub(super) async fn decide_site(
+	State(state): State<ApiState>,
+	StaffGate(staff): ManageGate,
+	Path(path): Path<SitePath>,
+	Query(query): Query<ReasonQuery>,
+	Json(body): Json<DecideSite>
+) -> SupportResult<StatusCode> {
+	let reason = query.cleaned()?;
+	let settings = state.settings.get();
+	let site =
+		site_to_decide(&state.database, &settings.support_agent, &staff, &path.host)
+			.await?;
+	match body.decision {
+		SiteDecision::Allow => {
+			let data = json!({
+				"via": "link_site",
+				"ticket_id": site.ticket_id,
+				"ticket_number": site.ticket_number,
+			});
+			allow_host(&state, &site.host, data, staff.user.id, reason).await?;
+		}
+		SiteDecision::Dismiss => dismiss_site(&state.database, site.host).await?
+	}
+	Ok(StatusCode::NO_CONTENT)
 }
 
 async fn finish(state: &ApiState, ticket_id: Uuid, released: Option<Released>) {
@@ -941,7 +1149,11 @@ mod tests {
 	use tokio::sync::OnceCell;
 
 	use super::*;
-	use crate::api::support::messages::{self, NewMessage};
+	use crate::api::support::{
+		agent::reply::{AgentReply, LinkNote, open_approvals},
+		messages::{self, NewMessage},
+		staff::events::tests::staff
+	};
 
 	const URL: &str = "https://www.acer.com/support";
 
@@ -1113,5 +1325,229 @@ mod tests {
 			.await
 			.expect("test step");
 		assert!(wakes.is_empty(), "{wakes:?}");
+	}
+
+	fn notes(entries: Value, content: &str) -> Vec<LinkNote> {
+		let body: AgentReply = serde_json::from_value(
+			json!({ "turn_id": Uuid::nil(), "content": content, "links": entries })
+		)
+		.expect("a bad entry never fails the reply");
+		body.notes(content)
+	}
+
+	async fn hold_links(
+		db: &DatabaseConnection,
+		ticket: &support_tickets::Model,
+		entries: Value,
+		content: &str
+	) -> Vec<support_link_approvals::Model> {
+		let message = say(db, ticket, SupportAuthorKind::Agent, content).await;
+		hold_noted(db, message, &notes(entries, content), content).await
+	}
+
+	async fn hold_noted(
+		db: &DatabaseConnection,
+		message: support_messages::Model,
+		notes: &[LinkNote],
+		content: &str
+	) -> Vec<support_link_approvals::Model> {
+		let links = guardrails::links(content)
+			.expect("test step")
+			.into_iter()
+			.map(|link| {
+				let target = guardrails::target(&link).expect("test step");
+				(link, target)
+			})
+			.collect();
+		let agent = SupportAgentSettings::default();
+		open_approvals(db, message.ticket_id, message.id, links, notes, &agent)
+			.await
+			.expect("test step");
+		SupportLinkApprovals::find()
+			.filter(support_link_approvals::Column::MessageId.eq(message.id))
+			.order_by_asc(support_link_approvals::Column::Id)
+			.all(db)
+			.await
+			.expect("test step")
+	}
+
+	fn suggest(url: &str, reason: &str) -> Value {
+		json!([{ "url": url, "reason": reason, "suggest_site": true }])
+	}
+
+	/// A domain no other run suggested, since the listing spans every ticket.
+	fn fresh_site() -> String { format!("{}.com", Uuid::new_v4().simple()) }
+
+	async fn pending(
+		db: &DatabaseConnection,
+		agent: &SupportAgentSettings,
+		host: &str
+	) -> Option<LinkSite> {
+		let mut found = pending_sites(db, agent).await.expect("test step");
+		found.retain(|site| site.host.ends_with(host));
+		assert!(found.len() <= 1, "{found:?}");
+		found.pop()
+	}
+
+	#[tokio::test]
+	async fn link_reasons_are_cleaned_and_saved_with_the_held_link() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let rows = hold_links(
+			&db,
+			&ticket,
+			json!([
+				"junk",
+				{ "url": URL },
+				{ "url": URL, "reason": 5 },
+				{ "url": "https://other.example/x", "reason": "not in the reply" },
+				{ "url": URL, "reason": " Wifi\n\u{0}drivers\tfor a@b.com ", "suggest_site": true },
+				{ "url": "https://docs.google.com/d", "reason": "\n", "suggest_site": true },
+				{ "url": "https://www.google.com/a", "reason": "x".repeat(300), "suggest_site": true }
+			]),
+			&format!("{URL} https://docs.google.com/d https://www.google.com/a https://plain.example/")
+		)
+		.await;
+		let seen: Vec<_> = rows
+			.iter()
+			.map(|row| (row.reason.as_deref(), row.suggest_site))
+			.collect();
+		let long = "x".repeat(200);
+		assert_eq!(seen, [
+			(Some("Wifi drivers for <email>"), true),
+			(None, false),
+			(Some(long.as_str()), false),
+			(None, false)
+		]);
+		assert!(notes(Value::Null, URL).is_empty());
+		assert!(notes(json!("junk"), URL).is_empty());
+	}
+
+	#[tokio::test]
+	async fn link_reasons_survive_a_draft() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let content = format!("Look at [Acer's site]({URL}).");
+		let draft = say(&db, &ticket, SupportAuthorKind::Agent, &content).await;
+		let id = draft.id;
+		let saved = notes(suggest(URL, "Wifi drivers"), &content);
+		let mut active: support_messages::ActiveModel = draft.into();
+		active.draft_actions = Set(Some(drafts::actions(Uuid::nil(), &saved)));
+		let draft = active.update(&db).await.expect("test step");
+		drafts::queue(&db, &draft, json!({ "kind": "update", "fields": {} }))
+			.await
+			.expect("test step");
+		let draft = SupportMessages::find_by_id(id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let kept = drafts::link_notes(&draft);
+		let rows = hold_noted(&db, draft, &kept, &content).await;
+		assert_eq!(rows.len(), 1);
+		assert_eq!(rows[0].reason.as_deref(), Some("Wifi drivers"));
+		assert!(rows[0].suggest_site);
+	}
+
+	#[tokio::test]
+	async fn suggested_sites_merge_www_and_skip_allowed_and_shared_ones() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let host = fresh_site();
+		let mut agent = SupportAgentSettings::default();
+		let bare = format!("https://{host}/old");
+		hold_links(
+			&db,
+			&ticket,
+			json!([{ "url": bare, "reason": "no" }]),
+			&bare
+		)
+		.await;
+		assert!(pending(&db, &agent, &host).await.is_none());
+		hold_links(&db, &ticket, suggest(&bare, "first"), &bare).await;
+		let www = format!("https://www.{host}/new");
+		hold_links(&db, &ticket, suggest(&www, "second"), &www).await;
+		let site = pending(&db, &agent, &host).await.expect("listed");
+		assert_eq!((site.host.as_str(), site.asks), (host.as_str(), 2));
+		assert_eq!(site.reason.as_deref(), Some("second"));
+		assert_eq!((site.url.as_str(), site.ticket_id), (www.as_str(), ticket.id));
+		assert_eq!(site.ticket_number, ticket.number);
+		SupportLinkApprovals::update_many()
+			.col_expr(
+				support_link_approvals::Column::Status,
+				Expr::cust("'denied'::support_link_approval_status")
+			)
+			.filter(support_link_approvals::Column::Url.eq(site.url))
+			.exec(&db)
+			.await
+			.expect("test step");
+		let left = pending(&db, &agent, &host).await.expect("still listed");
+		assert_eq!((left.asks, left.reason.as_deref()), (1, Some("first")));
+		agent.shared_hosts.push(format!("files.{host}"));
+		assert!(pending(&db, &agent, &host).await.is_none());
+		agent.shared_hosts.pop();
+		agent.link_allowlist.push(host.clone());
+		assert!(pending(&db, &agent, &host).await.is_none());
+	}
+
+	#[tokio::test]
+	async fn only_admins_decide_on_sites_that_were_suggested() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let host = fresh_site();
+		let url = format!("https://{host}/a");
+		let agent = SupportAgentSettings::default();
+		let admin = staff(perm::ADMINISTRATOR);
+		let decide = async |staff: &SupportStaff, host: &str| {
+			site_to_decide(&db, &agent, staff, host).await
+		};
+		assert!(matches!(
+			decide(&admin, &host).await,
+			Err(SupportError::NotFound)
+		));
+		hold_links(&db, &ticket, suggest(&url, "drivers"), &url).await;
+		assert!(matches!(
+			decide(&staff(perm::MANAGE_SUPPORT), &host).await,
+			Err(SupportError::Forbidden(_))
+		));
+		let refused = decide(&admin, "docs.google.com").await.expect_err("shared");
+		assert!(
+			format!("{refused:?}").contains("shared_host"),
+			"{refused:?}"
+		);
+		let site = decide(&admin, &format!("WWW.{host}"))
+			.await
+			.expect("pending");
+		assert_eq!(site.host, host);
+	}
+
+	#[tokio::test]
+	async fn a_dismissed_site_stays_dismissed() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let host = fresh_site();
+		let url = format!("https://www.{host}/a");
+		let agent = SupportAgentSettings::default();
+		hold_links(&db, &ticket, suggest(&url, "drivers"), &url).await;
+		let site = pending(&db, &agent, &host).await.expect("listed");
+		dismiss_site(&db, site.host.clone())
+			.await
+			.expect("test step");
+		dismiss_site(&db, site.host).await.expect("twice is fine");
+		SupportLinkApprovals::delete_many()
+			.filter(support_link_approvals::Column::TicketId.eq(ticket.id))
+			.exec(&db)
+			.await
+			.expect("test step");
+		hold_links(&db, &ticket, suggest(&url, "again"), &url).await;
+		assert!(pending(&db, &agent, &host).await.is_none());
+		let refused =
+			site_to_decide(&db, &agent, &staff(perm::ADMINISTRATOR), &host).await;
+		assert!(matches!(refused, Err(SupportError::NotFound)));
 	}
 }

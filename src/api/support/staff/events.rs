@@ -392,13 +392,13 @@ pub(super) async fn events(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::api::support) mod tests {
 	use chrono::Utc;
 	use entities::{sea_orm_active_enums::SharedEmotePrivacy, user};
 
 	use super::*;
 
-	fn staff(bits: u64) -> SupportStaff {
+	pub(in crate::api::support) fn staff(bits: u64) -> SupportStaff {
 		SupportStaff {
 			user: user::Model {
 				id: 1,

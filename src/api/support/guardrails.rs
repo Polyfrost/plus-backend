@@ -305,6 +305,22 @@ pub(super) fn shared(host: &str, shared_hosts: &[String]) -> bool {
 		.any(|entry| host_matches(host, &entry.trim().to_ascii_lowercase()))
 }
 
+/// `www.x.com` and `x.com` are one site, but `www.com` isn't all of `.com`.
+pub(super) fn site(host: &str) -> &str {
+	host.strip_prefix("www.")
+		.filter(|rest| rest.contains('.'))
+		.unwrap_or(host)
+}
+
+/// An allowed site covers its subdomains, so allowing `google.com` would open
+/// `docs.google.com` too.
+pub(super) fn covers_shared(site: &str, shared_hosts: &[String]) -> bool {
+	shared(site, shared_hosts)
+		|| shared_hosts
+			.iter()
+			.any(|entry| host_matches(&entry.trim().to_ascii_lowercase(), site))
+}
+
 pub(super) fn build_page(target: &Target, public_url: &str) -> Option<Option<Uuid>> {
 	let own = self::target(public_url)?;
 	if target.host != own.host {
@@ -481,6 +497,7 @@ mod tests {
 		allowed,
 		build_page,
 		capped,
+		covers_shared,
 		has_phrase,
 		likely_cause_line,
 		link_text,
@@ -489,6 +506,7 @@ mod tests {
 		noted,
 		person_reason,
 		shared,
+		site,
 		target,
 		without_link
 	};
@@ -555,6 +573,10 @@ mod tests {
 		);
 		assert!(shared("gist.github.com", &agent.shared_hosts));
 		assert!(!shared("polyfrost.org", &agent.shared_hosts));
+		assert!(covers_shared("google.com", &agent.shared_hosts));
+		assert!(!covers_shared("acer.com", &agent.shared_hosts));
+		assert_eq!(site("www.acer.com"), "acer.com");
+		assert_eq!(site("www.com"), "www.com");
 	}
 
 	#[test]

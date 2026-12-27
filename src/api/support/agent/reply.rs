@@ -33,8 +33,8 @@ use sea_orm::{
 	TransactionTrait,
 	sea_query::Expr
 };
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
@@ -65,6 +65,7 @@ use crate::{
 			messages::{self, NewMessage},
 			persona,
 			player::announce_messages,
+			redaction,
 			requests as ticket_requests,
 			settings::SupportAgentSettings,
 			staff::{
@@ -80,6 +81,15 @@ pub(super) const HELD_REPLY: &str = "held_reply";
 const GUARDRAIL: &str = "guardrail";
 const APPLIED: &str = "applied";
 const WAITING: &str = "waiting";
+const MAX_LINK_REASON_CHARS: usize = 200;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub(super) struct LinkNote {
+	url: String,
+	reason: String,
+	#[serde(default)]
+	suggest_site: bool
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct AgentReply {
@@ -90,7 +100,54 @@ pub(super) struct AgentReply {
 	#[serde(default)]
 	macro_resolve: bool,
 	#[serde(default)]
-	offers_fix: bool
+	offers_fix: bool,
+	#[serde(default, deserialize_with = "readable_notes")]
+	links: Vec<LinkNote>
+}
+
+/// Skips entries that don't parse, so a bad one never fails the reply.
+fn readable_notes<'de, D: Deserializer<'de>>(
+	deserializer: D
+) -> Result<Vec<LinkNote>, D::Error> {
+	let Value::Array(entries) = Value::deserialize(deserializer)? else {
+		return Ok(Vec::new());
+	};
+	Ok(entries
+		.into_iter()
+		.filter_map(|entry| serde_json::from_value(entry).ok())
+		.collect())
+}
+
+impl AgentReply {
+	/// The cleaned notes for links that are in the reply, at most one each.
+	pub(super) fn notes(&self, content: &str) -> Vec<LinkNote> {
+		guardrails::links(content)
+			.unwrap_or_default()
+			.into_iter()
+			// Postgres rejects a NUL in JSON.
+			.filter(|url| !url.contains(char::is_control))
+			.filter_map(|url| {
+				let note = self.links.iter().find(|note| note.url.trim() == url)?;
+				Some(LinkNote {
+					reason: clean_reason(&note.reason),
+					suggest_site: note.suggest_site,
+					url
+				})
+			})
+			.collect()
+	}
+}
+
+fn clean_reason(raw: &str) -> String {
+	let words: Vec<&str> = raw
+		.split(|c: char| c.is_whitespace() || c.is_control())
+		.filter(|word| !word.is_empty())
+		.collect();
+	let clean: String = redaction::redact(&words.join(" "))
+		.chars()
+		.take(MAX_LINK_REASON_CHARS)
+		.collect();
+	clean.trim().to_owned()
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -115,7 +172,11 @@ pub(super) fn reply_doc(op: TransformOperation) -> TransformOperation {
 			 a promise of money, items or a refund, or a build page that isn't this ticket's keeps the reply as \
 			 an internal note and hands the ticket off (`409 guardrail`). A link off \
 			 the allowlist holds the reply for staff approval and answers `delivery: \
-			 held` with `held: link_approval` and `approval_ids`. In `shadow` and \
+			 held` with `held: link_approval` and `approval_ids`. `links` tells staff \
+			 why such a link is needed: `reason` is redacted and cut to 200 characters, \
+			 and `suggest_site` asks an administrator to always allow the site (ignored \
+			 for sites on or above `support_agent.shared_hosts`). Entries match by exact \
+			 `url`; one that matches no held link or can't be read is ignored. In `shadow` and \
 			 `draft` modes the reply is saved as an agent draft (`delivery: draft`) and \
 			 the turn's later actions wait with it. `409 turn_stale` when the turn no \
 			 longer holds the ticket, `422 too_long` over the message limit. \
@@ -234,6 +295,7 @@ pub(super) async fn open_approvals(
 	ticket_id: Uuid,
 	message_id: i64,
 	links: Vec<(String, Target)>,
+	notes: &[LinkNote],
 	agent: &SupportAgentSettings
 ) -> SupportResult<Vec<Uuid>> {
 	let now = Utc::now().fixed_offset();
@@ -244,6 +306,12 @@ pub(super) async fn open_approvals(
 	let mut approval_ids = Vec::with_capacity(links.len());
 	for (url, target) in links {
 		let id = Uuid::now_v7();
+		let note = notes.iter().find(|note| note.url == url);
+		let suggest_site = note.is_some_and(|note| note.suggest_site)
+			&& !guardrails::covers_shared(
+				guardrails::site(&target.host),
+				&agent.shared_hosts
+			);
 		SupportLinkApprovals::insert(support_link_approvals::ActiveModel {
 			id: Set(id),
 			ticket_id: Set(ticket_id),
@@ -255,7 +323,11 @@ pub(super) async fn open_approvals(
 			always_allow: Set(false),
 			created_at: Set(now),
 			expires_at: Set(now + timeout),
-			decided_at: Set(None)
+			decided_at: Set(None),
+			reason: Set(note
+				.map(|note| note.reason.clone())
+				.filter(|reason| !reason.is_empty())),
+			suggest_site: Set(suggest_site)
 		})
 		.exec(db)
 		.await?;
@@ -383,6 +455,7 @@ pub(super) async fn reply(
 		.ok_or(SupportError::NotFound)?;
 	let filled = fill_player(&body.content, &contact.display_name);
 	let content = checked_text(&filled, max_chars)?;
+	let notes = body.notes(content);
 	mark_replied(&txn, held.turn.id).await?;
 	held::drop_held(&txn, held.ticket.id, "rewritten").await?;
 	let asked_files = requests::unannounced(&txn, &held.turn).await?;
@@ -403,8 +476,7 @@ pub(super) async fn reply(
 		let message = messages::insert(&txn, cipher, new_message(true)).await?;
 		let mut active: support_messages::ActiveModel = message.into();
 		active.draft_state = Set(Some(SupportDraftState::Pending));
-		active.draft_actions =
-			Set(Some(json!({ "turn_id": held.turn.id, "actions": [] })));
+		active.draft_actions = Set(Some(drafts::actions(held.turn.id, &notes)));
 		let message = active.update(&txn).await?;
 		if let Some(fields) = &resolve {
 			update::wait_with(
@@ -479,7 +551,7 @@ pub(super) async fn reply(
 			active.delivery = Set(SupportMessageDelivery::Held);
 			let message = active.update(&txn).await?;
 			let approval_ids =
-				open_approvals(&txn, ticket.id, message.id, links, agent).await?;
+				open_approvals(&txn, ticket.id, message.id, links, &notes, agent).await?;
 			if let Some(fields) = &resolve {
 				update::wait_with(
 					&txn,

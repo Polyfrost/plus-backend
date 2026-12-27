@@ -54,6 +54,7 @@ use crate::{
 				releases,
 				reply::{
 					Check,
+					LinkNote,
 					announce_approvals,
 					check_links,
 					fail_guardrail,
@@ -133,6 +134,18 @@ pub(super) async fn act(
 		.await?
 		.map(|draft| Act::Draft(Box::new(draft)))
 		.ok_or_else(reply_first)
+}
+
+pub(super) fn actions(turn_id: Uuid, links: &[LinkNote]) -> Value {
+	json!({ "turn_id": turn_id, "actions": [], "links": links })
+}
+
+pub(super) fn link_notes(draft: &support_messages::Model) -> Vec<LinkNote> {
+	draft
+		.draft_actions
+		.as_ref()
+		.and_then(|value| Vec::deserialize(value.get("links")?).ok())
+		.unwrap_or_default()
 }
 
 pub(super) async fn queue(
@@ -560,6 +573,7 @@ pub(super) async fn send(
 			Err(guardrail_failed())
 		}
 		Check::Approve(links) => {
+			let notes = link_notes(&draft);
 			let mut active: support_messages::ActiveModel = draft.into();
 			active.internal = Set(false);
 			active.delivery = Set(SupportMessageDelivery::Held);
@@ -569,6 +583,7 @@ pub(super) async fn send(
 				ticket.id,
 				message.id,
 				links,
+				&notes,
 				&settings.support_agent
 			)
 			.await?;
