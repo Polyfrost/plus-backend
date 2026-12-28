@@ -142,6 +142,7 @@ pub use super::support_alerts::Entity as SupportAlerts;
 pub use super::support_attachments::Entity as SupportAttachments;
 pub use super::support_contacts::Entity as SupportContacts;
 pub use super::support_deliveries::Entity as SupportDeliveries;
+pub use super::support_dismissed_link_sites::Entity as SupportDismissedLinkSites;
 pub use super::support_dm_choices::Entity as SupportDmChoices;
 pub use super::support_events::Entity as SupportEvents;
 pub use super::support_feed::Entity as SupportFeed;

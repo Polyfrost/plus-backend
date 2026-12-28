@@ -3,18 +3,21 @@ use std::cmp::Reverse;
 use chrono::Utc;
 use entities::{
 	prelude::*,
-	sea_orm_active_enums::SupportChannel,
+	sea_orm_active_enums::{SupportAuthorKind, SupportChannel},
 	support_events,
+	support_messages,
 	support_tickets
 };
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
+	ConnectionTrait,
 	DatabaseConnection,
 	DbErr,
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
+	QueryOrder,
 	QuerySelect,
 	Set,
 	TransactionTrait,
@@ -23,11 +26,15 @@ use sea_orm::{
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::api::support::events;
+use crate::{
+	api::support::{SupportResult, events},
+	utils::encryption::MessageCipher
+};
 
 const FALLBACK: &str = "en";
 const MIN_SCORE: usize = 2;
 const MAX_TAG_CHARS: usize = 35;
+const RECENT_MESSAGES: u64 = 10;
 
 const WORDS: &[(&str, &[&str])] = &[
 	("en", &[
@@ -115,6 +122,11 @@ pub(in crate::api) fn for_new_ticket(
 }
 
 pub(in crate::api) fn detect(text: &str) -> &'static str {
+	detect_clear(text).unwrap_or(FALLBACK)
+}
+
+/// `None` when the text doesn't clearly match one language.
+fn detect_clear(text: &str) -> Option<&'static str> {
 	let text = text.to_lowercase();
 	let (mut latin, mut cyrillic) = (0usize, 0usize);
 	for ch in text.chars().filter(|ch| ch.is_alphabetic()) {
@@ -125,11 +137,7 @@ pub(in crate::api) fn detect(text: &str) -> &'static str {
 		}
 	}
 	if cyrillic > latin {
-		return if text.contains(UKRAINIAN) {
-			FALLBACK
-		} else {
-			"ru"
-		};
+		return (!text.contains(UKRAINIAN)).then_some("ru");
 	}
 	let words: Vec<&str> = text
 		.split(|ch: char| !(ch.is_alphanumeric() || ch == '\''))
@@ -151,8 +159,9 @@ pub(in crate::api) fn detect(text: &str) -> &'static str {
 		.collect();
 	scores.sort_by_key(|entry| Reverse(entry.1));
 	match scores.as_slice() {
-		[(best, score), (_, second), ..] if *score >= MIN_SCORE && score > second => best,
-		_ => FALLBACK
+		[(best, score), (_, second), ..] if *score >= MIN_SCORE && score > second =>
+			Some(best),
+		_ => None
 	}
 }
 
@@ -179,13 +188,64 @@ pub(in crate::api) fn from_locale(raw: &str) -> Option<String> {
 }
 
 pub(in crate::api) const SET_BY_STAFF: &str = "staff";
+const SET_BY_AGENT: &str = "agent";
 const SET_BY_DISCORD_LOCALE: &str = "discord_locale";
 
+/// Whether staff or the agent picked the ticket's language.
+pub(super) async fn is_chosen(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	let chosen = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq("language"))
+		.filter(Expr::cust_with_values(
+			"support_events.data->>'by' IN ($1, $2)",
+			[SET_BY_STAFF, SET_BY_AGENT]
+		))
+		.count(db)
+		.await?;
+	Ok(chosen > 0)
+}
+
+/// The language the player clearly writes in.
+async fn written(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket_id: Uuid
+) -> SupportResult<Option<&'static str>> {
+	let rows = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::Internal.eq(false))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.order_by_desc(support_messages::Column::Id)
+		.limit(RECENT_MESSAGES)
+		.all(db)
+		.await?;
+	let mut text = String::new();
+	for row in rows {
+		match cipher.decrypt(&row.content) {
+			Ok(content) => {
+				text.push_str(&content);
+				text.push('\n');
+			}
+			Err(error) => {
+				tracing::error!(%error, message = row.id, "could not read a message");
+			}
+		}
+	}
+	Ok(detect_clear(&text))
+}
+
+/// Discord's language is only a guess, so what the player writes and what staff
+/// or the agent picked win over it.
 pub(super) async fn apply_interaction_locale(
 	db: &DatabaseConnection,
+	cipher: &MessageCipher,
 	ticket_id: Uuid,
 	locale: Option<&str>
-) -> Result<Option<support_tickets::Model>, DbErr> {
+) -> SupportResult<Option<support_tickets::Model>> {
 	let Some(language) = locale.and_then(from_locale) else {
 		return Ok(None);
 	};
@@ -202,15 +262,11 @@ pub(super) async fn apply_interaction_locale(
 	{
 		return Ok(None);
 	}
-	let set_by_staff = SupportEvents::find()
-		.filter(support_events::Column::TicketId.eq(ticket.id))
-		.filter(support_events::Column::Kind.eq("language"))
-		.filter(Expr::cust_with_values("support_events.data->>'by' = $1", [
-			SET_BY_STAFF
-		]))
-		.count(&txn)
-		.await?;
-	if set_by_staff > 0 {
+	if is_chosen(&txn, ticket.id).await?
+		|| written(&txn, cipher, ticket.id)
+			.await?
+			.is_some_and(|written| written != language)
+	{
 		return Ok(None);
 	}
 	let previous = ticket.language.clone();
@@ -233,8 +289,78 @@ pub(super) async fn apply_interaction_locale(
 #[cfg(test)]
 mod tests {
 	use entities::sea_orm_active_enums::SupportChannel;
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ConnectionTrait, Database, DatabaseConnection};
+	use serde_json::json;
+	use uuid::Uuid;
 
-	use super::{WORDS, detect, for_new_ticket, from_locale};
+	use super::{
+		MessageCipher,
+		WORDS,
+		apply_interaction_locale,
+		detect,
+		events,
+		for_new_ticket,
+		from_locale
+	};
+
+	fn cipher() -> MessageCipher {
+		MessageCipher::from_config("a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "a")
+			.expect("test step")
+			.expect("test step")
+	}
+
+	async fn press(db: &DatabaseConnection, id: Uuid, locale: &str) -> Option<String> {
+		apply_interaction_locale(db, &cipher(), id, Some(locale))
+			.await
+			.expect("test step")
+			.and_then(|ticket| ticket.language)
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	async fn ticket(said: &str) -> Option<(DatabaseConnection, Uuid)> {
+		let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let id = Uuid::new_v4();
+		let said = cipher().encrypt(said);
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+			 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 language) VALUES ('{id}', '{id}', 'discord', 'open', 'en'); INSERT INTO \
+			 support_messages (ticket_id, author_kind, channel, content) VALUES \
+			 ('{id}', 'contact', 'discord', '{said}')"
+		))
+		.await
+		.expect("test step");
+		Some((db, id))
+	}
+
+	#[tokio::test]
+	async fn the_discord_locale_never_replaces_a_language_the_agent_set() {
+		let Some((db, id)) = ticket("hi").await else {
+			return;
+		};
+		assert_eq!(press(&db, id, "de").await.as_deref(), Some("de"));
+		let data = json!({ "from": "de", "to": "en", "by": "agent" });
+		events::write(&db, id, None, "language", data)
+			.await
+			.expect("test step");
+		assert_eq!(press(&db, id, "fr").await, None);
+	}
+
+	#[tokio::test]
+	async fn the_discord_locale_never_replaces_the_language_the_player_writes() {
+		let Some((db, id)) = ticket("my game keeps crashing when i join").await else {
+			return;
+		};
+		assert_eq!(press(&db, id, "de").await, None);
+		let Some((db, id)) = ticket("mein Spiel stürzt ab wenn ich joine").await else {
+			return;
+		};
+		assert_eq!(press(&db, id, "fr").await, None);
+		assert_eq!(press(&db, id, "de").await.as_deref(), Some("de"));
+	}
 
 	#[test]
 	fn first_messages_are_detected() {

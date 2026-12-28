@@ -131,10 +131,11 @@ const MATCHING_ISSUE_SQL: &str =
 	 t.id <> $2 AND i.state = 'open' AND i.number IS NOT NULL AND i.gone_at IS NULL AND \
 	 ($3::text IS NULL OR t.log_summary ->> 'suspected_mod' IS NULL OR \
 	 lower(t.log_summary ->> 'suspected_mod') = lower($3::text)) AND NOT EXISTS (SELECT \
-	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) AND NOT \
-	 EXISTS (SELECT 1 FROM issue_fingerprints f JOIN github_issues g ON g.id = f.issue_id \
-	 WHERE g.support_issue_id = i.id AND f.fingerprint = $4::text AND f.removed_at IS NOT \
-	 NULL) GROUP BY i.id ORDER BY count(*) DESC, max(l.created_at) DESC LIMIT 1";
+	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) AND \
+	 NOT EXISTS (SELECT 1 FROM issue_fingerprints f JOIN github_issues g ON g.id = \
+	 f.issue_id WHERE g.support_issue_id = i.id AND f.fingerprint = $4::text AND \
+	 f.removed_at IS NOT NULL) GROUP BY i.id ORDER BY count(*) DESC, max(l.created_at) \
+	 DESC LIMIT 1";
 
 #[derive(Debug, FromQueryResult)]
 struct WorkRow {
@@ -351,6 +352,7 @@ pub(super) struct AgentReleaseWatch {
 pub(super) struct AgentTicketView {
 	id: Uuid,
 	number: i64,
+	subject: String,
 	source: SupportChannel,
 	status: SupportTicketStatus,
 	owner: AgentOwner,
@@ -404,9 +406,8 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 `support_agent_issues`, oldest first. `projects` names the ticket's \
 			 projects, `linked` says whether the player linked a Minecraft account, and \
 			 `release_watches` lists the watches that haven't fired yet, with the ids \
-			 `remove_release_watch` takes. `409 \
-			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
-			 mode is `off`."
+			 `remove_release_watch` takes. `409 not_agent_owned` when the agent can't \
+			 act on the ticket, `403` when its mode is `off`."
 		)
 		.tag("support-agent")
 }
@@ -538,6 +539,24 @@ async fn maintainer_only(db: &impl ConnectionTrait, user_id: i32) -> SupportResu
 		&& bits & STAFF_BITS == 0)
 }
 
+/// The names of files staff attach are shown without screening. What's inside
+/// is still screened, because staff also pass on files they got from a player.
+/// A maintainer doesn't count, and neither does someone who isn't staff
+/// anymore.
+pub(super) async fn sent_by_staff(
+	db: &impl ConnectionTrait,
+	message: &support_messages::Model
+) -> SupportResult<bool> {
+	let Some(id) = message
+		.author_user_id
+		.filter(|_| message.author_kind == SupportAuthorKind::Staff)
+	else {
+		return Ok(false);
+	};
+	let bits = union(&roles_of(db, id).await?);
+	Ok(bits & (perm::ADMINISTRATOR | STAFF_BITS) != 0)
+}
+
 pub(super) fn shown_to_agent(row: &support_messages::Model) -> bool {
 	row.deleted_at.is_none()
 		&& !row.awaiting_choice
@@ -636,6 +655,14 @@ pub(super) async fn get(
 	{
 		if !maintainers.contains(&id) && maintainer_only(db, id).await? {
 			maintainers.insert(id);
+		}
+	}
+	let mut staff_files = HashSet::new();
+	for row in &rows {
+		if let Some(ids) = files.get(&row.id)
+			&& sent_by_staff(db, row).await?
+		{
+			staff_files.extend(ids.iter().copied());
 		}
 	}
 	let mut messages = Vec::new();
@@ -788,6 +815,11 @@ pub(super) async fn get(
 	Ok(Json(AgentTicketView {
 		id: ticket.id,
 		number: ticket.number,
+		subject: if filter::check(&ticket.subject, list).is_some() {
+			copy::SCREEN_WITHHELD.to_owned()
+		} else {
+			ticket.subject.clone()
+		},
 		source: ticket.source,
 		status: ticket.status,
 		owner,
@@ -827,6 +859,8 @@ pub(super) async fn get(
 					.get(&attachment.id)
 					.map(|item| known.seen(item, &attachment.file_name))
 				{
+					_ if staff_files.contains(&attachment.id) =>
+						attachment.file_name.clone(),
 					Some(Seen::Clean) => attachment.file_name.clone(),
 					_ => copy::SCREEN_WITHHELD.to_owned()
 				},
@@ -935,11 +969,10 @@ pub(super) fn handoff_doc(op: TransformOperation) -> TransformOperation {
 			 tag, `summary` is kept as an internal handoff note, and the player gets \
 			 the handoff line (a system line when the agent hasn't replied yet). \
 			 `reason` is a short snake_case code; any other text is kept as `detail` \
-			 with reason `other`. `detail` is an optional plain reason staff see as \
-			 the ticket's `handoff_detail`, cut at 500 characters. `409 turn_stale` \
-			 when the turn no \
-			 longer holds the ticket, `409 gathering_only` during info-gathering, `409 \
-			 not_agent_owned` when the agent doesn't own it."
+			 with reason `other`. `detail` is an optional plain reason staff see as the \
+			 ticket's `handoff_detail`, cut at 500 characters. `409 turn_stale` when \
+			 the turn no longer holds the ticket, `409 gathering_only` during \
+			 info-gathering, `409 not_agent_owned` when the agent doesn't own it."
 		)
 		.tag("support-agent")
 }
@@ -961,7 +994,10 @@ pub(super) async fn handoff(
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	let (reason, detail) = if valid_reason(&body.reason) {
-		(body.reason.as_str(), handoff::detail(body.detail.as_deref()))
+		(
+			body.reason.as_str(),
+			handoff::detail(body.detail.as_deref())
+		)
 	} else {
 		(
 			OTHER_REASON,
@@ -1080,7 +1116,70 @@ pub(super) async fn history(
 
 #[cfg(test)]
 mod tests {
-	use super::valid_reason;
+	use entities::{prelude::*, support_messages};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ColumnTrait,
+		ConnectionTrait,
+		Database,
+		EntityTrait,
+		QueryFilter,
+		QueryOrder
+	};
+	use uuid::Uuid;
+
+	use super::{sent_by_staff, valid_reason};
+	use crate::api::permissions::perm;
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn only_current_staff_count_as_staff() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let ticket = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
+			 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{ticket}', '{ticket}', 'discord', 'open')"
+		))
+		.await
+		.expect("test step");
+		for (bits, kind, expected) in [
+			(perm::MANAGE_SUPPORT, "staff", true),
+			(perm::SUPPORT_DEV, "staff", false),
+			(0, "staff", false),
+			(perm::MANAGE_SUPPORT, "contact", false)
+		] {
+			let name = Uuid::new_v4();
+			db.execute_unprepared(&format!(
+				"WITH author AS (INSERT INTO \"user\" (minecraft_uuid) VALUES \
+				 ('{name}') RETURNING id), granted AS (INSERT INTO role (name, \
+				 position, permissions) VALUES ('{name}', 1, {bits}) RETURNING id), \
+				 held AS (INSERT INTO support_messages (ticket_id, author_kind, \
+				 author_user_id, channel, content, internal, to_agent) SELECT \
+				 '{ticket}', '{kind}'::support_author_kind, id, 'discord', '', true, \
+				 true FROM author) INSERT INTO user_role (user_id, role_id) SELECT \
+				 author.id, granted.id FROM author, granted"
+			))
+			.await
+			.expect("test step");
+			let message = SupportMessages::find()
+				.order_by_desc(support_messages::Column::Id)
+				.filter(support_messages::Column::TicketId.eq(ticket))
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			assert_eq!(
+				sent_by_staff(&db, &message).await.expect("test step"),
+				expected,
+				"{kind} {bits}"
+			);
+		}
+	}
 
 	#[test]
 	fn handoff_reasons_are_short_codes() {

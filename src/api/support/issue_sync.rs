@@ -1,5 +1,6 @@
 use std::{
 	collections::HashSet,
+	slice,
 	sync::LazyLock,
 	time::{Duration, Instant}
 };
@@ -74,7 +75,16 @@ use crate::api::{
 		messages::{self, NewMessage},
 		player::announce_ticket,
 		push::{self, Audience, PushKind},
-		releases::{self, Delivered, SOURCE_NONE, WATCH_EVENT, after_deliver, deliver},
+		releases::{
+			self,
+			Delivered,
+			LINKED_AGAIN,
+			LINKED_FIRST,
+			SOURCE_NONE,
+			WATCH_EVENT,
+			after_deliver,
+			deliver
+		},
 		snooze,
 		staff::issue_admin::retry_filings,
 		tracker::{attach_later, force_later},
@@ -528,6 +538,35 @@ pub(super) async fn lock_issue(
 	Err(SupportError::Unavailable)
 }
 
+/// Whether the issue was closed again and nobody said yet which version has the
+/// new fix. Answering that adds the watches for it.
+pub(super) async fn fix_outdated(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model
+) -> Result<bool, DbErr> {
+	let questions = SupportNeedsYou::find()
+		.filter(support_needs_you::Column::IssueId.eq(issue.id))
+		.filter(support_needs_you::Column::Kind.eq(FIXED_VERSION))
+		.all(db)
+		.await?;
+	Ok(questions.iter().any(|question| question.done_at.is_none())
+		&& (issue.fixed_in_version.is_some()
+			|| questions.iter().any(|question| question.done_at.is_some())))
+}
+
+pub(super) async fn forget_outdated_fix(
+	db: &impl ConnectionTrait,
+	issue: support_issues::Model
+) -> Result<support_issues::Model, DbErr> {
+	if !fix_outdated(db, &issue).await? {
+		return Ok(issue);
+	}
+	let mut active: support_issues::ActiveModel = issue.into();
+	active.fixed_in_version = Set(None);
+	active.fixed_mod_id = Set(None);
+	active.update(db).await
+}
+
 pub(super) async fn ask(
 	db: &impl ConnectionTrait,
 	kind: &str,
@@ -755,15 +794,15 @@ async fn told_fixed(
 	let Some(project_id) = issue.project_id else {
 		return Ok(false);
 	};
-	let fired = SupportReleaseWatches::find()
+	let told = SupportReleaseWatches::find()
 		.filter(support_release_watches::Column::TicketId.eq(ticket.id))
 		.filter(support_release_watches::Column::ProjectId.eq(project_id))
 		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 		.filter(support_release_watches::Column::IssueId.eq(issue.id))
-		.filter(support_release_watches::Column::FiredAt.is_not_null())
+		.filter(releases::told_filter())
 		.count(db)
 		.await?;
-	Ok(fired > 0)
+	Ok(told > 0)
 }
 
 pub(super) async fn after_fix(
@@ -968,7 +1007,8 @@ pub(super) async fn add_watches(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model,
 	tickets: &[support_tickets::Model],
-	actor: Option<i32>
+	actor: Option<i32>,
+	staff_link: bool
 ) -> Result<Vec<Uuid>, DbErr> {
 	let Some(project_id) = issue.project_id else {
 		return Ok(Vec::new());
@@ -977,26 +1017,47 @@ pub(super) async fn add_watches(
 		return Ok(Vec::new());
 	};
 	let version = match (&issue.fixed_in_version, project.release_source.as_str()) {
-		(Some(version), _) => version.clone(),
-		(None, SOURCE_NONE) => String::new(),
-		(None, _) => return Ok(Vec::new())
+		(Some(version), _) => Some(version.clone()),
+		(None, SOURCE_NONE) => Some(String::new()),
+		(None, _) => None
 	};
+	let owed: HashSet<Uuid> = releases::owed(db, issue.id)
+		.await?
+		.into_iter()
+		.map(|watch| watch.id)
+		.collect();
 	let mut added = Vec::new();
 	for ticket in tickets {
 		if incidents::covers_issue(db, ticket, Some(issue.id)).await? {
 			continue;
 		}
-		let watches = SupportReleaseWatches::find()
+		let (owed, watches): (Vec<_>, Vec<_>) = SupportReleaseWatches::find()
 			.filter(support_release_watches::Column::TicketId.eq(ticket.id))
 			.filter(support_release_watches::Column::ProjectId.eq(project_id))
 			.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
 			.filter(support_release_watches::Column::IssueId.eq(issue.id))
 			.all(db)
-			.await?;
+			.await?
+			.into_iter()
+			.partition(|watch| owed.contains(&watch.id));
+		let relinked = !owed.is_empty();
+		let linked = if relinked {
+			Some(LINKED_AGAIN)
+		} else {
+			staff_link.then_some(LINKED_FIRST)
+		};
+		// a fix can also be marked as shipped without a version
+		let Some(version) = version.clone().or_else(|| relinked.then(String::new)) else {
+			continue;
+		};
 		if watches.iter().any(|watch| {
-			// an open watch still has to take over the new text for its message
-			let same = watch.version == version
-				|| watch.fired_at.is_some() && same_version(&watch.version, &version);
+			// an open watch still has to take over the new text for its
+			// message, and that staff linked the ticket
+			let same = if watch.fired_at.is_some() {
+				same_version(&watch.version, &version)
+			} else {
+				watch.version == version && linked.is_none()
+			};
 			same && watch.mod_id == issue.fixed_mod_id
 		}) {
 			continue;
@@ -1006,7 +1067,7 @@ pub(super) async fn add_watches(
 			active.version = Set(version.clone());
 			active.mod_id = Set(issue.fixed_mod_id.clone());
 			let watch = active.update(db).await?;
-			watch_event(db, &watch, issue.id, actor, "updated").await?;
+			watch_event(db, &watch, issue.id, actor, "updated", linked).await?;
 			added.push(watch.id);
 			continue;
 		}
@@ -1025,7 +1086,7 @@ pub(super) async fn add_watches(
 		}
 		.insert(db)
 		.await?;
-		watch_event(db, &watch, issue.id, actor, "added").await?;
+		watch_event(db, &watch, issue.id, actor, "added", linked).await?;
 		added.push(watch.id);
 	}
 	Ok(added)
@@ -1036,7 +1097,8 @@ async fn watch_event(
 	watch: &support_release_watches::Model,
 	issue_id: Uuid,
 	actor: Option<i32>,
-	action: &str
+	action: &str,
+	linked: Option<&str>
 ) -> Result<(), DbErr> {
 	events::write(
 		db,
@@ -1050,13 +1112,45 @@ async fn watch_event(
 			"version": watch.version,
 			"source": SupportWatchSource::Issue,
 			"issue_id": issue_id,
+			"linked": linked,
 		})
 	)
 	.await?;
 	Ok(())
 }
 
-pub(super) async fn shipped_watches(
+/// Adds the watch a ticket gets when it's linked to an issue closed as
+/// completed, and returns it if it has to fire right away. Without an `actor`
+/// the support agent linked it, and an old ticket's message stays held back.
+pub(super) async fn linked_watches(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model,
+	ticket: &support_tickets::Model,
+	actor: Option<i32>
+) -> Result<Vec<Uuid>, DbErr> {
+	if fix_outdated(db, issue).await? {
+		return Ok(Vec::new());
+	}
+	let version = issue.fixed_in_version.as_deref().unwrap_or_default();
+	// the release already reached the player when the message was held back
+	let reached = releases::owed(db, issue.id).await?.iter().any(|watch| {
+		watch.ticket_id == ticket.id
+			&& Some(watch.project_id) == issue.project_id
+			&& watch.mod_id == issue.fixed_mod_id
+			&& same_version(&watch.version, version)
+	});
+	if issue.fixed_in_version.is_none() && !reached {
+		return Ok(Vec::new());
+	}
+	let added =
+		add_watches(db, issue, slice::from_ref(ticket), actor, actor.is_some()).await?;
+	if reached {
+		return Ok(added);
+	}
+	shipped_watches(db, issue, added).await
+}
+
+async fn shipped_watches(
 	db: &impl ConnectionTrait,
 	issue: &support_issues::Model,
 	added: Vec<Uuid>
@@ -1071,11 +1165,22 @@ pub(super) async fn shipped_watches(
 			.is_some_and(|project| project.release_source == SOURCE_NONE),
 		None => false
 	};
-	if none_project && shipped_already(db, issue).await? {
-		Ok(added)
-	} else {
-		Ok(Vec::new())
+	if !none_project {
+		return Ok(Vec::new());
 	}
+	let version = issue.fixed_in_version.as_deref().unwrap_or_default();
+	let shipped = SupportReleaseWatches::find()
+		.filter(support_release_watches::Column::Source.eq(SupportWatchSource::Issue))
+		.filter(support_release_watches::Column::IssueId.eq(issue.id))
+		.filter(support_release_watches::Column::ProjectId.eq(issue.project_id))
+		.filter(support_release_watches::Column::FiredAt.is_not_null())
+		.all(db)
+		.await?
+		.iter()
+		.any(|watch| {
+			watch.mod_id == issue.fixed_mod_id && same_version(&watch.version, version)
+		});
+	Ok(if shipped { added } else { Vec::new() })
 }
 
 pub(super) async fn fire_watches(state: &ApiState, watch_ids: &[Uuid]) {
@@ -1177,7 +1282,7 @@ pub(super) async fn move_tickets(
 			SupportReleaseWatches::delete_by_id(watch.id)
 				.exec(db)
 				.await?;
-			watch_event(db, &watch, from.id, actor, "removed").await?;
+			watch_event(db, &watch, from.id, actor, "removed", None).await?;
 		}
 	}
 	let mut active: support_issues::ActiveModel = from.clone().into();
@@ -1192,7 +1297,7 @@ pub(super) async fn move_tickets(
 			.filter(support_tickets::Column::Id.is_in(moved_ids))
 			.all(db)
 			.await?;
-		let added = add_watches(db, target, &moved, actor).await?;
+		let added = add_watches(db, target, &moved, actor, false).await?;
 		after.fire.extend(shipped_watches(db, target, added).await?);
 	}
 	if let Some(alert) = alerts::issue_candidate(db, target).await? {
@@ -2419,17 +2524,17 @@ mod tests {
 			.await
 			.expect("test step")
 			.expect("test step");
-		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None, false)
 			.await
 			.expect("test step");
 		assert!(added.is_empty());
 		issue.fixed_in_version = Some("1.3.10".to_owned());
-		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+		let added = add_watches(&db, &issue, slice::from_ref(&ticket), None, false)
 			.await
 			.expect("test step");
 		assert_eq!(added.len(), 1);
 		issue.fixed_in_version = Some("1.3.10+26.4-fabric".to_owned());
-		let updated = add_watches(&db, &issue, slice::from_ref(&ticket), None)
+		let updated = add_watches(&db, &issue, slice::from_ref(&ticket), None, false)
 			.await
 			.expect("test step");
 		assert_eq!(updated, added);

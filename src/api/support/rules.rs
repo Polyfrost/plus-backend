@@ -736,13 +736,20 @@ async fn run_each(state: &ApiState, ticket_id: Uuid, message_ids: Vec<i64>) {
 			logs::record_crash(state, ticket_id, crash).await;
 		}
 		let summarized = intake.as_ref().is_some_and(|intake| intake.summarized);
-		let arrived = summarized
+		let ends_greeting = incidents::ends_greeting(state, ticket_id, message_id)
+			.await
+			.unwrap_or_else(|error| {
+				tracing::warn!(error = %error, "couldn't check a ticket for a greeting");
+				false
+			});
+		let recheck = summarized || ends_greeting;
+		let arrived = recheck
 			.then(|| texts.as_ref().map(|(texts, _)| texts.clone()))
 			.flatten();
 		if let Err(error) = run_on_message(state, ticket_id, message_id, texts).await {
 			tracing::warn!(error = %error, "couldn't run the support rules on a message");
 		}
-		if summarized {
+		if recheck {
 			incidents::recheck(state, ticket_id, arrived).await;
 		}
 	}
@@ -891,6 +898,9 @@ pub(in crate::api) async fn run_on_message(
 	let unfired: Vec<support_rules::Model> = rules
 		.into_iter()
 		.filter(|rule| !fired.blocks(rule.id, rule.mode, true))
+		.filter(|rule| {
+			ticket.greeting_hold_at.is_none() || rule.mode != SupportRuleMode::Suggest
+		})
 		.collect();
 	if unfired.is_empty() {
 		return Ok(0);

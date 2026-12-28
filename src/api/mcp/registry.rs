@@ -57,6 +57,11 @@ const CONFIRM: &[(&str, &str)] = &[
 	(
 		"send_issue_workaround",
 		"Send the workaround to every open linked ticket?"
+	),
+	(
+		"decide_support_link_site",
+		"Decide on this site for good? If it's allowed, the agent can send any link on it \
+		 and its subdomains without a review."
 	)
 ];
 

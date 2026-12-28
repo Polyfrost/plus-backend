@@ -18,7 +18,10 @@ pub struct Model {
 	pub always_allow: bool,
 	pub created_at: DateTimeWithTimeZone,
 	pub expires_at: DateTimeWithTimeZone,
-	pub decided_at: Option<DateTimeWithTimeZone>
+	pub decided_at: Option<DateTimeWithTimeZone>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub reason: Option<String>,
+	pub suggest_site: bool
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

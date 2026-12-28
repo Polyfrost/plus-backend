@@ -145,6 +145,7 @@ pub mod support_alerts;
 pub mod support_attachments;
 pub mod support_contacts;
 pub mod support_deliveries;
+pub mod support_dismissed_link_sites;
 pub mod support_dm_choices;
 pub mod support_events;
 pub mod support_feed;

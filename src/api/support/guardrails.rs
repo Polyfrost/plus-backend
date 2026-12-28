@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{slice, sync::LazyLock};
 
 use regex::Regex;
 use reqwest::Url;
@@ -105,6 +105,16 @@ const MONEY_GIFTS: &[&str] = &[
 	"for free",
 	"free of charge",
 	"on the house"
+];
+const NOT_URCHIN: &[&str] = &[
+	"polyfrost",
+	"polyplus",
+	"oneclient",
+	"hypixel",
+	"ban",
+	"bans",
+	"banned",
+	"unban"
 ];
 const NEGATIONS: &[&str] = &[
 	"not", "no", "never", "can't", "cannot", "cant", "don't", "dont", "won't", "wont",
@@ -295,6 +305,22 @@ pub(super) fn shared(host: &str, shared_hosts: &[String]) -> bool {
 		.any(|entry| host_matches(host, &entry.trim().to_ascii_lowercase()))
 }
 
+/// `www.x.com` and `x.com` are one site, but `www.com` isn't all of `.com`.
+pub(super) fn site(host: &str) -> &str {
+	host.strip_prefix("www.")
+		.filter(|rest| rest.contains('.'))
+		.unwrap_or(host)
+}
+
+/// An allowed site covers its subdomains, so allowing `google.com` would open
+/// `docs.google.com` too.
+pub(super) fn covers_shared(site: &str, shared_hosts: &[String]) -> bool {
+	shared(site, shared_hosts)
+		|| shared_hosts
+			.iter()
+			.any(|entry| host_matches(&entry.trim().to_ascii_lowercase(), site))
+}
+
 pub(super) fn build_page(target: &Target, public_url: &str) -> Option<Option<Uuid>> {
 	let own = self::target(public_url)?;
 	if target.host != own.host {
@@ -376,13 +402,23 @@ pub(super) fn wants_person(text: &str, agent: &SupportAgentSettings) -> bool {
 	has_phrase(&without_ai_question(text), &agent.human_keywords)
 }
 
+/// Urchin is a third-party tag service, so staff can't handle its appeals.
+fn about_urchin(text: &str) -> bool {
+	let words = phrase_words(text);
+	words.iter().any(|word| word == "urchin")
+		&& !words.iter().any(|word| NOT_URCHIN.contains(&word.as_str()))
+}
+
 pub(super) fn person_reason(
 	text: &str,
 	agent: &SupportAgentSettings
 ) -> Option<&'static str> {
 	if has_phrase(text, &agent.self_harm_keywords) {
 		Some(SELF_HARM)
-	} else if has_phrase(text, &agent.human_only_keywords) {
+	} else if agent.human_only_keywords.iter().any(|keyword| {
+		has_phrase(text, slice::from_ref(keyword))
+			&& !(keyword.trim().eq_ignore_ascii_case("appeal") && about_urchin(text))
+	}) {
 		Some(HUMAN_ONLY)
 	} else if wants_person(text, agent) {
 		Some("human")
@@ -461,6 +497,7 @@ mod tests {
 		allowed,
 		build_page,
 		capped,
+		covers_shared,
 		has_phrase,
 		likely_cause_line,
 		link_text,
@@ -469,6 +506,7 @@ mod tests {
 		noted,
 		person_reason,
 		shared,
+		site,
 		target,
 		without_link
 	};
@@ -535,6 +573,10 @@ mod tests {
 		);
 		assert!(shared("gist.github.com", &agent.shared_hosts));
 		assert!(!shared("polyfrost.org", &agent.shared_hosts));
+		assert!(covers_shared("google.com", &agent.shared_hosts));
+		assert!(!covers_shared("acer.com", &agent.shared_hosts));
+		assert_eq!(site("www.acer.com"), "acer.com");
+		assert_eq!(site("www.com"), "www.com");
 	}
 
 	#[test]
@@ -600,6 +642,26 @@ mod tests {
 			person_reason("are you a human? i want a refund", &agent),
 			Some("human_only")
 		);
+	}
+
+	#[test]
+	fn an_urchin_appeal_stays_with_the_agent() {
+		let agent = SupportAgentSettings::default();
+		assert_eq!(
+			person_reason(
+				"it says im a marked cheater on urchin, how can i appeal that",
+				&agent
+			),
+			None
+		);
+		for text in [
+			"how can i appeal that",
+			"appeal my hypixel ban, urchin tagged me",
+			"i got banned from polyfrost, not urchin. how do i appeal",
+			"urchin appeal, and i want a refund"
+		] {
+			assert_eq!(person_reason(text, &agent), Some("human_only"), "{text}");
+		}
 	}
 
 	const NOTES: &str = "## crash-on-join\nclass: wait, turn: player\n- Likely cause: an \

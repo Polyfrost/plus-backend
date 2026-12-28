@@ -67,6 +67,7 @@ use crate::{
 				pacing::{self, Pick},
 				requests,
 				require_on,
+				tickets::sent_by_staff,
 				tracked,
 				triage::{self, covered_since}
 			},
@@ -280,20 +281,24 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			 (`canary: true`), else `support_agent.live_prompt_version` and \
 			 `live_model`, `null` meaning the agent's own default. Starting a turn \
 			 drops a reply still held for link approval and supersedes a pending draft. \
-			 One turn runs per ticket at a time: `409 turn_running` while another holds \
-			 the lock, which expires after `support_agent.turn_lock_secs`. `503 \
-			 agent_paused` at pacing's hard stop or with the key pool exhausted: the \
-			 ticket goes to a person, or a Solved check resolves with the player's \
-			 choice. `409 handed_off` when the backend handed the ticket to a person \
-			 instead (a cap, the budget, a request for a person, human-only work, \
-			 failed turns, a screening flag or cutoff). The backend screens the \
-			 ticket's player text first: when the classifier can't answer, no turn \
-			 starts and the start answers `503 screening_unavailable`; retry it later. \
-			 The watchdog hands the ticket to a person if screening stays down. `429 hourly_cap` while the hourly turn cap is \
-			 reached, and for Discord-only contacts past its linked-first share. `409 \
-			 not_agent_owned`, `409 paused`, `409 closed`, `409 greeting_hold` while a \
-			 greeting-only ticket waits for the player's next message, `403` when the \
-			 ticket's mode is `off`."
+			 A reply whose link wasn't approved stays held until this turn's reply \
+			 replaces it, unless the player wrote again. An unanswered whisper from \
+			 staff buys one turn with a full turn `budget` when the ticket's budget is \
+			 used up. One turn runs per ticket at a time: `409 turn_running` while \
+			 another holds the lock, which expires after \
+			 `support_agent.turn_lock_secs`. `503 agent_paused` at pacing's hard stop \
+			 or with the key pool exhausted: the ticket goes to a person, or a Solved \
+			 check resolves with the player's choice. `409 handed_off` when the backend \
+			 handed the ticket to a person instead (a cap, the budget, a request for a \
+			 person, human-only work, failed turns, a screening flag or cutoff). The \
+			 backend screens the ticket's player text first: when the classifier can't \
+			 answer, no turn starts and the start answers `503 screening_unavailable`; \
+			 retry it later. The watchdog hands the ticket to a person if screening \
+			 stays down. `429 hourly_cap` while the hourly turn cap is reached, and for \
+			 Discord-only contacts past its linked-first share. `409 not_agent_owned`, \
+			 `409 paused`, `409 closed`, `409 greeting_hold` while a greeting-only \
+			 ticket waits for the player's next message, `403` when the ticket's mode \
+			 is `off`."
 		)
 		.tag("support-agent")
 }
@@ -568,12 +573,12 @@ pub(in crate::api) async fn asks_for_person(
 	})
 }
 
-async fn over_caps(
+pub(super) async fn over_caps(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	now: DateTime<Utc>
-) -> Result<Option<&'static str>, DbErr> {
+) -> SupportResult<Option<&'static str>> {
 	let caps = &agent.caps;
 	let reopened = last_reopen(db, ticket.id).await?;
 	let replies = SupportMessages::find()
@@ -618,12 +623,50 @@ async fn over_caps(
 		return Ok(Some("cap"));
 	}
 	let (tokens, bytes) = ticket_usage(db, ticket.id).await?;
-	if tokens >= agent.budget.ticket_input_tokens
-		|| bytes >= agent.budget.ticket_log_bytes
+	if (tokens >= agent.budget.ticket_input_tokens
+		|| bytes >= agent.budget.ticket_log_bytes)
+		&& !staff_whispered(db, ticket, now.fixed_offset()).await?
 	{
 		return Ok(Some("budget"));
 	}
 	Ok(None)
+}
+
+/// Whether staff whispered to the agent between the last turn before
+/// `started_at` and `started_at`. Such a turn runs even with the ticket's
+/// budget used up. Failed turns count as the last one too, so one whisper pays
+/// for one turn.
+pub(super) async fn staff_whispered(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	started_at: DateTime<FixedOffset>
+) -> SupportResult<bool> {
+	if ticket.assignment != Some(SupportAssignment::Agent) {
+		return Ok(false);
+	}
+	let last = SupportAgentTurns::find()
+		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
+		.filter(support_agent_turns::Column::StartedAt.lt(started_at))
+		.order_by_desc(support_agent_turns::Column::StartedAt)
+		.one(db)
+		.await?
+		.map(|turn| turn.started_at);
+	let whispers = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(support_messages::Column::ToAgent.eq(true))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.filter(support_messages::Column::CreatedAt.lte(started_at))
+		.apply_if(last, |whispers, last| {
+			whispers.filter(support_messages::Column::CreatedAt.gt(last))
+		})
+		.all(db)
+		.await?;
+	for whisper in &whispers {
+		if sent_by_staff(db, whisper).await? {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 async fn stop_for(
@@ -1157,9 +1200,16 @@ pub(super) async fn start(
 		));
 	}
 	let ticket = mark_data_loss(&txn, cipher, agent, ticket).await?;
-	held::drop_held(&txn, ticket.id, "new_turn").await?;
+	if held::rewriting(&txn, ticket.id).await? != Some(true) {
+		held::drop_held(&txn, ticket.id, "new_turn").await?;
+	}
 	held::supersede_drafts(&txn, ticket.id).await?;
-	let (used_tokens, used_bytes) = ticket_usage(&txn, ticket.id).await?;
+	let (used_tokens, used_bytes) =
+		if staff_whispered(&txn, &ticket, now.fixed_offset()).await? {
+			(0, 0)
+		} else {
+			ticket_usage(&txn, ticket.id).await?
+		};
 	let budget = &agent.budget;
 	let turn_id = Uuid::now_v7();
 	let key_ref = pick.key_ref();
@@ -1490,6 +1540,7 @@ mod tests {
 	use tokio::sync::OnceCell;
 
 	use super::*;
+	use crate::api::permissions::perm;
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	async fn scratch_ticket() -> Option<(DatabaseConnection, support_tickets::Model)> {
@@ -1577,5 +1628,70 @@ mod tests {
 			let stop = repeat_contact(&db, &ticket).await.expect("test step");
 			assert_eq!(stop, expected);
 		}
+	}
+
+	#[tokio::test]
+	async fn a_staff_whisper_buys_one_turn_over_the_budget() {
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let mut agent = SupportAgentSettings::default();
+		let turn = || {
+			format!(
+				"INSERT INTO support_agent_turns (id, ticket_id, run_id, started_at, \
+				 ended_at, outcome, tokens_in) VALUES ('{}', '{}', '{}', \
+				 clock_timestamp(), clock_timestamp(), 'error', {})",
+				Uuid::new_v4(),
+				ticket.id,
+				Uuid::new_v4(),
+				agent.budget.ticket_input_tokens
+			)
+		};
+		let whisper = |bits: u64| {
+			let name = Uuid::new_v4();
+			format!(
+				"WITH author AS (INSERT INTO \"user\" (minecraft_uuid) VALUES \
+				 ('{name}') RETURNING id), granted AS (INSERT INTO role (name, \
+				 position, permissions) VALUES ('{name}', 1, {bits}) RETURNING id), \
+				 said AS (INSERT INTO support_messages (ticket_id, author_kind, \
+				 author_user_id, channel, content, internal, to_agent, created_at) \
+				 SELECT '{}', 'staff', id, 'panel', '', true, true, clock_timestamp() \
+				 FROM author) INSERT INTO user_role (user_id, role_id) SELECT \
+				 author.id, granted.id FROM author, granted",
+				ticket.id
+			)
+		};
+		for (sql, expected) in [
+			(turn(), Some("budget")),
+			(whisper(perm::SUPPORT_DEV), Some("budget")),
+			(whisper(perm::MANAGE_SUPPORT), None),
+			(turn(), Some("budget"))
+		] {
+			db.execute_unprepared(&sql).await.expect("test step");
+			let stop = over_caps(&db, &agent, &ticket, Utc::now())
+				.await
+				.expect("test step");
+			assert_eq!(stop, expected, "{sql}");
+		}
+		let turns = SupportAgentTurns::find()
+			.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
+			.order_by_asc(support_agent_turns::Column::StartedAt)
+			.all(&db)
+			.await
+			.expect("test step");
+		for (turn, expected) in turns.iter().zip([false, true]) {
+			let bought = staff_whispered(&db, &ticket, turn.started_at)
+				.await
+				.expect("test step");
+			assert_eq!(bought, expected);
+		}
+		db.execute_unprepared(&whisper(perm::MANAGE_SUPPORT))
+			.await
+			.expect("test step");
+		agent.caps.replies_per_ticket = 0;
+		let stop = over_caps(&db, &agent, &ticket, Utc::now())
+			.await
+			.expect("test step");
+		assert_eq!(stop, Some("cap"));
 	}
 }

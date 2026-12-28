@@ -225,9 +225,10 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `solve_check` with the player's `choice` when a player presses Solved and \
 			 the check starts, on any ticket, `wake` with `reason` (`hand_back`, \
 			 `category_pick`, `snooze_end`, `release`, `resume`, `discarded`, \
-			 `test_build_outcome` or `tracked_open`) when the agent gets a ticket, a \
-			 snooze or staff pause ends, staff discard the agent's draft or held reply, \
-			 a test build result reopens the ticket, or a tracked issue needs the agent \
+			 `test_build_outcome`, `tracked_open` or text that starts with \
+			 `link_not_approved: `) when the agent gets a ticket, a snooze or staff \
+			 pause ends, staff discard the agent's draft or held reply, a test build \
+			 result reopens the ticket, or a tracked issue needs the agent \
 			 (`tracked_open`: a staff edit or a merge leaves one `open`, a ticket \
 			 reopens as it leaves an incident or its draft issue is filed, or something \
 			 automatic would have resolved a ticket with one `open`), and \

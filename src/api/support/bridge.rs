@@ -871,9 +871,13 @@ pub(super) async fn announce_opened(
 	mut opened: Opened,
 	locale: Option<&str>
 ) -> SupportResult<()> {
-	if let Some(updated) =
-		language::apply_interaction_locale(&state.database, opened.ticket.id, locale)
-			.await?
+	if let Some(updated) = language::apply_interaction_locale(
+		&state.database,
+		state.support_runtime.cipher()?,
+		opened.ticket.id,
+		locale
+	)
+	.await?
 	{
 		opened.ticket = updated;
 	}
@@ -1130,6 +1134,7 @@ async fn interaction(
 			} => {
 				let ticket = language::apply_interaction_locale(
 					&state.database,
+					state.support_runtime.cipher()?,
 					ticket.id,
 					body.locale.as_deref()
 				)
@@ -1151,6 +1156,7 @@ async fn interaction(
 			Press::New(Decided::Opened(mut opened)) => {
 				if let Some(updated) = language::apply_interaction_locale(
 					&state.database,
+					state.support_runtime.cipher()?,
 					opened.ticket.id,
 					body.locale.as_deref()
 				)
@@ -1192,6 +1198,7 @@ async fn interaction(
 	}
 	if let Some(updated) = language::apply_interaction_locale(
 		&state.database,
+		state.support_runtime.cipher()?,
 		ticket.id,
 		body.locale.as_deref()
 	)

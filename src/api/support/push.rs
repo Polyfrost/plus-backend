@@ -337,15 +337,19 @@ impl Message {
 		approval: &support_link_approvals::Model,
 		minutes: i64
 	) -> Self {
+		let name = persona::name(ticket);
+		let mut body = format!(
+			"{name} wants to send a link to {}. If nobody approves it in {minutes} min, \
+			 {name} answers without it.",
+			approval.host
+		);
+		if let Some(reason) = &approval.reason {
+			body.push_str(&format!(" {name}'s reason: \"{reason}\""));
+		}
 		Self {
 			kind: PushKind::Alert,
 			title: format!("Ticket #{}", ticket.number),
-			body: format!(
-				"{} wants to send a link to {}. If nobody approves it in {minutes} min, \
-				 the reply goes out without it.",
-				persona::name(ticket),
-				approval.host
-			),
+			body,
 			ticket_id: Some(ticket.id),
 			number: Some(ticket.number),
 			alert_id: None,

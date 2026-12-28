@@ -5,7 +5,7 @@ use aide::{
 	transform::TransformOperation
 };
 use axum::Json;
-use regex::{NoExpand, Regex};
+use regex::{Captures, NoExpand, Regex};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -21,6 +21,9 @@ struct Rule {
 	pattern: &'static str,
 	replacement: &'static str
 }
+
+const IPV4: &str = "ipv4";
+const LABEL_CHARS: usize = 32;
 
 const RULES: &[Rule] = &[
 	Rule {
@@ -77,7 +80,7 @@ const RULES: &[Rule] = &[
 		replacement: "<ip>"
 	},
 	Rule {
-		id: "ipv4",
+		id: IPV4,
 		pattern: "[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}",
 		replacement: "<ip>"
 	},
@@ -166,17 +169,66 @@ pub(super) fn version() -> &'static str {
 		.map_or("", |compiled| compiled.version.as_str())
 }
 
+static VERSION_LABEL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+	Regex::new(
+		r#"(?i)(?:^|[^a-z0-9_])(?:(?:java|jdk|jre|openjdk|corretto)[ -]|version[ \t]*[:=]?[ \t]*)["'(]?$"#
+	)
+	.ok()
+});
+
+// Keeps a file that is one long run of dotted numbers from taking quadratic
+// time.
+const RUN_BYTES: usize = 32;
+
+/// Whether dotted numbers are a version and not an address: a Java or version
+/// label is right before them, and no port follows.
+fn is_version(text: &str, start: usize, end: usize) -> bool {
+	let dotted = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
+	let head = text[..start].bytes().rev().take(RUN_BYTES);
+	let tail = text[end..].bytes().take(RUN_BYTES);
+	let start = start - head.take_while(dotted).count();
+	let end = end + tail.take_while(dotted).count();
+	let mut parts = text[start..end].trim_end_matches('.').split('.');
+	if parts.any(|part| part.parse::<u8>().is_err()) {
+		return false;
+	}
+	let before = &text[..start];
+	let from = before
+		.char_indices()
+		.rev()
+		.nth(LABEL_CHARS)
+		.map_or(0, |(at, _)| at);
+	!text[end..].starts_with(':')
+		&& VERSION_LABEL
+			.as_ref()
+			.is_some_and(|label| label.is_match(&before[from..]))
+}
+
 pub(super) fn redact(text: &str) -> String {
 	let Ok(compiled) = COMPILED.as_ref() else {
 		return String::new();
 	};
 	let mut text = text.to_owned();
 	for (rule, regex) in &compiled.rules {
-		if regex.is_match(&text) {
-			text = regex
-				.replace_all(&text, NoExpand(rule.replacement))
-				.into_owned();
+		if !regex.is_match(&text) {
+			continue;
 		}
+		text = if rule.id == IPV4 {
+			regex
+				.replace_all(&text, |found: &Captures<'_>| {
+					let address = found.get_match();
+					if is_version(&text, address.start(), address.end()) {
+						address.as_str().to_owned()
+					} else {
+						rule.replacement.to_owned()
+					}
+				})
+				.into_owned()
+		} else {
+			regex
+				.replace_all(&text, NoExpand(rule.replacement))
+				.into_owned()
+		};
 	}
 	text
 }
@@ -355,6 +407,47 @@ mod tests {
 		assert_eq!(redact(line), line);
 		let paths = "calls Foo::bar and Item::get";
 		assert_eq!(redact(paths), paths);
+	}
+
+	#[test]
+	fn labelled_versions_survive_but_addresses_do_not() {
+		for line in [
+			"Java 25.0.1.2",
+			"openjdk version \"25.0.1.2\" 2026-01-20",
+			"java.version=25.0.1.2",
+			"Java Version: 21.0.10.0.2, Amazon.com Inc.",
+			"at jdk-21.0.10.0.2/bin/java",
+			"Runtime Environment Corretto-21.0.10.0.2 (21.0.10+7)",
+			"Java 1.2.3.4.5.6.7.8"
+		] {
+			assert_eq!(redact(line), line);
+		}
+		for (raw, expected) in [
+			("Connected to 203.0.113.7.", "Connected to <ip>."),
+			("Connected to 203.0.113.7:25565", "Connected to <ip>:25565"),
+			("203.0.113.7.25565 > client", "<ip>.25565 > client"),
+			("203.0.113.7.80 > client", "<ip>.80 > client"),
+			("version 1.2.3.4.5:80", "version <ip>.5:80"),
+			(
+				"java.net.ConnectException: refused: 1.2.3.4",
+				"java.net.ConnectException: refused: <ip>"
+			),
+			(
+				"java.net.SocketException 1.2.3.4",
+				"java.net.SocketException <ip>"
+			),
+			("version 1.2.3.4:25565", "version <ip>:25565"),
+			("Java 21 on 10.0.0.5", "Java 21 on <ip>"),
+			("binding 0.0.0.0", "binding <ip>")
+		] {
+			assert_eq!(redact(raw), expected);
+		}
+	}
+
+	#[test]
+	fn a_long_run_of_dotted_numbers_is_read_in_linear_time() {
+		let run = format!("1{}", ".1".repeat(2_000_000));
+		assert_eq!(redact(&run), format!("{}1", "<ip>.".repeat(500_000)));
 	}
 
 	#[test]
