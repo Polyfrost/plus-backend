@@ -58,7 +58,6 @@ use crate::{
 				canary,
 				org_usage,
 				pacing,
-				quality,
 				regression,
 				turns,
 				watchdog
@@ -148,7 +147,6 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 	turns::spawn_self_harm_worker(state.clone());
 	audit::spawn_audit(state.clone());
 	org_usage::spawn_usage_pull(state.clone());
-	quality::spawn_quality_check(state.clone());
 	canary::spawn_canary_check(state.clone());
 	let clocks = state.clone();
 	tokio::spawn(async move {

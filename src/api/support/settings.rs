@@ -418,7 +418,6 @@ pub(crate) struct SupportAgentSettings {
 	pub(crate) turn_lock_secs: u64,
 	pub(crate) pause_minutes: u64,
 	pub(crate) error_trip: u32,
-	pub(crate) downgrade_min_sample: u32,
 	pub(crate) persona_test: bool,
 	pub(crate) persona_arm: Option<PersonaArm>,
 	/// Personas whose replies go out on Discord one message per line.
@@ -586,7 +585,6 @@ impl Default for SupportAgentSettings {
 			turn_lock_secs: 5 * MINUTE,
 			pause_minutes: 30,
 			error_trip: 5,
-			downgrade_min_sample: 20,
 			persona_test: true,
 			persona_arm: None,
 			split_personas: strings(&["Support A", "Support B", "Support C"]),
@@ -872,10 +870,6 @@ impl SupportAgentSettings {
 			(
 				self.error_trip > 0,
 				"support_agent.error_trip must be positive"
-			),
-			(
-				self.downgrade_min_sample <= 100_000,
-				"support_agent.downgrade_min_sample must be at most 100000"
 			),
 			(
 				screening.cutoff_flags > 0

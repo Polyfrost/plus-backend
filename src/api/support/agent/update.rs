@@ -190,20 +190,22 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 `wont_fix` when a linked issue closed as not planned). A ticket tagged \
 			 `workaround` resolves only as `bug_filed` (`422 workaround`). \
 			 `self_resolved` needs a player message this turn covers (`422 \
-			 not_confirmed`). `agent_notes` is at most 40 lines. While gathering info \
-			 only `agent_notes` is allowed (`409 gathering_only`). On a ticket a person \
-			 owns, a Solved check may only resolve it or put it back on hold, with \
-			 `agent_notes` (`409 not_agent_owned` otherwise). In shadow and draft modes \
-			 the other fields wait with the turn's draft, and `409 reply_first` until \
-			 the turn has one. An update that gives an uncategorised ticket its \
-			 category doesn't wait, unless it also changes the status or a snooze. In \
-			 `send` mode, when the turn's reply is held for link approval, the other \
-			 fields wait with it and apply once it goes out (`waiting: link_approval`); \
-			 they're dropped with it if it never does, and if one stops passing these \
-			 checks before then, only that change is dropped. Once the turn's reply is \
-			 dropped or discarded, the turn can only change `agent_notes` (`409 \
-			 reply_discarded`). `409 turn_stale` when the turn no longer holds the \
-			 ticket."
+			 not_confirmed`). `answered`, `user_error`, `third_party_mod` and \
+			 `player_setup` leave the ticket `pending` with the resolution suggested \
+			 until the player says it's solved, unless a macro reply set them. \
+			 `agent_notes` is at most 40 lines. While gathering info only `agent_notes` \
+			 is allowed (`409 gathering_only`). On a ticket a person owns, a Solved \
+			 check may only resolve it or put it back on hold, with `agent_notes` (`409 \
+			 not_agent_owned` otherwise). In shadow and draft modes the other fields \
+			 wait with the turn's draft, and `409 reply_first` until the turn has one. \
+			 An update that gives an uncategorised ticket its category doesn't wait, \
+			 unless it also changes the status or a snooze. In `send` mode, when the \
+			 turn's reply is held for link approval, the other fields wait with it and \
+			 apply once it goes out (`waiting: link_approval`); they're dropped with it \
+			 if it never does, and if one stops passing these checks before then, only \
+			 that change is dropped. Once the turn's reply is dropped or discarded, the \
+			 turn can only change `agent_notes` (`409 reply_discarded`). `409 \
+			 turn_stale` when the turn no longer holds the ticket."
 		)
 		.tag("support-agent")
 }
@@ -221,6 +223,17 @@ fn agent_resolution(resolution: SupportResolution) -> bool {
 			| SupportResolution::NotSupport
 			| SupportResolution::Unsupported
 			| SupportResolution::WontFix
+	)
+}
+
+/// Resolutions that rest on advice only the player can say worked.
+fn needs_confirming(resolution: SupportResolution) -> bool {
+	matches!(
+		resolution,
+		SupportResolution::Answered
+			| SupportResolution::UserError
+			| SupportResolution::ThirdPartyMod
+			| SupportResolution::PlayerSetup
 	)
 }
 
@@ -356,6 +369,17 @@ async fn macro_allows(
 	};
 	let actions: MacroActions = serde_json::from_value(found.actions).unwrap_or_default();
 	Ok(actions.resolution == Some(resolution))
+}
+
+async fn unconfirmed(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	resolution: SupportResolution
+) -> SupportResult<bool> {
+	Ok(needs_confirming(resolution)
+		&& ticket.solve_check.is_none()
+		&& ticket.says_solved_at.is_none()
+		&& !macro_allows(db, ticket.id, resolution).await?)
 }
 
 async fn player_wrote(db: &impl ConnectionTrait, ticket_id: Uuid) -> SupportResult<bool> {
@@ -729,16 +753,19 @@ pub(super) async fn apply(
 			let resolution = fields.resolution.ok_or_else(|| {
 				SupportError::invalid("resolution is required to resolve a ticket")
 			})?;
-			if ticket.status != SupportTicketStatus::Resolved {
-				ticket = tickets::resolve(
-					db,
-					ticket,
-					resolution,
-					detail_for(resolution, fields.resolution_detail.clone()),
-					None,
-					BY_AGENT
-				)
-				.await?;
+			let detail = detail_for(resolution, fields.resolution_detail.clone());
+			if ticket.status != SupportTicketStatus::Resolved
+				&& unconfirmed(db, &ticket, resolution).await?
+			{
+				let mut active: support_tickets::ActiveModel = ticket.into();
+				active.suggested_resolution = Set(Some(resolution));
+				active.resolution_detail = Set(detail);
+				let suggested = active.update(db).await?;
+				ticket = move_status(db, suggested, SupportTicketStatus::Pending).await?;
+				reviews::sample_resolved(db, &settings.support_agent, &ticket).await?;
+			} else if ticket.status != SupportTicketStatus::Resolved {
+				ticket = tickets::resolve(db, ticket, resolution, detail, None, BY_AGENT)
+					.await?;
 				reviews::sample_resolved(db, &settings.support_agent, &ticket).await?;
 				let contact = contacts::by_id(db, ticket.contact_id)
 					.await?
@@ -1351,6 +1378,15 @@ mod tests {
 			.await
 			.expect("test step");
 		let held = held_reply(&db, &cipher, &ticket).await;
+		let found = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_macros (id, name, body, actions) VALUES ('{found}', \
+			 '{found}', 'b', '{{\"resolution\":\"answered\"}}'); UPDATE \
+			 support_messages SET macro_id = '{found}' WHERE id = {}",
+			held.id
+		))
+		.await
+		.expect("test step");
 		let waited = wait_with(
 			&db,
 			&cipher,
@@ -1382,6 +1418,69 @@ mod tests {
 			.expect("test step");
 		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
 		assert_eq!(applied.ticket.resolution, Some(SupportResolution::Answered));
+	}
+
+	#[tokio::test]
+	async fn advice_waits_for_the_player_before_the_ticket_closes() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let cipher = cipher();
+		let resolve = |ticket, resolution| {
+			let fields = Fields {
+				status: Some(SupportTicketStatus::Resolved),
+				resolution: Some(resolution),
+				resolution_detail: (resolution == SupportResolution::ThirdPartyMod)
+					.then(|| "Some Mod".to_owned()),
+				..Fields::default()
+			};
+			apply(&db, &cipher, &settings, ticket, fields, None)
+		};
+		for resolution in [
+			SupportResolution::Answered,
+			SupportResolution::UserError,
+			SupportResolution::ThirdPartyMod,
+			SupportResolution::PlayerSetup
+		] {
+			let waiting = resolve(new_ticket(&db, AGENT).await, resolution)
+				.await
+				.expect("test step");
+			assert!(waiting.lines.is_empty());
+			let waiting = waiting.ticket;
+			assert_eq!(waiting.status, SupportTicketStatus::Pending);
+			assert_eq!(waiting.resolution, None);
+			assert_eq!(waiting.suggested_resolution, Some(resolution));
+
+			messages::insert(&db, &cipher, NewMessage {
+				ticket_id: waiting.id,
+				author_kind: Some(SupportAuthorKind::Contact),
+				content: "works now, thanks!",
+				..Default::default()
+			})
+			.await
+			.expect("test step");
+			let confirmed = SupportTickets::find_by_id(waiting.id)
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			let solved = resolve(confirmed, resolution)
+				.await
+				.expect("test step")
+				.ticket;
+			assert_eq!(solved.status, SupportTicketStatus::Resolved);
+			assert_eq!(solved.resolution, Some(resolution));
+		}
+
+		let checked = support_tickets::Model {
+			solve_check: Some(json!({ "choice": "fixed" })),
+			..new_ticket(&db, AGENT).await
+		};
+		let solved = resolve(checked, SupportResolution::Answered)
+			.await
+			.expect("test step");
+		assert_eq!(solved.ticket.status, SupportTicketStatus::Resolved);
 	}
 
 	#[tokio::test]

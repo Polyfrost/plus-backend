@@ -111,13 +111,6 @@ pub(in crate::api) async fn first_send_at(
 	Ok(send_starts(db, category).await?.first().copied())
 }
 
-pub(in crate::api) async fn last_send_at(
-	db: &impl ConnectionTrait,
-	category: &str
-) -> Result<Option<DateTime<FixedOffset>>, DbErr> {
-	Ok(send_starts(db, category).await?.last().copied())
-}
-
 pub(in crate::api) fn full_until(first: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
 	first + TimeDelta::days(FULL_DAYS)
 }
