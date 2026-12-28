@@ -131,10 +131,11 @@ const MATCHING_ISSUE_SQL: &str =
 	 t.id <> $2 AND i.state = 'open' AND i.number IS NOT NULL AND i.gone_at IS NULL AND \
 	 ($3::text IS NULL OR t.log_summary ->> 'suspected_mod' IS NULL OR \
 	 lower(t.log_summary ->> 'suspected_mod') = lower($3::text)) AND NOT EXISTS (SELECT \
-	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) AND NOT \
-	 EXISTS (SELECT 1 FROM issue_fingerprints f JOIN github_issues g ON g.id = f.issue_id \
-	 WHERE g.support_issue_id = i.id AND f.fingerprint = $4::text AND f.removed_at IS NOT \
-	 NULL) GROUP BY i.id ORDER BY count(*) DESC, max(l.created_at) DESC LIMIT 1";
+	 1 FROM support_ticket_issues o WHERE o.ticket_id = $2 AND o.issue_id = i.id) AND \
+	 NOT EXISTS (SELECT 1 FROM issue_fingerprints f JOIN github_issues g ON g.id = \
+	 f.issue_id WHERE g.support_issue_id = i.id AND f.fingerprint = $4::text AND \
+	 f.removed_at IS NOT NULL) GROUP BY i.id ORDER BY count(*) DESC, max(l.created_at) \
+	 DESC LIMIT 1";
 
 #[derive(Debug, FromQueryResult)]
 struct WorkRow {
@@ -405,9 +406,8 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 `support_agent_issues`, oldest first. `projects` names the ticket's \
 			 projects, `linked` says whether the player linked a Minecraft account, and \
 			 `release_watches` lists the watches that haven't fired yet, with the ids \
-			 `remove_release_watch` takes. `409 \
-			 not_agent_owned` when the agent can't act on the ticket, `403` when its \
-			 mode is `off`."
+			 `remove_release_watch` takes. `409 not_agent_owned` when the agent can't \
+			 act on the ticket, `403` when its mode is `off`."
 		)
 		.tag("support-agent")
 }
@@ -539,8 +539,10 @@ async fn maintainer_only(db: &impl ConnectionTrait, user_id: i32) -> SupportResu
 		&& bits & STAFF_BITS == 0)
 }
 
-/// Screening is for player content. Files staff attach skip it, but a
-/// maintainer's don't, and neither do files of someone who isn't staff anymore.
+/// The names of files staff attach are shown without screening. What's inside
+/// is still screened, because staff also pass on files they got from a player.
+/// A maintainer doesn't count, and neither does someone who isn't staff
+/// anymore.
 pub(super) async fn sent_by_staff(
 	db: &impl ConnectionTrait,
 	message: &support_messages::Model
@@ -553,28 +555,6 @@ pub(super) async fn sent_by_staff(
 	};
 	let bits = union(&roles_of(db, id).await?);
 	Ok(bits & (perm::ADMINISTRATOR | STAFF_BITS) != 0)
-}
-
-/// Whether the file is on this ticket and staff attached it.
-pub(super) async fn staff_file(
-	db: &impl ConnectionTrait,
-	ticket_id: Uuid,
-	attachment_id: Uuid
-) -> SupportResult<bool> {
-	let Some(attachment) = SupportAttachments::find_by_id(attachment_id)
-		.one(db)
-		.await?
-	else {
-		return Ok(false);
-	};
-	let message = SupportMessages::find_by_id(attachment.message_id)
-		.one(db)
-		.await?
-		.filter(|message| message.ticket_id == ticket_id && shown_to_agent(message));
-	match message {
-		Some(message) => sent_by_staff(db, &message).await,
-		None => Ok(false)
-	}
 }
 
 pub(super) fn shown_to_agent(row: &support_messages::Model) -> bool {
@@ -989,11 +969,10 @@ pub(super) fn handoff_doc(op: TransformOperation) -> TransformOperation {
 			 tag, `summary` is kept as an internal handoff note, and the player gets \
 			 the handoff line (a system line when the agent hasn't replied yet). \
 			 `reason` is a short snake_case code; any other text is kept as `detail` \
-			 with reason `other`. `detail` is an optional plain reason staff see as \
-			 the ticket's `handoff_detail`, cut at 500 characters. `409 turn_stale` \
-			 when the turn no \
-			 longer holds the ticket, `409 gathering_only` during info-gathering, `409 \
-			 not_agent_owned` when the agent doesn't own it."
+			 with reason `other`. `detail` is an optional plain reason staff see as the \
+			 ticket's `handoff_detail`, cut at 500 characters. `409 turn_stale` when \
+			 the turn no longer holds the ticket, `409 gathering_only` during \
+			 info-gathering, `409 not_agent_owned` when the agent doesn't own it."
 		)
 		.tag("support-agent")
 }
@@ -1015,7 +994,10 @@ pub(super) async fn handoff(
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	let (reason, detail) = if valid_reason(&body.reason) {
-		(body.reason.as_str(), handoff::detail(body.detail.as_deref()))
+		(
+			body.reason.as_str(),
+			handoff::detail(body.detail.as_deref())
+		)
 	} else {
 		(
 			OTHER_REASON,
@@ -1146,12 +1128,12 @@ mod tests {
 	};
 	use uuid::Uuid;
 
-	use super::{sent_by_staff, staff_file, valid_reason};
+	use super::{sent_by_staff, valid_reason};
 	use crate::api::permissions::perm;
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]
-	async fn only_files_from_staff_skip_screening() {
+	async fn only_current_staff_count_as_staff() {
 		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
 			return;
 		};
@@ -1195,25 +1177,6 @@ mod tests {
 				sent_by_staff(&db, &message).await.expect("test step"),
 				expected,
 				"{kind} {bits}"
-			);
-			let file = Uuid::new_v4();
-			db.execute_unprepared(&format!(
-				"INSERT INTO support_attachments (id, message_id, kind, storage, \
-				 file_name, content_type, size_bytes) VALUES ('{file}', {}, 'log', \
-				 'stored', 'latest.log', 'text/plain', 1)",
-				message.id
-			))
-			.await
-			.expect("test step");
-			assert_eq!(
-				staff_file(&db, ticket, file).await.expect("test step"),
-				expected,
-				"{kind} {bits}"
-			);
-			assert!(
-				!staff_file(&db, Uuid::new_v4(), file)
-					.await
-					.expect("test step")
 			);
 		}
 	}
