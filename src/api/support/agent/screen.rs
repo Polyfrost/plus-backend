@@ -18,7 +18,6 @@ use crate::api::{
 			AgentCaller,
 			AgentTicketPath,
 			require_on,
-			tickets::staff_file,
 			turns::{may_act, not_actionable}
 		},
 		screening::{self, Item, Mode, Probe},
@@ -49,10 +48,10 @@ pub(super) fn screen_doc(op: TransformOperation) -> TransformOperation {
 			 digest}` with the digest escaped and wrapped as `<untrusted \
 			 source=\"log\">`. A hit answers `{clean: false}`, writes a `screen` event \
 			 and hands the ticket to a person with reason `screened`. Pass the log's \
-			 `attachment_id` so one log flags once. The digest of a file staff attached \
-			 is always clean. `503 screening_unavailable` when the classifier can't \
-			 answer: the turn fails like any other, without counting toward the circuit \
-			 breaker. `409 not_agent_owned` when the agent can't act on the ticket."
+			 `attachment_id` so one log flags once. `503 screening_unavailable` when \
+			 the classifier can't answer: the turn fails like any other, without \
+			 counting toward the circuit breaker. `409 not_agent_owned` when the agent \
+			 can't act on the ticket."
 		)
 		.tag("support-agent")
 }
@@ -80,14 +79,6 @@ pub(super) async fn screen(
 	let now = Utc::now().fixed_offset();
 	if !may_act(&ticket, now) {
 		return Err(not_actionable(&ticket, now));
-	}
-	if let Some(id) = body.attachment_id
-		&& staff_file(&state.database, ticket.id, id).await?
-	{
-		return Ok(Json(DigestScreened {
-			clean: true,
-			digest: Some(wrap(Source::Log, &body.text))
-		}));
 	}
 	let item = Item::digest(body.attachment_id, &body.text);
 	let probe = Probe::new(item.clone(), body.text.clone(), Mode::Full);

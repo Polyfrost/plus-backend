@@ -12,22 +12,12 @@ struct Macro {
 	actions: &'static str
 }
 
-const ADDED: &[Macro] = &[
-	Macro {
-		name: "Disable external mods",
-		body: "Sometimes mods you add yourself clash with OneClient and cause crashes \
-		       or other issues, so we want to know if it still happens without them. In \
-		       the launcher, open your instance, go to the Mods tab, and disable \
-		       everything under Local and Online. Then tell us if it still happens.",
-		actions: "{}"
-	},
-	Macro {
-		name: "Urchin tags and appeals",
-		body: "Urchin isn't run by Polyfrost, so we can't see, change or remove its \
-		       tags. To appeal a tag, please ask in Urchin's own Discord server.",
-		actions: r#"{"status":"resolved","resolution":"answered"}"#
-	}
-];
+const ADDED: &[Macro] = &[Macro {
+	name: "Urchin tags and appeals",
+	body: "Urchin isn't run by Polyfrost, so we can't see, change or remove its tags. \
+	       To appeal a tag, please ask in Urchin's own Discord server.",
+	actions: r#"{"status":"resolved","resolution":"answered"}"#
+}];
 
 const INSERT: &str = "INSERT INTO support_macros (id, name, body, actions) SELECT \
                       gen_random_uuid(), $1, $2, $3::jsonb WHERE NOT EXISTS (SELECT 1 \

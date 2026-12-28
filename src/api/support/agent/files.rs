@@ -208,14 +208,13 @@ pub(super) fn slice_doc(op: TransformOperation) -> TransformOperation {
 			 the lines in that range containing the text (any case) come back, and \
 			 `matches` counts them all. Each line starts with its number. `slice` is \
 			 escaped and wrapped as `<untrusted source=\"log\">` after the log filter \
-			 checks it, except on files staff attached; a hit answers `withheld: true`, \
-			 writes a `screen` event and hands the ticket to a person. The bytes \
-			 returned count against the turn's and the ticket's log budget; a slice is \
-			 cut short to fit (`truncated`), and `429 budget` once nothing is left; a \
-			 turn started for a staff whisper has only the turn's budget. `422 \
-			 not_text` for images, `410 gone` once the file is gone, `503 bot_offline` \
-			 when a Discord file needs the bot and it's down. `409 turn_stale` when the \
-			 turn no longer holds the ticket."
+			 checks it; a hit answers `withheld: true`, writes a `screen` event and \
+			 hands the ticket to a person. The bytes returned count against the turn's \
+			 and the ticket's log budget; a slice is cut short to fit (`truncated`), \
+			 and `429 budget` once nothing is left; a turn started for a staff whisper \
+			 has only the turn's budget. `422 not_text` for images, `410 gone` once the \
+			 file is gone, `503 bot_offline` when a Discord file needs the bot and it's \
+			 down. `409 turn_stale` when the turn no longer holds the ticket."
 		)
 		.tag("support-agent")
 }
@@ -388,7 +387,6 @@ pub(super) async fn slice(
 	let piece = cut(&text, query.from, query.to, grep, cap);
 	let item = Item::log_slice(attachment.id);
 	let withheld = match Known::load(db, &[&item]).await?.seen(&item, &piece.text) {
-		_ if sent_by_staff(db, &message).await? => false,
 		Seen::Clean => false,
 		Seen::Withheld => true,
 		Seen::Unscreened => {
