@@ -90,6 +90,7 @@ struct Context {
 	breakdown: bool,
 	guess: bool,
 	severity: bool,
+	link: bool,
 	view: bool,
 	environment: bool,
 	fingerprint: bool
@@ -113,6 +114,7 @@ impl Context {
 			breakdown: parent == Some("breakdown"),
 			guess: parent == Some("guess"),
 			severity: parent == Some("severity_provenance"),
+			link: map.contains_key("suggest_site") || map.contains_key("last_asked_at"),
 			view: map.contains_key("slug") && map.contains_key("filters"),
 			environment: parent == Some("top"),
 			fingerprint: parent == Some("fingerprints")
@@ -158,7 +160,7 @@ fn rule(key: &str, context: &Context) -> Option<Source> {
 		"title" if context.tracked => Source::Ai,
 		"title" | "labels" if context.github => Source::Github,
 		"body" | "author" | "assignees" if context.github => Source::Github,
-		"reason" if context.github || context.guess => Source::Ai,
+		"reason" if context.github || context.guess || context.link => Source::Ai,
 		"detail" if context.severity => Source::Ai,
 		"login" => Source::Github,
 		"source" if context.breakdown => Source::Github,
@@ -390,5 +392,22 @@ mod tests {
 		assert_eq!(view["assignees"][0]["login"], json!(wrap(Source::Github, "octo")));
 		assert_eq!(view["views"][0]["name"], json!(wrap(Source::Staff, "Mine")));
 		assert_eq!(view["project"]["name"], json!("Chatting"));
+	}
+
+	#[test]
+	fn link_reasons_are_marked_as_ai_text() {
+		let mut view = json!({
+			"link_approvals": [{"reason": ESCAPE_ATTEMPT, "suggest_site": false}],
+			"items": [{"reason": "Wifi drivers", "last_asked_at": "2026-12-28T00:00:00Z"}],
+			"resolution": {"reason": "answered"}
+		});
+		mark(&mut view);
+
+		assert_eq!(
+			view["link_approvals"][0]["reason"],
+			json!(wrap(Source::Ai, ESCAPE_ATTEMPT))
+		);
+		assert_eq!(view["items"][0]["reason"], json!(wrap(Source::Ai, "Wifi drivers")));
+		assert_eq!(view["resolution"]["reason"], json!("answered"));
 	}
 }

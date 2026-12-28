@@ -101,6 +101,7 @@ const OVERDUE_REWRITES_SQL: &str =
 	 LIMIT $3";
 
 type ApprovalReadGate = StaffGate<{ perm::VIEW_SUPPORT | perm::MANAGE_SUPPORT }>;
+type AdminGate = StaffGate<{ perm::ADMINISTRATOR }>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -781,8 +782,12 @@ pub(super) struct SitePath {
 
 async fn pending_sites(
 	db: &impl ConnectionTrait,
-	agent: &SupportAgentSettings
+	agent: &SupportAgentSettings,
+	staff: &SupportStaff
 ) -> Result<Vec<LinkSite>, DbErr> {
+	let Some(scope) = staff.list_scope(db).await? else {
+		return Ok(Vec::new());
+	};
 	let dismissed: HashSet<String> = SupportDismissedLinkSites::find()
 		.all(db)
 		.await?
@@ -801,6 +806,7 @@ async fn pending_sites(
 		.column_as(Expr::cust("1::bigint"), "asks")
 		.column_as(support_tickets::Column::Number, "ticket_number")
 		.column_as(support_link_approvals::Column::CreatedAt, "last_asked_at")
+		.filter(scope)
 		.filter(support_link_approvals::Column::SuggestSite.eq(true))
 		.filter(
 			support_link_approvals::Column::Status.ne(SupportLinkApprovalStatus::Denied)
@@ -851,7 +857,7 @@ pub(super) async fn list_sites(
 	StaffGate(staff): ApprovalReadGate
 ) -> SupportResult<Json<LinkSites>> {
 	let settings = state.settings.get();
-	let items = pending_sites(&state.database, &settings.support_agent).await?;
+	let items = pending_sites(&state.database, &settings.support_agent, &staff).await?;
 	read_log::panel_read(
 		&state.database,
 		&staff,
@@ -887,17 +893,12 @@ async fn site_to_decide(
 	staff: &SupportStaff,
 	host: &str
 ) -> SupportResult<LinkSite> {
-	if !staff.holds(perm::ADMINISTRATOR) {
-		return Err(SupportError::Forbidden(
-			"Only administrators can decide on a suggested site"
-		));
-	}
 	let host = host.trim().to_ascii_lowercase();
 	let host = guardrails::site(&host);
 	if guardrails::covers_shared(host, &agent.shared_hosts) {
 		return Err(shared_host());
 	}
-	pending_sites(db, agent)
+	pending_sites(db, agent, staff)
 		.await?
 		.into_iter()
 		.find(|site| site.host == host)
@@ -921,7 +922,7 @@ async fn dismiss_site(db: &impl ConnectionTrait, host: String) -> Result<(), DbE
 
 pub(super) async fn decide_site(
 	State(state): State<ApiState>,
-	StaffGate(staff): ManageGate,
+	StaffGate(staff): AdminGate,
 	Path(path): Path<SitePath>,
 	Query(query): Query<ReasonQuery>,
 	Json(body): Json<DecideSite>
@@ -1383,7 +1384,8 @@ mod tests {
 		agent: &SupportAgentSettings,
 		host: &str
 	) -> Option<LinkSite> {
-		let mut found = pending_sites(db, agent).await.expect("test step");
+		let admin = staff(perm::ADMINISTRATOR);
+		let mut found = pending_sites(db, agent, &admin).await.expect("test step");
 		found.retain(|site| site.host.ends_with(host));
 		assert!(found.len() <= 1, "{found:?}");
 		found.pop()
@@ -1494,7 +1496,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn only_admins_decide_on_sites_that_were_suggested() {
+	async fn only_suggested_sites_can_be_decided_on() {
 		let Some((db, ticket)) = scratch().await else {
 			return;
 		};
@@ -1502,27 +1504,44 @@ mod tests {
 		let url = format!("https://{host}/a");
 		let agent = SupportAgentSettings::default();
 		let admin = staff(perm::ADMINISTRATOR);
-		let decide = async |staff: &SupportStaff, host: &str| {
-			site_to_decide(&db, &agent, staff, host).await
-		};
+		let decide = async |host: &str| site_to_decide(&db, &agent, &admin, host).await;
 		assert!(matches!(
-			decide(&admin, &host).await,
+			decide(&host).await,
 			Err(SupportError::NotFound)
 		));
 		hold_links(&db, &ticket, suggest(&url, "drivers"), &url).await;
-		assert!(matches!(
-			decide(&staff(perm::MANAGE_SUPPORT), &host).await,
-			Err(SupportError::Forbidden(_))
-		));
-		let refused = decide(&admin, "docs.google.com").await.expect_err("shared");
+		let refused = decide("docs.google.com").await.expect_err("shared");
 		assert!(
 			format!("{refused:?}").contains("shared_host"),
 			"{refused:?}"
 		);
-		let site = decide(&admin, &format!("WWW.{host}"))
+		let site = decide(&format!("WWW.{host}"))
 			.await
 			.expect("pending");
 		assert_eq!(site.host, host);
+	}
+
+	#[tokio::test]
+	async fn sites_from_appeals_need_the_reports_permission() {
+		let Some((db, ticket)) = scratch().await else {
+			return;
+		};
+		let host = fresh_site();
+		let url = format!("https://{host}/a");
+		let agent = SupportAgentSettings::default();
+		hold_links(&db, &ticket, suggest(&url, "drivers"), &url).await;
+		let mut active: support_tickets::ActiveModel = ticket.into();
+		active.category = Set(Some("appeal".to_owned()));
+		active.update(&db).await.expect("test step");
+		let listed = async |bits: u64| {
+			pending_sites(&db, &agent, &staff(bits))
+				.await
+				.expect("test step")
+				.iter()
+				.any(|site| site.host == host)
+		};
+		assert!(!listed(perm::VIEW_SUPPORT).await);
+		assert!(listed(perm::VIEW_SUPPORT | perm::VIEW_REPORTS).await);
 	}
 
 	#[tokio::test]

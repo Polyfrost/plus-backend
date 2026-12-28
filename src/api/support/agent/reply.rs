@@ -87,8 +87,7 @@ const MAX_LINK_REASON_CHARS: usize = 200;
 pub(super) struct LinkNote {
 	url: String,
 	reason: String,
-	#[serde(default)]
-	suggest_site: bool
+	suggest_site: Option<bool>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -307,7 +306,7 @@ pub(super) async fn open_approvals(
 	for (url, target) in links {
 		let id = Uuid::now_v7();
 		let note = notes.iter().find(|note| note.url == url);
-		let suggest_site = note.is_some_and(|note| note.suggest_site)
+		let suggest_site = note.is_some_and(|note| note.suggest_site == Some(true))
 			&& !guardrails::covers_shared(
 				guardrails::site(&target.host),
 				&agent.shared_hosts
