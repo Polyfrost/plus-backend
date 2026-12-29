@@ -455,7 +455,8 @@ pub(in crate::api) async fn screen(
 			});
 			continue;
 		}
-		if probe.mode != Mode::Full || probe.text.trim().is_empty() {
+		let text = classifier::without_ai_note(&probe.text);
+		if probe.mode != Mode::Full || text.trim().is_empty() {
 			upsert(
 				db,
 				&probe.item,
@@ -470,7 +471,7 @@ pub(in crate::api) async fn screen(
 		let verdict = if paused {
 			Err(Unscreened::Paused)
 		} else {
-			classifier::classify(state, probe.item.source, &probe.text).await
+			classifier::classify(state, probe.item.source, &text).await
 		};
 		match verdict {
 			Ok(Verdict::Clean) => {
