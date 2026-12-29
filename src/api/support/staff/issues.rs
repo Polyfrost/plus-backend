@@ -1089,7 +1089,7 @@ pub(super) fn render(
 		{
 			body.push_str(&format!(
 				"[Full redacted \
-				 log]({panel}/support/{ticket_id}?attachment={attachment_id})\n\n"
+				 log]({panel}/#/support/tickets/{ticket_id}?file={attachment_id})\n\n"
 			));
 		}
 	}
@@ -1102,8 +1102,9 @@ pub(super) fn render(
 		body.push_str("### Ticket\n\n");
 		let label = format!("Support ticket #{ZERO_WIDTH}{number}");
 		match panel {
-			Some(panel) =>
-				body.push_str(&format!("[{label}]({panel}/support/{ticket_id})\n")),
+			Some(panel) => body.push_str(&format!(
+				"[{label}]({panel}/#/support/tickets/{ticket_id})\n"
+			)),
 			None => body.push_str(&format!("{label}\n"))
 		}
 	}
@@ -1179,12 +1180,19 @@ mod tests {
 		assert_eq!(fence("no ticks"), "```");
 		assert_eq!(fence("a ```` b"), "`````");
 		let body = render(
-			&fields(),
+			&IssueFields {
+				log_attachment_id: Some(Uuid::max()),
+				..fields()
+			},
 			Some((1234, Uuid::nil())),
 			Some("https://panel.example")
 		);
 		assert!(body.contains("````\nline ``` one\n````"));
-		assert!(body.contains("/support/00000000-0000-0000-0000-000000000000)"));
+		let ticket_url = "(https://panel.example/#/support/tickets/00000000-0000-0000-0000-000000000000";
+		assert!(body.contains(&format!("{ticket_url})")));
+		assert!(body.contains(&format!(
+			"{ticket_url}?file=ffffffff-ffff-ffff-ffff-ffffffffffff)"
+		)));
 		assert!(!body.contains("@everyone"));
 		let removed = render(
 			&fields().without_ticket_details(),
