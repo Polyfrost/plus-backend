@@ -862,7 +862,7 @@ fn panel_redirect(state: &ApiState, outcome: &str) -> Response {
 		.and_then(|origin| origin.to_str().ok())
 	{
 		Some(origin) => Redirect::to(&format!(
-			"{}/issues?github={outcome}",
+			"{}/#/issues?github={outcome}",
 			origin.trim_end_matches('/')
 		))
 		.into_response(),
