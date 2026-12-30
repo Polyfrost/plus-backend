@@ -73,6 +73,7 @@ use crate::api::{
 				IssueError,
 				IssueFields,
 				NewIssue,
+				Typed,
 				clean,
 				filing_in_progress,
 				insert_pending,
@@ -546,7 +547,7 @@ pub(super) async fn file(
 		.one(&state.database)
 		.await?
 		.ok_or(SupportError::NotFound)?;
-	let prepared = prepare(&state, &ticket, &repo, fields).await?;
+	let prepared = prepare(&state, &ticket, &repo, fields, Typed::ByAgent).await?;
 	let github = state.support_runtime.github();
 
 	let txn = state.database.begin().await?;
