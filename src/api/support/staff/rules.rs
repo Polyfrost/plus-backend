@@ -851,6 +851,40 @@ pub(super) async fn suggestions(
 	Ok(Json(out))
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct SuggestionPath {
+	id: Uuid,
+	rule_id: Uuid
+}
+
+pub(super) fn dismiss_doc(op: TransformOperation) -> TransformOperation {
+	op.id("dismissSupportSuggestion")
+		.summary("Dismiss a rule's suggestion on a ticket")
+		.description(
+			"Hides the rule's suggestion on this ticket for everyone. The rule doesn't \
+			 suggest or send anything on this ticket again. `204` also when nothing was \
+			 waiting. Requires `MANAGE_SUPPORT`."
+		)
+		.tag("support")
+}
+
+pub(super) async fn dismiss(
+	State(state): State<ApiState>,
+	StaffGate(staff): ManageGate,
+	Path(path): Path<SuggestionPath>
+) -> SupportResult<StatusCode> {
+	let db = &state.database;
+	let ticket = SupportTickets::find_by_id(path.id)
+		.one(db)
+		.await?
+		.ok_or(SupportError::NotFound)?;
+	staff.require(db, &ticket, Need::Manage).await?;
+	if rules::dismiss(db, ticket.id, path.rule_id, staff.user.id).await? {
+		state.support_runtime.staff_events().ticket_updated(&ticket);
+	}
+	Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
 	use chrono::Utc;

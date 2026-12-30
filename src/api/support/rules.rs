@@ -563,7 +563,8 @@ fn outcome_of(event: &support_events::Model) -> Option<&str> {
 	event.data.get("outcome").and_then(Value::as_str)
 }
 
-const ACTED: [&str; 3] = ["sent", "set", "accepted"];
+const DISMISSED: &str = "dismissed";
+const ACTED: [&str; 4] = ["sent", "set", "accepted", DISMISSED];
 
 const CATEGORY_ONLY: &str = "category_only";
 
@@ -685,6 +686,34 @@ pub(in crate::api) async fn accept(
 		.await?;
 	}
 	Ok(resolution)
+}
+
+pub(in crate::api) async fn dismiss(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	rule_id: Uuid,
+	actor: i32
+) -> Result<bool, DbErr> {
+	let Some(pending) = pending_suggestions(db, ticket_id)
+		.await?
+		.into_iter()
+		.find(|pending| pending.rule_id == rule_id)
+	else {
+		return Ok(false);
+	};
+	events::write(
+		db,
+		ticket_id,
+		Some(actor),
+		EVENT_KIND,
+		json!({
+			"rule_id": rule_id,
+			"macro_id": pending.macro_id,
+			"outcome": DISMISSED,
+		})
+	)
+	.await?;
+	Ok(true)
 }
 
 pub(in crate::api) fn accepted_resolution(
@@ -1195,11 +1224,82 @@ pub(in crate::api) async fn sample_tickets(
 mod tests {
 	use std::time::{Duration, Instant};
 
-	use entities::sea_orm_active_enums::SupportResolution;
+	use entities::sea_orm_active_enums::{SupportResolution, SupportRuleMode};
+	use migrations::{Migrator, MigratorTrait};
 	use regex::{RegexSet, RegexSetBuilder};
+	use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
 	use serde_json::json;
+	use uuid::Uuid;
 
-	use super::{Facts, Matcher, Mods, RuleMatch, RuleSet, log_text, scan};
+	use super::{
+		EVENT_KIND,
+		Facts,
+		Matcher,
+		Mods,
+		RuleMatch,
+		RuleSet,
+		dismiss,
+		events,
+		fired_rules,
+		log_text,
+		pending_suggestions,
+		scan
+	};
+
+	#[tokio::test]
+	async fn a_dismissed_suggestion_is_gone_for_everyone_and_stays_gone() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let (contact, ticket) = (Uuid::new_v4(), Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 ai_disclosed) VALUES ('{ticket}', '{contact}', 'discord', 'open', true)"
+		))
+		.await
+		.expect("test step");
+		let staff: i32 = db
+			.query_one(Statement::from_string(
+				DbBackend::Postgres,
+				format!(
+					"INSERT INTO \"user\" (minecraft_uuid) VALUES ('{contact}') \
+					 RETURNING id"
+				)
+			))
+			.await
+			.expect("test step")
+			.expect("test step")
+			.try_get_by_index(0)
+			.expect("test step");
+		let (rule, other) = (Uuid::new_v4(), Uuid::new_v4());
+		for rule in [rule, other] {
+			events::write(
+				&db,
+				ticket,
+				None,
+				EVENT_KIND,
+				json!({
+					"rule_id": rule,
+					"macro_id": Uuid::new_v4(),
+					"outcome": "suggested",
+				})
+			)
+			.await
+			.expect("test step");
+		}
+		assert!(dismiss(&db, ticket, rule, staff).await.expect("test step"));
+		assert!(!dismiss(&db, ticket, rule, staff).await.expect("test step"));
+		let left = pending_suggestions(&db, ticket).await.expect("test step");
+		assert_eq!(left.iter().map(|left| left.rule_id).collect::<Vec<_>>(), [
+			other
+		]);
+		let fired = fired_rules(&db, ticket).await.expect("test step");
+		assert!(fired.blocks(rule, SupportRuleMode::AutoReply, true));
+		assert!(!fired.blocks(other, SupportRuleMode::AutoReply, true));
+	}
 
 	fn facts<'a>(text: &'a str, logs: &'a [String], mods: &'a Mods) -> Facts<'a> {
 		Facts {

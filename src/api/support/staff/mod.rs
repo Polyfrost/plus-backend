@@ -192,6 +192,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			get_with(rules::suggestions, rules::suggestions_doc)
 		)
 		.api_route(
+			"/admin/support/tickets/{id}/suggestions/{rule_id}",
+			delete_with(rules::dismiss, rules::dismiss_doc)
+		)
+		.api_route(
 			"/admin/support/macros",
 			get_with(macros::list, macros::list_doc)
 				.post_with(macros::post, macros::post_doc)
