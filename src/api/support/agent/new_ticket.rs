@@ -171,6 +171,7 @@ async fn open_from(
 		author_user_id: source.author_user_id,
 		channel: source.channel,
 		discord_message_id: None,
+		reply_to_id: None,
 		idempotency_key: None,
 		queued_at: None,
 		created_at: None

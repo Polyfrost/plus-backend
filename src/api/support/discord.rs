@@ -1272,7 +1272,8 @@ mod tests {
 		let source = DiscordSource {
 			discord_user_id: "1",
 			dm_channel_id: "2",
-			discord_message_id: "3"
+			discord_message_id: "3",
+			reply_to: None
 		};
 		let stored = store_files(
 			&db,
