@@ -122,7 +122,7 @@ impl TicketText {
 	}
 }
 
-fn hide_names(text: &str, names: &[String]) -> String {
+pub(super) fn hide_names(text: &str, names: &[String]) -> String {
 	let mut names: Vec<&str> = names
 		.iter()
 		.map(|name| name.trim())
@@ -196,36 +196,42 @@ impl IssueText {
 	}
 }
 
-pub(super) fn params(model: &str, content: &str) -> Value {
+pub(super) fn request(model: &str, system: &str, content: &str, schema: &Value) -> Value {
 	json!({
 		"model": model,
 		"max_tokens": MAX_TOKENS,
-		"system": PROMPT,
+		"system": system,
 		"messages": [{ "role": "user", "content": content }],
 		"output_config": {
 			"effort": "low",
-			"format": {
-				"type": "json_schema",
-				"schema": {
-					"type": "object",
-					"properties": {
-						"summary": { "type": "string" },
-						"severity": {
-							"type": "string",
-							"enum": ["game_breaking", "experience_breaking", "minor"]
-						},
-						"data_loss_kinds": {
-							"type": "array",
-							"items": { "type": "string", "enum": DATA_LOSS_KINDS }
-						},
-						"reason": { "type": "string" }
-					},
-					"required": ["summary", "severity", "data_loss_kinds", "reason"],
-					"additionalProperties": false
-				}
-			}
+			"format": { "type": "json_schema", "schema": schema }
 		}
 	})
+}
+
+pub(super) fn params(model: &str, content: &str) -> Value {
+	request(
+		model,
+		PROMPT,
+		content,
+		&json!({
+			"type": "object",
+			"properties": {
+				"summary": { "type": "string" },
+				"severity": {
+					"type": "string",
+					"enum": ["game_breaking", "experience_breaking", "minor"]
+				},
+				"data_loss_kinds": {
+					"type": "array",
+					"items": { "type": "string", "enum": DATA_LOSS_KINDS }
+				},
+				"reason": { "type": "string" }
+			},
+			"required": ["summary", "severity", "data_loss_kinds", "reason"],
+			"additionalProperties": false
+		})
+	)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -307,7 +313,7 @@ fn clean(text: &str, max_chars: usize) -> String {
 		.to_owned()
 }
 
-pub(super) fn guess_of(reply: &Reply) -> Result<Guess, String> {
+pub(super) fn answer_of(reply: &Reply) -> Result<Value, String> {
 	match reply.stop_reason.as_deref() {
 		Some("end_turn") => {}
 		Some(other) => return Err(format!("stopped with {other}")),
@@ -318,8 +324,11 @@ pub(super) fn guess_of(reply: &Reply) -> Result<Guess, String> {
 		.iter()
 		.find(|block| block.kind == "text")
 		.ok_or("no text block")?;
-	let answer: Value =
-		serde_json::from_str(text.text.trim()).map_err(|_| "the answer isn't JSON")?;
+	serde_json::from_str(text.text.trim()).map_err(|_| "the answer isn't JSON".to_owned())
+}
+
+pub(super) fn guess_of(reply: &Reply) -> Result<Guess, String> {
+	let answer = answer_of(reply)?;
 	let severity = answer
 		.get("severity")
 		.and_then(Value::as_str)

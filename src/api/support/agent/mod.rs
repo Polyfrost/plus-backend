@@ -33,6 +33,7 @@ pub(in crate::api) mod watchdog;
 
 pub(in crate::api) use turns::live;
 
+pub(in crate::api::support) use update::agent_subject;
 use std::{
 	net::IpAddr,
 	sync::{
