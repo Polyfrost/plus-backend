@@ -35,6 +35,7 @@ mod stats;
 pub(in crate::api::support) mod test_builds;
 pub(in crate::api) mod tickets;
 mod tracked;
+mod translations;
 pub(in crate::api) mod views;
 
 use aide::axum::{
@@ -301,6 +302,15 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/support/me/public-name",
 			get_with(public_name::get, public_name::get_doc)
 				.put_with(public_name::put, public_name::put_doc)
+		)
+		.api_route(
+			"/admin/support/me/languages",
+			get_with(translations::get_languages, translations::get_languages_doc)
+				.put_with(translations::put_languages, translations::put_languages_doc)
+		)
+		.api_route(
+			"/admin/support/tickets/{id}/translations",
+			post_with(translations::translate, translations::translate_doc)
 		)
 		.api_route(
 			"/admin/support/staff",

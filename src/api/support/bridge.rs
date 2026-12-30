@@ -171,6 +171,9 @@ struct Inbound {
 	avatar: Option<String>,
 	dm_channel_id: String,
 	discord_message_id: String,
+	/// The message this one replies to on Discord.
+	#[serde(default)]
+	reply_to_discord_message_id: Option<String>,
 	#[serde(default)]
 	content: String,
 	#[serde(default)]
@@ -507,7 +510,8 @@ async fn inbound(
 	let source = DiscordSource {
 		discord_user_id,
 		dm_channel_id: &body.dm_channel_id,
-		discord_message_id: &body.discord_message_id
+		discord_message_id: &body.discord_message_id,
+		reply_to: body.reply_to_discord_message_id.as_deref()
 	};
 	let landed = land_discord(
 		&state,
@@ -601,12 +605,17 @@ pub(super) async fn land_discord(
 		user,
 		alt: Some(alt)
 	};
+	let reply_to_id = match source.reply_to {
+		Some(id) => discord::message_sent_as(&txn, contact, id).await?,
+		None => None
+	};
 	let message = ContactMessage {
 		content,
 		attachments: intake.count(),
 		author_user_id: user.map(|user| user.id),
 		channel: SupportChannel::Discord,
 		discord_message_id: Some(source.discord_message_id.to_owned()),
+		reply_to_id,
 		idempotency_key: None,
 		queued_at,
 		created_at: None
@@ -696,6 +705,7 @@ pub(super) async fn land_discord(
 				attachments: Set(queue::seal_entries(cipher, &entries)),
 				created_at: Set(Utc::now().fixed_offset()),
 				opens_ticket: Set(opens_ticket),
+				reply_to_id: Set(reply_to_id),
 				..Default::default()
 			})
 			.exec_without_returning(&txn)

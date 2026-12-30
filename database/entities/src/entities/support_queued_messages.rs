@@ -23,7 +23,8 @@ pub struct Model {
 	pub deleted_at: Option<DateTimeWithTimeZone>,
 	#[sea_orm(column_type = "JsonBinary", nullable)]
 	pub opening: Option<Json>,
-	pub opens_ticket: bool
+	pub opens_ticket: bool,
+	pub reply_to_id: Option<i64>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

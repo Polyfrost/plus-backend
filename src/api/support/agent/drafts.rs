@@ -314,6 +314,7 @@ pub(super) async fn deliver(
 		agent_run_id: draft.agent_run_id,
 		keep_status: false,
 		offers_fix: draft.offers_fix,
+		reply_to_id: None,
 		files_ask,
 		split_lines
 	})

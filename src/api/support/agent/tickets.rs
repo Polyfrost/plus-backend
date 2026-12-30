@@ -244,6 +244,12 @@ pub(super) async fn work(
 				(None, false, None, Some(_)) => WorkReason::Audit,
 				(None, false, None, None) => continue
 			};
+			if matches!(reason, WorkReason::Wake)
+				&& row.agent_owned
+				&& triage::staff_answered(&state.database, row.id).await?
+			{
+				continue;
+			}
 			items.push(WorkItem {
 				ticket_id: row.id,
 				number: row.number,

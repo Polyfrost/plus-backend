@@ -234,6 +234,8 @@ pub(super) async fn hold_turn(
 		.ok_or_else(stale)?;
 	if !may_act(&ticket, now)
 		|| owner_changed_since(db, ticket.id, turn.started_at).await?
+		|| (ticket.assignment == Some(SupportAssignment::Agent)
+			&& triage::staff_replied_since(db, ticket.id, turn.started_at).await?)
 	{
 		return Err(stale());
 	}
@@ -1108,6 +1110,15 @@ pub(super) async fn start(
 	let ticket = lock_ticket(&txn, path.id).await?;
 	require_on(&settings, &ticket)?;
 	startable(&ticket, now.fixed_offset())?;
+	if ticket.assignment == Some(SupportAssignment::Agent)
+		&& ticket.solve_check.is_none()
+		&& triage::staff_answered(&txn, ticket.id).await?
+	{
+		return Err(SupportError::conflict(
+			"staff_answered",
+			"Staff answered the player. Wait for the player's next message."
+		));
+	}
 	let open = SupportAgentTurns::find()
 		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
 		.filter(support_agent_turns::Column::EndedAt.is_null())
@@ -1540,7 +1551,7 @@ mod tests {
 	use tokio::sync::OnceCell;
 
 	use super::*;
-	use crate::api::permissions::perm;
+	use crate::api::{permissions::perm, support::messages::NewMessage};
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	async fn scratch_ticket() -> Option<(DatabaseConnection, support_tickets::Model)> {
@@ -1608,6 +1619,85 @@ mod tests {
 				.expect("test step");
 			assert_eq!(stop, expected);
 		}
+	}
+
+	#[tokio::test]
+	async fn a_helper_reply_answers_for_the_agent() {
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let cipher = MessageCipher::from_config(
+			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"a"
+		)
+		.expect("test step")
+		.expect("test step");
+		let say = async |author_kind: SupportAuthorKind, to_agent: bool| {
+			messages::insert(&db, &cipher, NewMessage {
+				ticket_id: ticket.id,
+				author_kind: Some(author_kind),
+				content: "it crashes when I join a server",
+				to_agent,
+				..Default::default()
+			})
+			.await
+			.expect("test step");
+		};
+		let needs_turn = async || {
+			triage::waiting(&db, &cipher, ticket.id, true)
+				.await
+				.expect("test step")
+				.needs_turn
+		};
+		let answered = async || {
+			triage::staff_answered(&db, ticket.id)
+				.await
+				.expect("test step")
+		};
+		let wake = async |kind: &str| {
+			events::write(&db, ticket.id, None, kind, json!({ "wake": "x" }))
+				.await
+				.expect("test step");
+		};
+		say(SupportAuthorKind::Contact, false).await;
+		assert!(needs_turn().await);
+		assert!(!answered().await);
+		wake(held::AGENT_DRAFT).await;
+
+		let turn_id = Uuid::now_v7();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_agent_turns (id, ticket_id, run_id, started_at) VALUES \
+			 ('{turn_id}', '{}', '{turn_id}', clock_timestamp())",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		let settings = Settings::default();
+		let holds = async || hold(&db, &settings, ticket.id, turn_id).await.is_ok();
+		assert!(holds().await);
+
+		say(SupportAuthorKind::Staff, false).await;
+		assert!(!holds().await);
+		assert!(!needs_turn().await);
+		assert!(answered().await);
+
+		wake("status").await;
+		assert!(!answered().await);
+		db.execute_unprepared(&format!(
+			"DELETE FROM support_events WHERE ticket_id = '{}'",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		assert!(answered().await);
+
+		say(SupportAuthorKind::Staff, true).await;
+		assert!(needs_turn().await);
+		assert!(!answered().await);
+		say(SupportAuthorKind::Staff, false).await;
+		assert!(!answered().await);
+		say(SupportAuthorKind::Contact, false).await;
+		assert!(needs_turn().await);
 	}
 
 	#[tokio::test]

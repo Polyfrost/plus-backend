@@ -120,6 +120,7 @@ pub(super) async fn hold(
 		channel: Some(message.channel),
 		content: message.content,
 		discord_message_id: message.discord_message_id.clone(),
+		reply_to_id: message.reply_to_id,
 		awaiting_choice: true,
 		choice_id: Some(choice.id),
 		..Default::default()

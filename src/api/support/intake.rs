@@ -44,6 +44,7 @@ pub(super) struct ContactMessage<'a> {
 	pub(super) author_user_id: Option<i32>,
 	pub(super) channel: SupportChannel,
 	pub(super) discord_message_id: Option<String>,
+	pub(super) reply_to_id: Option<i64>,
 	pub(super) idempotency_key: Option<String>,
 	pub(super) queued_at: Option<DateTime<FixedOffset>>,
 	pub(super) created_at: Option<DateTime<FixedOffset>>
@@ -86,6 +87,7 @@ fn new_message<'a>(ticket_id: Uuid, message: &ContactMessage<'a>) -> NewMessage<
 		channel: Some(message.channel),
 		content: message.content,
 		discord_message_id: message.discord_message_id.clone(),
+		reply_to_id: message.reply_to_id,
 		idempotency_key: message.idempotency_key.clone(),
 		queued_at: message.queued_at,
 		created_at: message.created_at,

@@ -1098,6 +1098,7 @@ async fn act(
 					agent_run_id: None,
 					keep_status: true,
 					offers_fix: false,
+					reply_to_id: None,
 					files_ask: None,
 					split_lines: false
 				})

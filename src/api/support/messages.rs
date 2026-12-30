@@ -65,6 +65,7 @@ pub(super) struct NewMessage<'a> {
 	pub(super) agent_run_id: Option<Uuid>,
 	pub(super) awaiting_choice: bool,
 	pub(super) offers_fix: bool,
+	pub(super) reply_to_id: Option<i64>,
 	pub(super) choice_id: Option<Uuid>,
 	pub(super) queued_at: Option<DateTime<FixedOffset>>,
 	pub(super) created_at: Option<DateTime<FixedOffset>>
@@ -92,6 +93,14 @@ pub(super) async fn insert(
 			.exec(db)
 			.await?;
 	}
+	let reply_to_id = match message.reply_to_id {
+		Some(id) => SupportMessages::find_by_id(id)
+			.filter(support_messages::Column::TicketId.eq(message.ticket_id))
+			.one(db)
+			.await?
+			.map(|target| target.id),
+		None => None
+	};
 	SupportMessages::insert(support_messages::ActiveModel {
 		ticket_id: Set(message.ticket_id),
 		author_kind: Set(author_kind),
@@ -108,6 +117,7 @@ pub(super) async fn insert(
 		delivery: Set(SupportMessageDelivery::Sent),
 		awaiting_choice: Set(message.awaiting_choice),
 		offers_fix: Set(message.offers_fix),
+		reply_to_id: Set(reply_to_id),
 		choice_id: Set(message.choice_id),
 		created_at: Set(message
 			.created_at

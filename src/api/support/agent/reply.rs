@@ -597,6 +597,7 @@ pub(super) async fn reply(
 				agent_run_id: Some(caller.run_id),
 				keep_status: false,
 				offers_fix: body.offers_fix,
+				reply_to_id: None,
 				files_ask,
 				split_lines
 			})

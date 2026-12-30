@@ -1121,6 +1121,7 @@ async fn fulfil(
 		author_user_id: Some(player.user.id),
 		channel: player.client.channel(),
 		discord_message_id: None,
+		reply_to_id: None,
 		idempotency_key: None,
 		queued_at: None,
 		created_at: None

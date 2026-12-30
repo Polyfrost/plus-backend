@@ -37,11 +37,20 @@ pub struct Model {
 	pub edited_at: Option<DateTimeWithTimeZone>,
 	pub deleted_at: Option<DateTimeWithTimeZone>,
 	pub article_id: Option<Uuid>,
-	pub offers_fix: bool
+	pub offers_fix: bool,
+	pub reply_to_id: Option<i64>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+	#[sea_orm(
+		belongs_to = "Entity",
+		from = "Column::ReplyToId",
+		to = "Column::Id",
+		on_update = "NoAction",
+		on_delete = "SetNull"
+	)]
+	SelfRef,
 	#[sea_orm(has_many = "super::support_attachments::Entity")]
 	SupportAttachments,
 	#[sea_orm(has_many = "super::support_deliveries::Entity")]
