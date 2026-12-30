@@ -518,6 +518,7 @@ enum FileFacts {
 	Image,
 	Log {
 		kind: Option<LogKind>,
+		game_log_name: bool,
 		mod_list: bool,
 		other_launcher: bool
 	},
@@ -546,18 +547,20 @@ fn facts_of(
 	if attachment.kind == SupportAttachmentKind::Screenshot {
 		return FileFacts::Image;
 	}
-	let is_log = matches!(
 	if download_only(attachment) {
 		return FileFacts::Other;
 	}
+	let is_log = matches!(
 		attachment.kind,
 		SupportAttachmentKind::Log | SupportAttachmentKind::CrashReport
 	) || looks_like_log(&attachment.file_name);
 	if !is_log {
 		return FileFacts::Other;
 	}
+	let game_log_name = kind_from_name(&attachment.file_name) == Some(LogKind::GameLog);
 	match logs.and_then(|logs| logs.of(attachment.id)) {
 		Some(file) => FileFacts::Log {
+			game_log_name,
 			kind: file
 				.parsed
 				.kind
@@ -567,6 +570,7 @@ fn facts_of(
 		},
 		None => FileFacts::Log {
 			kind: kind_from_name(&attachment.file_name),
+			game_log_name,
 			mod_list: false,
 			other_launcher: false
 		}
@@ -576,8 +580,18 @@ fn facts_of(
 fn satisfies(wanted: SupportRequestKind, facts: FileFacts) -> bool {
 	match (wanted, facts) {
 		(SupportRequestKind::Screenshot, FileFacts::Image) => true,
-		(SupportRequestKind::LatestLog, FileFacts::Log { kind, .. }) =>
-			kind == Some(LogKind::GameLog),
+		// The game prints its crash report into latest.log, which then reads as one.
+		(
+			SupportRequestKind::LatestLog,
+			FileFacts::Log {
+				kind,
+				game_log_name,
+				..
+			}
+		) =>
+			kind == Some(LogKind::GameLog)
+				|| (game_log_name
+					&& matches!(kind, Some(LogKind::CrashReport | LogKind::HsErr))),
 		(SupportRequestKind::CrashReport, FileFacts::Log { kind, .. }) =>
 			kind == Some(LogKind::CrashReport),
 		(SupportRequestKind::HsErr, FileFacts::Log { kind, .. }) =>
@@ -626,6 +640,21 @@ fn wrong_file(wanted: SupportRequestKind, facts: FileFacts) -> Option<&'static s
 		) => Some(copy::WRONG_FILE_LAUNCHER_LOG),
 		_ => None
 	}
+}
+
+/// The first file that is wrong for the request. A picture sent next to a log
+/// is extra, not the answer.
+fn first_wrong<'a, T>(
+	wanted: SupportRequestKind,
+	files: &'a [(T, FileFacts)]
+) -> Option<(&'a T, &'static str)> {
+	let has_log = files
+		.iter()
+		.any(|(_, facts)| matches!(facts, FileFacts::Log { .. }));
+	files
+		.iter()
+		.filter(|(_, facts)| !(has_log && *facts == FileFacts::Image))
+		.find_map(|(file, facts)| Some((file, wrong_file(wanted, *facts)?)))
 }
 
 async fn answered_wrong_file(
@@ -786,16 +815,13 @@ async fn match_message(
 	}
 	let mut line = None;
 	if updated.is_empty() {
-		'outer: for request in &wanted {
+		for request in &wanted {
 			if request.status != SupportRequestStatus::Open {
 				continue;
 			}
-			for (attachment, facts) in &files {
-				let Some(text) = wrong_file(request.kind, *facts) else {
-					continue;
-				};
+			if let Some((attachment, text)) = first_wrong(request.kind, &files) {
 				if answered_wrong_file(&txn, ticket.id, request.id).await? {
-					continue 'outer;
+					continue;
 				}
 				events::write(
 					&txn,
@@ -816,7 +842,7 @@ async fn match_message(
 						.await?;
 				}
 				line = Some(row);
-				break 'outer;
+				break;
 			}
 		}
 	}
@@ -1231,6 +1257,7 @@ async fn attached_logs(
 			attachment.kind,
 			SupportAttachmentKind::Log | SupportAttachmentKind::CrashReport
 		) || looks_like_log(&attachment.file_name);
+		let is_log = is_log && !download_only(attachment);
 		let Some(key) = attachment.s3_key.as_deref().filter(|_| is_log) else {
 			continue;
 		};
@@ -1257,7 +1284,6 @@ async fn finish_fulfil(
 	message: &support_messages::Model,
 	request: &support_requests::Model,
 	spark_url: Option<String>,
-		let is_log = is_log && !download_only(attachment);
 	client_info: Option<Value>
 ) -> SupportResult<Option<Finished>> {
 	let cipher = state.support_runtime.cipher()?;
@@ -1294,7 +1320,11 @@ async fn finish_fulfil(
 			});
 		match picked {
 			Some((attachment, _)) => attachment_id = Some(attachment.id),
-			None => wrong = Some((first.id, wrong_file(request.kind, facts[0].1)))
+			None =>
+				wrong = Some(
+					first_wrong(request.kind, &facts)
+						.map_or((first.id, None), |(file, text)| (file.id, Some(text)))
+				),
 		}
 	}
 	let ticket = tickets::by_id(db, message.ticket_id)
@@ -1513,16 +1543,42 @@ async fn staff_cancel(
 mod tests {
 	use entities::sea_orm_active_enums::SupportRequestKind;
 
-	use super::{FileFacts, LogKind, satisfies, spark_link, wrong_file};
+	use super::{FileFacts, LogKind, first_wrong, satisfies, spark_link, wrong_file};
 	use crate::api::support::copy;
 
 
 	fn log(kind: Option<LogKind>, mod_list: bool, other_launcher: bool) -> FileFacts {
 		FileFacts::Log {
 			kind,
+			game_log_name: false,
 			mod_list,
 			other_launcher
 		}
+	}
+
+	#[test]
+	fn a_picture_next_to_a_log_is_not_the_wrong_file() {
+		let crashed = FileFacts::Log {
+			kind: Some(LogKind::CrashReport),
+			game_log_name: true,
+			mod_list: true,
+			other_launcher: false
+		};
+		assert!(satisfies(SupportRequestKind::LatestLog, crashed));
+		assert!(!satisfies(
+			SupportRequestKind::LatestLog,
+			log(Some(LogKind::CrashReport), true, false)
+		));
+		let sent = [(1, FileFacts::Image), (2, crashed)];
+		assert_eq!(first_wrong(SupportRequestKind::HsErr, &sent), None);
+		assert_eq!(
+			first_wrong(SupportRequestKind::LauncherLog, &sent),
+			Some((&2, copy::WRONG_FILE_GAME_LOG))
+		);
+		assert_eq!(
+			first_wrong(SupportRequestKind::LatestLog, &sent[..1]),
+			Some((&1, copy::WRONG_FILE_IMAGE))
+		);
 	}
 
 	#[test]
