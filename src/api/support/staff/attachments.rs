@@ -32,7 +32,7 @@ use crate::api::{
 		read_log::{self, Reach},
 		redaction,
 		rules,
-		staff::access::{Need, ReadGate, StaffGate},
+		staff::access::{Need, ReadGate, StaffGate, SupportStaff},
 		stream::{AckOutcome, FORBIDDEN},
 		tickets
 	}
@@ -83,11 +83,12 @@ pub(in crate::api::support) fn image_type(bytes: &[u8]) -> Option<&'static str> 
 	}
 }
 
-pub(super) async fn content(
-	State(state): State<ApiState>,
-	StaffGate(staff): ReadGate,
-	Path(path): Path<AttachmentPath>
-) -> SupportResult<Response> {
+pub(super) async fn readable(
+	state: &ApiState,
+	staff: &SupportStaff,
+	path: AttachmentPath,
+	route: &str
+) -> SupportResult<(support_attachments::Model, support_tickets::Model)> {
 	state.support_runtime.cipher()?;
 	let db = &state.database;
 	let attachment = SupportAttachments::find_by_id(path.id)
@@ -102,27 +103,45 @@ pub(super) async fn content(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	staff.require(db, &ticket, Need::Read).await?;
-	read_log::panel_read(
-		db,
-		&staff,
-		"GET /admin/support/attachments/{id}/content",
-		Reach::One,
-		[ticket.id]
-	)
-	.await;
+	read_log::panel_read(db, staff, route, Reach::One, [ticket.id]).await;
 	if attachment.gone_at.is_some() {
 		return Err(SupportError::gone("gone", gone_message(attachment.storage)));
 	}
-	let bytes = match attachment.storage {
-		SupportAttachmentStorage::Stored => stored_bytes(&state, &attachment).await?,
+	Ok((attachment, ticket))
+}
+
+pub(super) async fn bytes(
+	state: &ApiState,
+	ticket: &support_tickets::Model,
+	attachment: support_attachments::Model
+) -> SupportResult<Vec<u8>> {
+	match attachment.storage {
+		SupportAttachmentStorage::Stored => stored_bytes(state, &attachment).await,
 		SupportAttachmentStorage::DiscordRef => {
-			let bytes = discord_bytes(&state, &ticket, attachment.clone()).await?;
-			if attachment.parsed_at.is_none() {
-				rules::spawn_for_messages(&state, ticket.id, vec![attachment.message_id]);
+			let unparsed = attachment.parsed_at.is_none();
+			let message_id = attachment.message_id;
+			let bytes = discord_bytes(state, ticket, attachment).await?;
+			if unparsed {
+				rules::spawn_for_messages(state, ticket.id, vec![message_id]);
 			}
-			bytes
+			Ok(bytes)
 		}
-	};
+	}
+}
+
+pub(super) async fn content(
+	State(state): State<ApiState>,
+	StaffGate(staff): ReadGate,
+	Path(path): Path<AttachmentPath>
+) -> SupportResult<Response> {
+	let (attachment, ticket) = readable(
+		&state,
+		&staff,
+		path,
+		"GET /admin/support/attachments/{id}/content"
+	)
+	.await?;
+	let bytes = bytes(&state, &ticket, attachment.clone()).await?;
 	let media = image_type(&bytes).or_else(|| {
 		attachments::extension(&attachment.file_name)
 			.and_then(|extension| attachments::video_type(&bytes, &extension))

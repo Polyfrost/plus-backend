@@ -13,7 +13,10 @@ use crate::{
 		ApiState,
 		mcp::untrusted::escape,
 		support::{
-			agent::pacing::{self, Pick},
+			agent::{
+				audit::prices,
+				pacing::{self, Pick}
+			},
 			alerts
 		}
 	},
@@ -25,8 +28,6 @@ pub(in crate::api) const API_VERSION: &str = "2026-10-21";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TOKENS: u32 = 2048;
 const ATTEMPTS: usize = 2;
-const INPUT_USD_PER_TOKEN: f64 = 0.10 / 1_000_000.0;
-const OUTPUT_USD_PER_TOKEN: f64 = 0.50 / 1_000_000.0;
 const CACHE_WRITE_FACTOR: f64 = 1.25;
 const CACHE_READ_FACTOR: f64 = 0.1;
 
@@ -174,12 +175,21 @@ struct Block {
 }
 
 #[derive(Debug, Deserialize)]
-struct Reply {
+pub(in crate::api) struct Reply {
 	#[serde(default)]
 	content: Vec<Block>,
 	stop_reason: Option<String>,
 	#[serde(default)]
 	usage: Usage
+}
+
+impl Reply {
+	pub(in crate::api) fn finished_text(&self) -> Option<&str> {
+		(self.stop_reason.as_deref() == Some("end_turn"))
+			.then(|| self.content.iter().find(|block| block.kind == "text"))
+			.flatten()
+			.map(|block| block.text.trim())
+	}
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,13 +234,10 @@ fn body(model: &str, source: &str, text: &str) -> Value {
 }
 
 fn verdict(reply: &Reply) -> Option<Verdict> {
-	match reply.stop_reason.as_deref() {
-		Some("refusal") => return Some(Verdict::Refused),
-		Some("end_turn") => {}
-		_ => return None
+	if reply.stop_reason.as_deref() == Some("refusal") {
+		return Some(Verdict::Refused);
 	}
-	let text = reply.content.iter().find(|block| block.kind == "text")?;
-	let answer: Answer = serde_json::from_str(text.text.trim()).ok()?;
+	let answer: Answer = serde_json::from_str(reply.finished_text()?).ok()?;
 	if !answer.flag {
 		return Some(Verdict::Clean);
 	}
@@ -240,12 +247,13 @@ fn verdict(reply: &Reply) -> Option<Verdict> {
 	}))
 }
 
-fn cost(usage: &Usage) -> f64 {
+fn cost(model: &str, usage: &Usage) -> f64 {
+	let (input, output) = prices(model);
 	(usage.input_tokens as f64
 		+ usage.cache_creation_input_tokens as f64 * CACHE_WRITE_FACTOR
 		+ usage.cache_read_input_tokens as f64 * CACHE_READ_FACTOR)
-		* INPUT_USD_PER_TOKEN
-		+ usage.output_tokens as f64 * OUTPUT_USD_PER_TOKEN
+		* input
+		+ usage.output_tokens as f64 * output
 }
 
 pub(in crate::api) fn out_of_credit(status: StatusCode, error: &Value) -> bool {
@@ -271,12 +279,12 @@ async fn record(state: &ApiState, organization: &str, model: &str, usage: &Usage
 		)
 		.unwrap_or(i64::MAX)),
 		tokens_out: Set(i64::try_from(usage.output_tokens).unwrap_or(i64::MAX)),
-		cost_usd: Set(cost(usage)),
+		cost_usd: Set(cost(model, usage)),
 		created_at: Set(Utc::now().fixed_offset()),
 		..Default::default()
 	};
 	if let Err(error) = row.insert(&state.database).await {
-		tracing::warn!(%error, "couldn't record a screening call's usage");
+		tracing::warn!(%error, "couldn't record a model call's usage");
 	}
 }
 
@@ -285,13 +293,26 @@ pub(in crate::api) async fn classify(
 	source: &str,
 	text: &str
 ) -> Result<Verdict, Unscreened> {
-	if pacing::step() >= 3 || pacing::exhausted() {
-		return Err(Unscreened::Paused);
-	}
 	let screener = state.support_runtime.screener();
 	if !screener.configured() {
 		return Err(Unscreened::Unconfigured);
 	}
+	let request = body(&screener.model, source, text);
+	let reply = ask(state, &screener.model, &request, TIMEOUT, "screening").await?;
+	verdict(&reply).ok_or(Unscreened::Failed)
+}
+
+pub(in crate::api) async fn ask(
+	state: &ApiState,
+	model: &str,
+	request: &Value,
+	timeout: Duration,
+	by: &str
+) -> Result<Reply, Unscreened> {
+	if pacing::step() >= 3 || pacing::exhausted() {
+		return Err(Unscreened::Paused);
+	}
+	let screener = state.support_runtime.screener();
 	let settings = state.settings.get();
 	let agent = &settings.support_agent;
 	for _ in 0..ATTEMPTS {
@@ -299,7 +320,7 @@ pub(in crate::api) async fn classify(
 		let pick = pacing::pick(&state.database, agent, None, now)
 			.await
 			.map_err(|error| {
-				tracing::warn!(%error, "couldn't pick a key for screening");
+				tracing::warn!(%error, by, "couldn't pick a key for a model call");
 				Unscreened::Failed
 			})?;
 		let (organization, key_ref) = match pick {
@@ -322,25 +343,26 @@ pub(in crate::api) async fn classify(
 			.post(MESSAGES_URL)
 			.header("x-api-key", key)
 			.header("anthropic-version", API_VERSION)
-			.json(&body(&screener.model, source, text))
+			.timeout(timeout)
+			.json(request)
 			.send()
 			.await
 			.map_err(|error| {
-				tracing::warn!(%error, "the screening classifier is unreachable");
+				tracing::warn!(%error, by, "the model is unreachable");
 				Unscreened::Failed
 			})?;
 		let status = response.status();
 		if status.is_success() {
 			let reply: Reply = response.json().await.map_err(|error| {
-				tracing::warn!(%error, "the screening classifier sent an unreadable answer");
+				tracing::warn!(%error, by, "the model sent an unreadable answer");
 				Unscreened::Failed
 			})?;
-			record(state, &organization, &screener.model, &reply.usage).await;
-			return verdict(&reply).ok_or(Unscreened::Failed);
+			record(state, &organization, model, &reply.usage).await;
+			return Ok(reply);
 		}
 		let error: Value = response.json().await.unwrap_or(Value::Null);
 		if !out_of_credit(status, &error) {
-			tracing::warn!(%status, "the screening classifier answered with an error");
+			tracing::warn!(%status, by, "the model answered with an error");
 			return Err(Unscreened::Failed);
 		}
 		let Some(entry) = pacing::organization_of(agent, &key_ref) else {
@@ -352,7 +374,7 @@ pub(in crate::api) async fn classify(
 		if let Err(error) = pacing::raise(
 			state,
 			alerts::AGENT_KEY_SWITCH,
-			json!({ "from": entry.organization, "empty_until": until, "by": "screening" })
+			json!({ "from": entry.organization, "empty_until": until, "by": by })
 		)
 		.await
 		{
@@ -456,6 +478,6 @@ mod tests {
 			cache_creation_input_tokens: 0,
 			cache_read_input_tokens: 1_000_000
 		};
-		assert!((cost(&usage) - 0.11).abs() < 1e-9);
+		assert!((cost("claude-haiku-5-5", &usage) - 0.11).abs() < 1e-9);
 	}
 }

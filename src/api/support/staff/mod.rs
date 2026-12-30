@@ -12,6 +12,7 @@ mod incidents;
 pub(in crate::api::support) mod issue_admin;
 pub(in crate::api::support) mod issues;
 mod kb;
+mod log_notes;
 pub(in crate::api) mod macros;
 mod needs_you;
 mod notify;
@@ -135,6 +136,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/support/attachments/{id}/content",
 			get_with(attachments::content, attachments::doc)
+		)
+		.api_route(
+			"/admin/support/attachments/{id}/notes",
+			post_with(log_notes::create, log_notes::doc)
 		)
 		.api_route(
 			"/admin/support/tickets/{id}/split",

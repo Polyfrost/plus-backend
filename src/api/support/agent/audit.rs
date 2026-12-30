@@ -252,7 +252,7 @@ fn found(line: &ResultLine) -> (Found, Usage) {
 	)
 }
 
-fn prices(model: &str) -> (f64, f64) {
+pub(in crate::api) fn prices(model: &str) -> (f64, f64) {
 	let per_million = if model.contains("haiku") {
 		(0.10, 0.50)
 	} else if model.contains("opus") {

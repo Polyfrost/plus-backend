@@ -151,6 +151,7 @@ pub use super::support_issue_edits::Entity as SupportIssueEdits;
 pub use super::support_issues::Entity as SupportIssues;
 pub use super::support_kb_articles::Entity as SupportKbArticles;
 pub use super::support_link_approvals::Entity as SupportLinkApprovals;
+pub use super::support_log_notes::Entity as SupportLogNotes;
 pub use super::support_macros::Entity as SupportMacros;
 pub use super::support_messages::Entity as SupportMessages;
 pub use super::support_needs_you::Entity as SupportNeedsYou;
