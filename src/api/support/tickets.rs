@@ -143,10 +143,13 @@ pub(super) async fn of_contact(
 		.await
 }
 
+/// A ticket the agent opened at the player's request still counts as the
+/// player's own.
 fn not_split() -> SimpleExpr {
 	Expr::cust(
 		"NOT EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = \
-		 support_tickets.id AND e.kind = 'merge' AND e.data->>'action' = 'split_from')"
+		 support_tickets.id AND e.kind = 'merge' AND e.data->>'action' = 'split_from' \
+		 AND e.data->>'by' IS DISTINCT FROM 'agent')"
 	)
 }
 

@@ -638,6 +638,10 @@ pub(crate) fn moved_to_new_ticket_elsewhere(
 	)
 }
 
+pub(crate) fn opened_new_ticket(number: i64) -> String {
+	format!("Opened a new ticket for the other problem, #{number}")
+}
+
 pub(crate) fn split_from(number: i64) -> String { format!("Split from ticket #{number}") }
 pub(crate) const OS_WINDOWS: &str = "Windows";
 pub(crate) const OS_MACOS: &str = "macOS";
