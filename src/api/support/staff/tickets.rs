@@ -59,6 +59,7 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
+		permissions::perm,
 		support::{
 			SupportError,
 			SupportResult,
@@ -187,7 +188,8 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 `ownership=up_for_grabs` lists the longest wait first instead, by \
 			 `up_for_grabs_since`, and leaves out tickets in an active incident or \
 			 waiting on an incident fix; `incident_hidden` counts the ones it left out \
-			 under the same filters (0 for other views). `sort=escalated`, only with `ownership=escalated`, \
+			 under the same filters (0 for other views). Tickets escalated to a \
+			 developer are only in it with `SUPPORT_DEV`. `sort=escalated`, only with `ownership=escalated`, \
 			 lists the oldest escalation first, by `escalated_at`. `sort=unread`, \
 			 only with `incident`, lists the tickets unread for you first, then \
 			 newest first. `status` takes one \
@@ -425,6 +427,9 @@ pub(super) async fn list(
 			matches = matches.add(support_tickets::Column::Number.eq(number));
 		}
 		select = select.filter(matches);
+	}
+	if query.ownership == Some(Ownership::UpForGrabs) && !staff.holds(perm::SUPPORT_DEV) {
+		select = select.filter(support_tickets::Column::EscalatedAt.is_null());
 	}
 	let incident_hidden = if query.ownership == Some(Ownership::UpForGrabs) {
 		select
