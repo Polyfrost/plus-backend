@@ -6,13 +6,16 @@ use entities::{
 	sea_orm_active_enums::SupportAuthorKind,
 	support_agent_turns,
 	support_attachments,
+	support_events,
 	support_messages
 };
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait,
+	Condition,
 	ConnectionTrait,
 	EntityTrait,
+	PaginatorTrait,
 	QueryFilter,
 	QuerySelect,
 	QueryTrait,
@@ -22,7 +25,14 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-	api::support::{SupportResult, mclogs, settings::SupportAgentSettings},
+	api::support::{
+		SupportResult,
+		agent::audit,
+		held,
+		mclogs,
+		messages,
+		settings::SupportAgentSettings
+	},
 	utils::encryption::MessageCipher
 };
 
@@ -178,6 +188,97 @@ pub(in crate::api) async fn covered_since(
 	Ok(last.flatten())
 }
 
+/// When a teammate last answered the player themselves.
+async fn staff_replied_at(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> SupportResult<Option<DateTime<FixedOffset>>> {
+	let last: Option<Option<DateTime<FixedOffset>>> = SupportMessages::find()
+		.select_only()
+		.column_as(support_messages::Column::CreatedAt.max(), "replied")
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Staff))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.filter(messages::player_visible())
+		.into_tuple()
+		.one(db)
+		.await?;
+	Ok(last.flatten())
+}
+
+pub(in crate::api) async fn staff_replied_since(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	since: DateTime<FixedOffset>
+) -> SupportResult<bool> {
+	Ok(staff_replied_at(db, ticket_id)
+		.await?
+		.is_some_and(|replied| replied > since))
+}
+
+/// Whether a teammate's reply covered everything the agent was going to answer.
+/// A wake to send its own unsent reply again counts as covered, any other wake
+/// doesn't.
+pub(in crate::api) async fn staff_answered(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> SupportResult<bool> {
+	let covered = covered_since(db, ticket_id)
+		.await?
+		.unwrap_or_else(|| DateTime::UNIX_EPOCH.fixed_offset());
+	let Some(replied) = staff_replied_at(db, ticket_id)
+		.await?
+		.filter(|replied| *replied > covered)
+	else {
+		return Ok(false);
+	};
+	let left = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.filter(support_messages::Column::AwaitingChoice.eq(false))
+		.filter(
+			Condition::any()
+				.add(
+					Condition::all()
+						.add(
+							support_messages::Column::AuthorKind
+								.eq(SupportAuthorKind::Contact)
+						)
+						.add(support_messages::Column::Internal.eq(false))
+						.add(support_messages::Column::CreatedAt.gt(replied))
+				)
+				.add(
+					Condition::all()
+						.add(support_messages::Column::ToAgent.eq(true))
+						.add(support_messages::Column::CreatedAt.gt(covered))
+				)
+		)
+		.count(db)
+		.await?;
+	if left > 0 {
+		return Ok(false);
+	}
+	let woke = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::CreatedAt.gt(covered))
+		.filter(
+			Condition::any()
+				.add(support_events::Column::Kind.eq(audit::EVENT))
+				.add(Expr::cust("support_events.data->>'wake' IS NOT NULL"))
+		)
+		.filter(
+			Condition::any()
+				.add(support_events::Column::CreatedAt.gt(replied))
+				.add(
+					support_events::Column::Kind
+						.is_not_in([held::LINK_APPROVAL, held::AGENT_DRAFT])
+				)
+		)
+		.count(db)
+		.await?;
+	Ok(woke == 0)
+}
+
 pub(in crate::api) async fn attachment_counts(
 	db: &impl ConnectionTrait,
 	ids: Vec<i64>
@@ -246,13 +347,19 @@ pub(in crate::api) async fn waiting(
 	if let Some(since) = covered_since(db, ticket_id).await? {
 		select = select.filter(support_messages::Column::CreatedAt.gt(since));
 	}
+	let replied = match agent_owned {
+		true => staff_replied_at(db, ticket_id).await?,
+		false => None
+	};
 	let rows: Vec<support_messages::Model> = select
 		.all(db)
 		.await?
 		.into_iter()
 		.filter(|row| {
 			(row.to_agent && agent_owned)
-				|| (row.author_kind == SupportAuthorKind::Contact && !row.internal)
+				|| (row.author_kind == SupportAuthorKind::Contact
+					&& !row.internal
+					&& replied.is_none_or(|at| row.created_at > at))
 		})
 		.collect();
 	let files = attachment_counts(db, rows.iter().map(|row| row.id).collect()).await?;

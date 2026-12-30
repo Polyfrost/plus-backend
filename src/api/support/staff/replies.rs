@@ -404,10 +404,11 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 			 ticket to `pending` unless it's `on_hold` or `resolved`. The first public \
 			 reply on an up-for-grabs ticket claims it unless `triage`, `as_helper` or \
 			 a triage macro is used. `409 not_owner` when someone else owns the ticket \
-			 and `as_helper` isn't set; `409 agent_owner` on an agent-owned ticket, \
-			 except a helper reply from a `SUPPORT_DEV` maintainer of the ticket's \
-			 project; `409 closed` on a closed ticket. Notes, whispers and helper \
-			 replies need `MANAGE_SUPPORT` or `SUPPORT_DEV` on the ticket; other public \
+			 and `as_helper` isn't set; `409 agent_owner` when the agent owns it and \
+			 `as_helper` isn't set; `409 closed` on a closed ticket. A helper reply on \
+			 an agent-owned ticket leaves it with the agent, drops the agent's unsent \
+			 reply, and the agent waits for the player's next message. Notes, whispers \
+			 and helper replies need `MANAGE_SUPPORT` or `SUPPORT_DEV` on the ticket; other public \
 			 replies need `MANAGE_SUPPORT`. A macro's actions apply only on a reply \
 			 that isn't a helper reply and comes from `MANAGE_SUPPORT`. `offers_fix` \
 			 marks a public reply that offers a fix (the panel's \"Send and ask if \
@@ -489,10 +490,11 @@ fn check_public(
 	if ticket.status == SupportTicketStatus::Closed {
 		return Err(SupportError::conflict("closed", "This ticket is closed"));
 	}
-	if ownership_of(ticket) == Ownership::Agent && !(as_helper && access.maintainer) {
+	if ownership_of(ticket) == Ownership::Agent && !as_helper {
 		return Err(SupportError::conflict(
 			"agent_owner",
-			"The agent owns this ticket. Take over, or whisper to the agent."
+			"The agent owns this ticket. Take over, reply as helper, or whisper to the \
+			 agent."
 		));
 	}
 	if let Some(owner) = owner_of(ticket)
@@ -599,6 +601,10 @@ pub(super) async fn post_message(
 	} else {
 		ticket
 	};
+	if ownership_of(&ticket) == Ownership::Agent {
+		held::drop_held(&txn, ticket.id, "staff_replied").await?;
+		held::supersede_drafts(&txn, ticket.id).await?;
+	}
 	let name = contacts::display_name(&staff.user);
 	let shown = public_name::shown_name(&txn, &staff.user).await?;
 	let mut reply = Reply {
@@ -1101,6 +1107,7 @@ mod tests {
 		Change,
 		Reply,
 		SentReply,
+		check_public,
 		check_reply_target,
 		edited_text,
 		next_status,
@@ -1108,14 +1115,18 @@ mod tests {
 		send_reply
 	};
 	use crate::{
-		api::support::{
-			SupportError,
-			SupportResult,
-			cards::{self, CARD, Card, CardFile},
-			discord,
-			encrypted::open_delivery_components,
-			messages::{self, NewMessage},
-			stream::{FORBIDDEN, fail_pending_pieces}
+		api::{
+			permissions::perm,
+			support::{
+				SupportError,
+				SupportResult,
+				cards::{self, CARD, Card, CardFile},
+				discord,
+				encrypted::open_delivery_components,
+				messages::{self, NewMessage},
+				staff::{access::TicketAccess, events::tests::staff},
+				stream::{FORBIDDEN, fail_pending_pieces}
+			}
 		},
 		utils::encryption::MessageCipher
 	};
@@ -1284,6 +1295,30 @@ mod tests {
 			let text = self.cipher.decrypt(sealed).expect("test step");
 			cards::plain(&Card::from_value(row.payload.get(CARD)), &text)
 		}
+	}
+
+	#[tokio::test]
+	async fn the_agents_ticket_takes_helper_replies_from_all_support_staff() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let ticket = SupportTickets::find_by_id(setup.ticket)
+			.one(&setup.db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let allowed = |bits: u64, manage: bool, maintainer: bool, as_helper: bool| {
+			let access = TicketAccess {
+				full_view: manage,
+				manage,
+				maintainer
+			};
+			check_public(&staff(bits), access, &ticket, as_helper).is_ok()
+		};
+		assert!(allowed(perm::MANAGE_SUPPORT, true, false, true));
+		assert!(!allowed(perm::MANAGE_SUPPORT, true, false, false));
+		assert!(allowed(perm::SUPPORT_DEV, false, true, true));
+		assert!(!allowed(perm::VIEW_SUPPORT, false, false, true));
 	}
 
 	#[tokio::test]
