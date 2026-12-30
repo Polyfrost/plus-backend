@@ -135,7 +135,7 @@ pub(in crate::api::support) struct IssueFields {
 	steps: Vec<String>,
 	expected: String,
 	actual: String,
-	versions: String,
+	pub(in crate::api::support) versions: String,
 	#[serde(default)]
 	logs: Option<String>,
 	#[serde(default)]
