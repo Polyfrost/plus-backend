@@ -18,6 +18,7 @@ use entities::{
 	sea_orm_active_enums::SupportLinkApprovalStatus,
 	support_alerts,
 	support_link_approvals,
+	support_messages,
 	support_push_subscriptions,
 	support_tickets
 };
@@ -42,6 +43,7 @@ use sea_orm::{
 	EntityTrait,
 	QueryFilter,
 	QuerySelect,
+	Value as SqlValue,
 	sea_query::{Expr, OnConflict}
 };
 use serde::{Deserialize, Serialize};
@@ -877,7 +879,29 @@ async fn may_receive(
 struct Fold {
 	sent_at: Instant,
 	waiting: Option<(PushKind, Box<support_tickets::Model>, Message)>,
-	folded: u32
+	folded: u32,
+	only_replies: bool
+}
+
+/// Whether the user has seen every message others sent on the ticket.
+async fn all_read(
+	db: &impl ConnectionTrait,
+	user_id: i32,
+	ticket_id: Uuid
+) -> Result<bool, DbErr> {
+	let unread = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::Internal.eq(false))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.filter(Expr::cust_with_values(
+			"support_messages.author_user_id IS DISTINCT FROM $2 AND \
+			 support_messages.id > COALESCE((SELECT last_read_message_id FROM \
+			 support_read_state WHERE ticket_id = $1 AND user_id = $2), 0)",
+			[SqlValue::from(ticket_id), SqlValue::from(user_id)]
+		))
+		.one(db)
+		.await?;
+	Ok(unread.is_none())
 }
 
 #[derive(Default)]
@@ -1014,6 +1038,9 @@ impl Pusher {
 				};
 				let folded = fold.folded;
 				fold.folded = 0;
+				if fold.only_replies && all_read(db, user_id, ticket_id).await? {
+					return Ok(());
+				}
 				fold.sent_at = Instant::now();
 				if !may_receive(db, user_id, kind, Some(ticket.as_ref())).await? {
 					return Ok(());
@@ -1068,10 +1095,13 @@ impl Pusher {
 		message: Message
 	) {
 		let key = (user_id, ticket.id);
+		let is_reply =
+			kind == PushKind::OwnerReply && message.body == kind.text(ticket.number);
 		match self.folds.get_mut(&key) {
 			Some(fold) if fold.sent_at.elapsed() < FOLD => {
 				fold.folded += 1;
 				let first = fold.waiting.is_none();
+				fold.only_replies = is_reply && (first || fold.only_replies);
 				fold.waiting = Some((kind, Box::new(ticket.clone()), message));
 				if first {
 					let wait = FOLD.saturating_sub(fold.sent_at.elapsed());
@@ -1087,7 +1117,8 @@ impl Pusher {
 				self.folds.insert(key, Fold {
 					sent_at: Instant::now(),
 					waiting: None,
-					folded: 0
+					folded: 0,
+					only_replies: false
 				});
 				deliver(state, user_id, message);
 			}
@@ -1224,7 +1255,9 @@ mod tests {
 		encode,
 		errors::Error as JwtError
 	};
+	use migrations::{Migrator, MigratorTrait};
 	use rustls::crypto::ring::kx_group::SECP256R1;
+	use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
 	use serde_json::{Value, json};
 	use uuid::Uuid;
 
@@ -1235,6 +1268,7 @@ mod tests {
 		POINT_LEN,
 		PushKind,
 		VapidClaims,
+		all_read,
 		encrypt,
 		endpoint_url,
 		keys,
@@ -1242,6 +1276,59 @@ mod tests {
 		valid_keys,
 		vapid
 	};
+
+	#[tokio::test]
+	async fn a_ticket_counts_as_read_until_someone_else_writes() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let ticket = Uuid::new_v4();
+		let staff: i32 = db
+			.query_one(Statement::from_string(
+				DbBackend::Postgres,
+				format!(
+					"INSERT INTO \"user\" (minecraft_uuid) VALUES ('{ticket}') \
+					 RETURNING id"
+				)
+			))
+			.await
+			.expect("test step")
+			.expect("test step")
+			.try_get_by_index(0)
+			.expect("test step");
+		let write = async |author: &str, user: &str| {
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_messages (ticket_id, author_kind, author_user_id, \
+				 channel, content) VALUES ('{ticket}', '{author}', {user}, 'discord', \
+				 '')"
+			))
+			.await
+			.expect("test step");
+		};
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
+			 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 ai_disclosed) VALUES ('{ticket}', '{ticket}', 'discord', 'open', true)"
+		))
+		.await
+		.expect("test step");
+		write("contact", "NULL").await;
+		assert!(!all_read(&db, staff, ticket).await.expect("test step"));
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_read_state (ticket_id, user_id, last_read_message_id) \
+			 SELECT ticket_id, {staff}, max(id) FROM support_messages WHERE ticket_id = \
+			 '{ticket}' GROUP BY ticket_id"
+		))
+		.await
+		.expect("test step");
+		assert!(all_read(&db, staff, ticket).await.expect("test step"));
+		write("staff", &staff.to_string()).await;
+		assert!(all_read(&db, staff, ticket).await.expect("test step"));
+		write("contact", "NULL").await;
+		assert!(!all_read(&db, staff, ticket).await.expect("test step"));
+	}
 
 	const RFC_8292_TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJodHRwczovL3B1c2guZXhhbXBsZS5uZXQiLCJleHAiOjE0NTM1MjM3NjgsInN1YiI6Im1haWx0bzpwdXNoQGV4YW1wbGUuY29tIn0.i3CYb7t4xfxCDquptFOepC9GAu_HLGkMlMuCGSK2rpiUfnK9ojFwDXb1JrErtmysazNjjvW2L9OkSSHzvoD1oA";
 	const RFC_8292_KEY: &str = "BA1Hxzyi1RUM1b5wjxsn7nGxAszw2u61m164i3MrAIxHF6YK5h4SDYic-dRuU_RCPCfA5aq9ojSwk5Y2EmClBPs";
