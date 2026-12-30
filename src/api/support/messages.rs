@@ -522,8 +522,62 @@ const FIX_PHRASES: &[&[&str]] = &[
 	&["never", "mind"]
 ];
 const FIX_DOUBTS: &[&str] = &[
-	"not", "isn't", "isnt", "didn't", "didnt", "doesn't", "doesnt", "still", "can't",
-	"cant", "won't", "wont", "but", "again", "anymore"
+	"not",
+	"isn't",
+	"isnt",
+	"didn't",
+	"didnt",
+	"doesn't",
+	"doesnt",
+	"still",
+	"can't",
+	"cant",
+	"won't",
+	"wont",
+	"but",
+	"again",
+	"anymore",
+	"wasn't",
+	"wasnt",
+	"hasn't",
+	"hasnt",
+	"haven't",
+	"havent",
+	"nothing",
+	"nobody",
+	"when",
+	"if",
+	"until",
+	"yet",
+	"soon",
+	"will",
+	"gonna",
+	"going",
+	"should",
+	"would",
+	"could",
+	"hope",
+	"hopefully",
+	"waiting",
+	"need",
+	"needs"
+];
+const QUESTION_OPENERS: &[&[&str]] = &[
+	&["why"],
+	&["how"],
+	&["what"],
+	&["who"],
+	&["is", "it"],
+	&["is", "this"],
+	&["is", "that"],
+	&["has", "it"],
+	&["has", "this"],
+	&["has", "anyone"],
+	&["was", "it"],
+	&["was", "this"],
+	&["did", "you"],
+	&["have", "you"],
+	&["can", "you", "get"]
 ];
 const FIX_MAX_CHARS: usize = 200;
 
@@ -532,7 +586,14 @@ pub(super) fn reads_like_fix(content: &str) -> bool {
 		return false;
 	}
 	let words = words(content);
-	if words.iter().any(|word| FIX_DOUBTS.contains(&word.as_str())) {
+	let doubted = words.iter().enumerate().any(|(at, word)| {
+		FIX_DOUBTS.contains(&word.as_str())
+			|| (word == "never" && words.get(at + 1).is_none_or(|next| next != "mind"))
+	});
+	if doubted
+		|| QUESTION_OPENERS.iter().any(|opener| {
+			words.len() >= opener.len() && words[..opener.len()] == **opener
+		}) {
 		return false;
 	}
 	FIX_PHRASES
@@ -681,6 +742,22 @@ mod tests {
 		assert!(reads_like_fix("nvm I figured it out"));
 		assert!(!reads_like_fix("is it fixed?"));
 		assert!(!reads_like_fix("still not fixed"));
+		assert!(reads_like_fix("never mind, all good"));
+		for open in [
+			"WHEN WILL IT GET FIXED",
+			"tell me when its fixed",
+			"is it fixed",
+			"has this been fixed",
+			"why isnt this resolved",
+			"it will be fixed soon i hope",
+			"let me know if it gets solved",
+			"this needs to be fixed",
+			"it never got fixed",
+			"nothing fixed it",
+			"hasnt been fixed"
+		] {
+			assert!(!reads_like_fix(open), "{open}");
+		}
 		assert!(!reads_like_fix("I fixed the config but it crashes again"));
 		assert!(!reads_like_fix("it doesn\u{2019}t work now"));
 		assert!(!reads_like_fix("the game crashes when I open my inventory"));
