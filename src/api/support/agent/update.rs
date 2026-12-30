@@ -270,7 +270,10 @@ pub(super) fn check_issue_resolution(resolution: SupportResolution) -> SupportRe
 fn note_lines(notes: &str) -> usize { notes.lines().count() }
 
 /// The player sees the title, so it passes the same checks as other agent text.
-fn agent_subject(raw: &str, agent: &SupportAgentSettings) -> SupportResult<String> {
+pub(in crate::api::support) fn agent_subject(
+	raw: &str,
+	agent: &SupportAgentSettings
+) -> SupportResult<String> {
 	let subject = clean_subject(&redaction::redact(raw))?;
 	match guardrails::check_agent_text(&subject, agent) {
 		Ok(()) | Err(Problem::Money) => {}

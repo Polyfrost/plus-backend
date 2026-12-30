@@ -52,12 +52,14 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Stored files come from storage; files kept as Discord references are \
 			 fetched from Discord on each call. Anything that isn't a PNG, JPEG, GIF or \
-			 WebP image is served as redacted text, whatever its name says. `410 gone` \
-			 once the file is gone, `503 bot_offline` when a Discord link needs \
-			 refreshing and the bot service is down, `502 forbidden` when Discord \
-			 refuses the bot access to that channel, `409 not_ready` while a Discord \
-			 file is still being copied. Requires `VIEW_SUPPORT`, or `SUPPORT_DEV` on a \
-			 ticket the maintainer can see."
+			 WebP image or a video is served as redacted text, whatever its name says, \
+			 except `download_only` files, which are the player's raw bytes as an \
+			 `application/octet-stream` attachment. `410 gone` once the file is gone, \
+			 `503 bot_offline` when a Discord link needs refreshing and the bot service \
+			 is down, `502 forbidden` when Discord refuses the bot access to that \
+			 channel, `409 not_ready` while a Discord file is still being copied. \
+			 Requires `VIEW_SUPPORT`, or `SUPPORT_DEV` on a ticket the maintainer can \
+			 see."
 		)
 		.tag("support")
 }
@@ -146,7 +148,10 @@ pub(super) async fn content(
 		attachments::extension(&attachment.file_name)
 			.and_then(|extension| attachments::video_type(&bytes, &extension))
 	});
+	let raw = attachments::download_only(&attachment)
+		|| (media.is_none() && attachments::is_binary(&bytes));
 	let (bytes, content_type) = match media {
+		_ if raw => (bytes, attachments::DOWNLOAD_TYPE),
 		Some(content_type) => (bytes, content_type),
 		None => (
 			redaction::redact_file(String::from_utf8_lossy(&bytes).into_owned())
@@ -165,7 +170,9 @@ pub(super) async fn content(
 			character.is_ascii_graphic() && *character != '"' && *character != '\\'
 		})
 		.collect();
-	if let Ok(value) = HeaderValue::from_str(&format!("inline; filename=\"{file_name}\""))
+	let disposition = if raw { "attachment" } else { "inline" };
+	if let Ok(value) =
+		HeaderValue::from_str(&format!("{disposition}; filename=\"{file_name}\""))
 	{
 		headers.insert(header::CONTENT_DISPOSITION, value);
 	}

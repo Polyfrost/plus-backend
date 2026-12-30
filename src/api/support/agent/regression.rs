@@ -65,6 +65,7 @@ use crate::{
 			SupportError,
 			SupportResult,
 			agent::{AgentCaller, tickets::matching_issue},
+			attachments::{download_only, is_binary},
 			read_log,
 			redaction,
 			requests,
@@ -366,13 +367,16 @@ async fn copy_files(
 	let mut stored: Vec<StoredFile> = Vec::new();
 	let mut failed = false;
 	for attachment in attachments {
+		if download_only(&attachment) {
+			continue;
+		}
 		let bytes = match attachment.storage {
 			SupportAttachmentStorage::Stored => stored_bytes(state, &attachment).await,
 			SupportAttachmentStorage::DiscordRef =>
 				discord_bytes(state, ticket, attachment.clone()).await,
 		};
 		let bytes = match bytes {
-			Ok(bytes) if !looks_like_image(&bytes) => bytes,
+			Ok(bytes) if !looks_like_image(&bytes) && !is_binary(&bytes) => bytes,
 			Ok(_) => continue,
 			Err(error) => {
 				tracing::warn!(%error, attachment = %attachment.id, "couldn't copy a file into the regression set");

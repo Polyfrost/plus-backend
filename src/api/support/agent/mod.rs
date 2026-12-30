@@ -14,6 +14,7 @@ mod gaps;
 pub(in crate::api) mod handoff;
 pub(in crate::api::support) mod issues;
 mod library;
+mod new_ticket;
 pub(in crate::api) mod org_usage;
 pub(in crate::api) mod pacing;
 mod progress;
@@ -32,6 +33,7 @@ mod usage;
 pub(in crate::api) mod watchdog;
 
 pub(in crate::api) use turns::live;
+pub(in crate::api::support) use update::agent_subject;
 
 use std::{
 	net::IpAddr,
@@ -449,6 +451,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/agent/support/tickets/{id}/issue-link",
 			post_with(issues::link, issues::link_doc)
+		)
+		.api_route(
+			"/agent/support/tickets/{id}/new-ticket",
+			post_with(new_ticket::open, new_ticket::doc)
 		)
 		.api_route(
 			"/agent/support/code/search",

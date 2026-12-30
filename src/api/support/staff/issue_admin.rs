@@ -58,6 +58,7 @@ use uuid::Uuid;
 use super::issues::{
 	IssueError,
 	IssueFields,
+	Typed,
 	check_personal,
 	clean,
 	issue_event,
@@ -844,7 +845,11 @@ async fn edit_fields(
 		staff.require(db, &ticket, Need::Manage).await?;
 	}
 	let fields = scrub_fields(clean(fields)?);
-	check_personal(&fields, &draft_blocklist(db, issue.id).await?)?;
+	check_personal(
+		&fields,
+		&draft_blocklist(db, issue.id).await?,
+		Typed::ByStaff
+	)?;
 	let stored = serde_json::to_value(&fields)
 		.map_err(|error| SupportError::internal(error.to_string()))?;
 	let mut active: support_issues::ActiveModel = issue.clone().into();
@@ -1143,7 +1148,13 @@ async fn file_saved(
 			SupportError::invalid("The draft's fields are incomplete. Edit them first.")
 		})?;
 	let fields = scrub_fields(clean(fields)?);
-	check_personal(&fields, &draft_blocklist(db, issue.id).await?)?;
+	// The agent's own fields passed its stricter check before they were saved, so a
+	// server named here was typed by staff.
+	check_personal(
+		&fields,
+		&draft_blocklist(db, issue.id).await?,
+		Typed::ByStaff
+	)?;
 	let tickets = linked_tickets(db, issue.id).await?;
 	if let Some(staff) = staff {
 		for ticket in &tickets {

@@ -20,7 +20,7 @@ use crate::api::{
 			require_on,
 			turns::{may_act, not_actionable}
 		},
-		screening::{self, Item, Mode, Probe},
+		screening::{self, Item, Mode, Probe, filter::without_hidden},
 		tickets
 	}
 };
@@ -43,8 +43,9 @@ pub(super) fn screen_doc(op: TransformOperation) -> TransformOperation {
 	op.id("screenSupportAgentDigest")
 		.summary("Screen a log digest")
 		.description(
-			"Screens Haiku's log digest before Sonnet or Opus sees it: the local \
-			 filter, then the moderation classifier. Clean answers `{clean: true, \
+			"Screens Haiku's log digest before Sonnet or Opus sees it. Hidden \
+			 characters are removed first, since servers put them in chat. Then the \
+			 local filter, then the moderation classifier. Clean answers `{clean: true, \
 			 digest}` with the digest escaped and wrapped as `<untrusted \
 			 source=\"log\">`. A hit answers `{clean: false}`, writes a `screen` event \
 			 and hands the ticket to a person with reason `screened`. Pass the log's \
@@ -63,10 +64,11 @@ pub(super) async fn screen(
 	Json(body): Json<ScreenDigest>
 ) -> SupportResult<Json<DigestScreened>> {
 	let settings = state.settings.get();
-	if body.text.trim().is_empty() {
+	let text = without_hidden(&body.text);
+	if text.trim().is_empty() {
 		return Err(SupportError::invalid("text can't be empty"));
 	}
-	if body.text.chars().count() > MAX_DIGEST_CHARS {
+	if text.chars().count() > MAX_DIGEST_CHARS {
 		return Err(SupportError::unprocessable(
 			"too_long",
 			"A digest can be at most 64,000 characters"
@@ -80,8 +82,8 @@ pub(super) async fn screen(
 	if !may_act(&ticket, now) {
 		return Err(not_actionable(&ticket, now));
 	}
-	let item = Item::digest(body.attachment_id, &body.text);
-	let probe = Probe::new(item.clone(), body.text.clone(), Mode::Full);
+	let item = Item::digest(body.attachment_id, &text);
+	let probe = Probe::new(item.clone(), text.clone(), Mode::Full);
 	let screened = screening::screen(&state, &ticket, vec![probe], true).await?;
 	if screened.flagged > 0 {
 		return Ok(Json(DigestScreened {
@@ -93,7 +95,7 @@ pub(super) async fn screen(
 		return Err(SupportError::ScreeningUnavailable);
 	}
 	let known = screening::Known::load(&state.database, &[&item]).await?;
-	if known.seen(&item, &body.text) == screening::Seen::Withheld {
+	if known.seen(&item, &text) == screening::Seen::Withheld {
 		return Ok(Json(DigestScreened {
 			clean: false,
 			digest: None
@@ -101,6 +103,6 @@ pub(super) async fn screen(
 	}
 	Ok(Json(DigestScreened {
 		clean: true,
-		digest: Some(wrap(Source::Log, &body.text))
+		digest: Some(wrap(Source::Log, &text))
 	}))
 }

@@ -73,6 +73,7 @@ use crate::api::{
 				IssueError,
 				IssueFields,
 				NewIssue,
+				Typed,
 				clean,
 				filing_in_progress,
 				insert_pending,
@@ -86,6 +87,8 @@ use crate::api::{
 };
 
 pub(super) const ACTION: &str = "issue_linked";
+const POLYDIUM: &str = "Polyfrost/Polydium";
+const POLYDIUM_LEGACY: &str = "Polyfrost/Polydium-Legacy";
 const MODE_REASON: &str = "mode";
 const CAP_REASON: &str = "cap";
 const MAX_RESULTS: usize = 20;
@@ -504,29 +507,59 @@ pub(super) async fn search(
 	}))
 }
 
+/// Both builds share a mod ID, so only the Minecraft version tells the repos
+/// apart.
+fn check_polydium_repo(repo: &str, versions: &str) -> SupportResult<()> {
+	let named: Vec<&str> = versions
+		.split(|character: char| !character.is_ascii_digit() && character != '.')
+		.map(|version| version.trim_matches('.'))
+		.collect();
+	let legacy = named.contains(&"1.8.9");
+	let newer = named
+		.iter()
+		.any(|version| version.starts_with("1.21") || version.starts_with("26."));
+	let (right, wrong) = match (legacy, newer) {
+		(true, false) => (POLYDIUM_LEGACY, POLYDIUM),
+		(false, true) => (POLYDIUM, POLYDIUM_LEGACY),
+		_ => return Ok(())
+	};
+	if !repo.eq_ignore_ascii_case(wrong) {
+		return Ok(());
+	}
+	Err(SupportError::unprocessable(
+		"wrong_repo",
+		format!(
+			"Polydium issues for this Minecraft version go in {right}. Search the open \
+			 issues there first, then link the match or file it there."
+		)
+	))
+}
+
 pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 	op.id("supportAgentFileIssue")
 		.summary("File a bug issue")
 		.description(
 			"Files a GitHub issue from the template fields in an allowlisted repo (`422 \
-			 repo_not_allowed`) and links the ticket to it. The backend renders the \
-			 body and checks every field for personal data first (`422 personal_data` \
-			 names the field). The ticket doesn't resolve on its own: resolve it as \
-			 `bug_filed` once the issue is filed. The issue is saved as a draft instead \
-			 when the ticket or the issue's project is in shadow or draft mode \
-			 (`draft_reason: mode`), or when the agent already filed \
-			 `support.issues.daily_cap` issues in the repo today (`draft_reason: cap`); \
-			 the ticket then goes `on_hold`, in shadow and draft only once staff send \
-			 the turn's draft (`drafted`). When GitHub refuses, is down or the app \
-			 isn't set up, the issue is saved as a draft (`draft_reason: \
-			 github_error`), the ticket goes `on_hold`, and the route answers `502 \
-			 github_unavailable` with the draft's `issue_id`. `409 issue_filing` while \
-			 another filing for the ticket runs, `409 reply_first` in shadow and draft \
-			 until the turn has a reply, `409 turn_stale`, `409 gathering_only`, `409 \
-			 not_agent_owned`, `409 category_first` as for a reply, `403` when the \
-			 agent is off for the repo's bug issues. `key` attaches the issue to that \
-			 tracked issue (`support_agent_issues`), creating it `open` when new, which \
-			 a resolved or closed ticket refuses (`409 resolved`)."
+			 repo_not_allowed`) and links the ticket to it. Polydium for Minecraft \
+			 1.8.9 has its own repo: `422 wrong_repo` names the right one when \
+			 `versions` doesn't match `repo`. The backend renders the body and checks \
+			 every field for personal data first (`422 personal_data` names the field). \
+			 The ticket doesn't resolve on its own: resolve it as `bug_filed` once the \
+			 issue is filed. The issue is saved as a draft instead when the ticket or \
+			 the issue's project is in shadow or draft mode (`draft_reason: mode`), or \
+			 when the agent already filed `support.issues.daily_cap` issues in the repo \
+			 today (`draft_reason: cap`); the ticket then goes `on_hold`, in shadow and \
+			 draft only once staff send the turn's draft (`drafted`). When GitHub \
+			 refuses, is down or the app isn't set up, the issue is saved as a draft \
+			 (`draft_reason: github_error`), the ticket goes `on_hold`, and the route \
+			 answers `502 github_unavailable` with the draft's `issue_id`. `409 \
+			 issue_filing` while another filing for the ticket runs, `409 reply_first` \
+			 in shadow and draft until the turn has a reply, `409 turn_stale`, `409 \
+			 gathering_only`, `409 not_agent_owned`, `409 category_first` as for a \
+			 reply, `403` when the agent is off for the repo's bug issues. `key` \
+			 attaches the issue to that tracked issue (`support_agent_issues`), \
+			 creating it `open` when new, which a resolved or closed ticket refuses \
+			 (`409 resolved`)."
 		)
 		.tag("support-agent")
 }
@@ -541,12 +574,13 @@ pub(super) async fn file(
 	let settings = state.settings.get();
 	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
+	check_polydium_repo(&repo, &fields.versions)?;
 	let key = body.key.as_deref().map(tracked::clean_key).transpose()?;
 	let ticket = SupportTickets::find_by_id(path.id)
 		.one(&state.database)
 		.await?
 		.ok_or(SupportError::NotFound)?;
-	let prepared = prepare(&state, &ticket, &repo, fields).await?;
+	let prepared = prepare(&state, &ticket, &repo, fields, Typed::ByAgent).await?;
 	let github = state.support_runtime.github();
 
 	let txn = state.database.begin().await?;
@@ -860,7 +894,30 @@ pub(super) async fn link(
 mod tests {
 	use serde_json::{from_value, json};
 
-	use super::{FoundIssue, hits, pull_hits};
+	use super::{
+		FoundIssue,
+		POLYDIUM,
+		POLYDIUM_LEGACY,
+		check_polydium_repo,
+		hits,
+		pull_hits
+	};
+
+	#[test]
+	fn polydium_issues_go_to_the_repo_for_their_minecraft_version() {
+		let fits = |repo, versions| check_polydium_repo(repo, versions).is_ok();
+		let old = "Minecraft 1.8.9, polydium-1.6.0+1.8.9, OneClient 1.4.32";
+		let new = "Minecraft 1.21.11, Polydium 1.6.0";
+		assert!(!fits(POLYDIUM, old));
+		assert!(!fits("polyfrost/polydium", "MC 1.8.9"));
+		assert!(fits(POLYDIUM_LEGACY, old));
+		assert!(fits(POLYDIUM, new));
+		assert!(!fits(POLYDIUM_LEGACY, new));
+		assert!(!fits(POLYDIUM_LEGACY, "Minecraft 26.3"));
+		assert!(fits(POLYDIUM, "Breaks on 1.8.9 and 26.3"));
+		assert!(fits(POLYDIUM, "Unknown"));
+		assert!(fits("Polyfrost/OneConfig", old));
+	}
 
 	#[test]
 	fn issues_and_pull_requests_stay_apart() {

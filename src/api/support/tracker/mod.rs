@@ -40,6 +40,7 @@ mod send;
 pub(crate) mod settings;
 mod store;
 mod sync;
+mod titles;
 mod views;
 pub(in crate::api) mod webhook;
 mod workaround;

@@ -76,6 +76,7 @@ use crate::api::{
 			access::{APPEAL, ManageGate, Need, StaffGate},
 			issues::filing_in_progress,
 			public_name,
+			tickets::SUBJECT_EVENT,
 			views::{StaffTicketSummary, summaries}
 		},
 		tickets::{self, NewTicket, Welcome}
@@ -317,6 +318,7 @@ pub(super) async fn split(
 			&& !row.to_agent
 			&& row.deleted_at.is_none()
 	});
+	let named = picked_subject.is_some();
 	let subject = match (picked_subject, first_contact) {
 		(Some(subject), _) => subject,
 		(None, Some(row)) => messages::subject_from(&cipher.decrypt(&row.content)?),
@@ -406,6 +408,16 @@ pub(super) async fn split(
 		status["wake"] = json!("split");
 	}
 	events::write(&txn, ticket.id, Some(me), "status", status).await?;
+	if named {
+		events::write(
+			&txn,
+			ticket.id,
+			Some(me),
+			SUBJECT_EVENT,
+			json!({ "from": original.subject, "to": ticket.subject })
+		)
+		.await?;
+	}
 	events::write(
 		&txn,
 		ticket.id,

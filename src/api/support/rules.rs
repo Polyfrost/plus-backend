@@ -57,6 +57,7 @@ use crate::{
 			SupportError,
 			SupportResult,
 			agent::fanout,
+			attachments::DOWNLOAD_TYPE,
 			cards::Card,
 			choices::Settled,
 			contacts,
@@ -464,16 +465,23 @@ pub(in crate::api) fn scannable() -> Condition {
 	let named = LOG_NAMES.iter().fold(Condition::any(), |any, name| {
 		any.add(Expr::col(support_attachments::Column::FileName).ilike(*name))
 	});
-	Condition::any()
-		.add(support_attachments::Column::Kind.is_in([
-			SupportAttachmentKind::Log,
-			SupportAttachmentKind::CrashReport
-		]))
-		.add(
-			Condition::all()
-				.add(support_attachments::Column::Kind.eq(SupportAttachmentKind::File))
-				.add(named)
-		)
+	let download = Condition::all()
+		.add(support_attachments::Column::S3Key.is_not_null())
+		.add(support_attachments::Column::ContentType.eq(DOWNLOAD_TYPE));
+	Condition::all().add(download.not()).add(
+		Condition::any()
+			.add(support_attachments::Column::Kind.is_in([
+				SupportAttachmentKind::Log,
+				SupportAttachmentKind::CrashReport
+			]))
+			.add(
+				Condition::all()
+					.add(
+						support_attachments::Column::Kind.eq(SupportAttachmentKind::File)
+					)
+					.add(named)
+			)
+	)
 }
 
 pub(super) enum LogRead {

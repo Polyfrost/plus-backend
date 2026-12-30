@@ -36,7 +36,8 @@ use super::{
 		params
 	},
 	settings::AiSettings,
-	store::{refresh_search, write_event}
+	store::{refresh_search, write_event},
+	titles
 };
 use crate::api::{
 	ApiState,
@@ -290,14 +291,14 @@ struct Stored<'a> {
 	batch: bool
 }
 
-struct Run<'a> {
-	id: Uuid,
-	status: &'a str,
-	issue_ids: Vec<Uuid>,
-	requests: usize,
-	retries: usize,
-	batch_id: Option<String>,
-	error: Option<String>
+pub(super) struct Run<'a> {
+	pub(super) id: Uuid,
+	pub(super) status: &'a str,
+	pub(super) issue_ids: Vec<Uuid>,
+	pub(super) requests: usize,
+	pub(super) retries: usize,
+	pub(super) batch_id: Option<String>,
+	pub(super) error: Option<String>
 }
 
 type Item = (Claimed, Prepared);
@@ -311,7 +312,7 @@ fn model_of(ai: &AiSettings, fallback: &str) -> String {
 	}
 }
 
-async fn names_of(
+pub(super) async fn names_of(
 	db: &impl ConnectionTrait,
 	contact_id: Uuid
 ) -> Result<Vec<String>, DbErr> {
@@ -452,7 +453,7 @@ pub(super) async fn record_usage(
 	}
 }
 
-async fn log_run(
+pub(super) async fn log_run(
 	db: &impl ConnectionTrait,
 	key: &Key,
 	model: &str,
@@ -883,7 +884,12 @@ async fn tick(state: &ApiState) -> Result<(), DbErr> {
 		key_ref,
 		secret: secret.to_owned()
 	};
-	let room = u64::from(ai.daily_cap).saturating_sub(used_today(db).await?);
+	let cap = u64::from(ai.daily_cap);
+	let room = cap.saturating_sub(used_today(db).await?);
+	if let Err(error) = titles::run(state, &key, &model, room).await {
+		tracing::warn!(%error, "the ticket title pass failed");
+	}
+	let room = cap.saturating_sub(used_today(db).await?);
 	let run_id = Uuid::new_v4();
 	let mut claimed = claim(db, run_id, true, BATCH_MAX).await?;
 	if room > 0 {

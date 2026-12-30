@@ -67,7 +67,9 @@ const ACCEPTED: &[&str] = &[
 	"log", "txt", "json", "png", "jpg", "webp", "gif", "mp4", "mov", "webm"
 ];
 const VIDEOS: &[&str] = &["mp4", "mov", "webm"];
-pub(super) const MAX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
+const DOWNLOADS: &[&str] = &["jar", "zip", "sparkprofile"];
+pub(super) const DOWNLOAD_TYPE: &str = "application/octet-stream";
+pub(super) const MAX_LARGE_BYTES: u64 = 50 * 1024 * 1024;
 pub(super) const STAFF_UPLOADS: &str = "support/staff-uploads/";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -182,16 +184,32 @@ pub(super) fn extension(file_name: &str) -> Option<String> {
 }
 
 pub(super) fn accepted_name(file_name: &str) -> bool {
-	extension(file_name).is_some_and(|extension| ACCEPTED.contains(&extension.as_str()))
+	has_extension(file_name, ACCEPTED) || has_extension(file_name, DOWNLOADS)
 }
 
-fn is_video(file_name: &str) -> bool {
-	extension(file_name).is_some_and(|extension| VIDEOS.contains(&extension.as_str()))
+fn has_extension(file_name: &str, extensions: &[&str]) -> bool {
+	extension(file_name).is_some_and(|extension| extensions.contains(&extension.as_str()))
 }
+
+fn is_large(file_name: &str) -> bool {
+	has_extension(file_name, VIDEOS) || has_extension(file_name, DOWNLOADS)
+}
+
+/// A file staff can only download. It is never opened, unpacked, parsed or
+/// shown to a model.
+pub(in crate::api) fn download_only(attachment: &support_attachments::Model) -> bool {
+	has_extension(&attachment.file_name, DOWNLOADS)
+		|| (attachment.storage == SupportAttachmentStorage::Stored
+			&& attachment.s3_key.is_some()
+			&& attachment.content_type == DOWNLOAD_TYPE)
+}
+
+/// Files kept on Discord are only typed once their bytes arrive.
+pub(in crate::api) fn is_binary(bytes: &[u8]) -> bool { bytes.contains(&0) }
 
 pub(super) fn max_file_bytes(file_name: &str, limits: &SupportLimitSettings) -> u64 {
-	if is_video(file_name) {
-		MAX_VIDEO_BYTES
+	if is_large(file_name) {
+		MAX_LARGE_BYTES
 	} else {
 		limits.max_stored_file_bytes
 	}
@@ -201,10 +219,11 @@ pub(super) fn reference_cap(file_name: &str, limits: &SupportLimitSettings) -> u
 	limits.max_reference_bytes.max(max_file_bytes(file_name, limits))
 }
 
-/// One video may fill a ticket's day on its own, even past the daily cap for other files.
+/// One video or download-only file may fill a ticket's day on its own, even
+/// past the daily cap for other files.
 pub(super) fn daily_cap(file_name: &str, daily: u64) -> u64 {
-	if is_video(file_name) {
-		daily.max(MAX_VIDEO_BYTES)
+	if is_large(file_name) {
+		daily.max(MAX_LARGE_BYTES)
 	} else {
 		daily
 	}
@@ -313,6 +332,7 @@ fn sniffed_type_for_name(file_name: &str) -> &'static str {
 		Some("mov") => "video/quicktime",
 		Some("webm") => "video/webm",
 		Some("json") => "application/json",
+		Some("jar" | "zip" | "sparkprofile") => DOWNLOAD_TYPE,
 		_ => "text/plain"
 	}
 }
@@ -321,7 +341,8 @@ fn sniffed_type_for_name(file_name: &str) -> &'static str {
 pub(super) enum Sniffed {
 	Text,
 	Image(&'static str),
-	Video(&'static str)
+	Video(&'static str),
+	Binary
 }
 
 pub(in crate::api::support) fn video_type(
@@ -340,6 +361,9 @@ pub(in crate::api::support) fn video_type(
 
 pub(super) fn sniff(bytes: &[u8], file_name: &str) -> Option<Sniffed> {
 	let extension = extension(file_name)?;
+	if DOWNLOADS.contains(&extension.as_str()) {
+		return Some(Sniffed::Binary);
+	}
 	let image = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
 		Some(("png", "image/png"))
 	} else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -359,8 +383,9 @@ pub(super) fn sniff(bytes: &[u8], file_name: &str) -> Option<Sniffed> {
 			if found == extension =>
 			Some(Sniffed::Image(content_type)),
 		("log" | "txt" | "json", None)
-			if !bytes.contains(&0) && str::from_utf8(bytes).is_ok() =>
+			if !is_binary(bytes) && str::from_utf8(bytes).is_ok() =>
 			Some(Sniffed::Text),
+		("log" | "txt", _) => Some(Sniffed::Binary),
 		_ => None
 	}
 }
@@ -372,7 +397,7 @@ pub(super) fn kind_for(file_name: &str, sniffed: Sniffed) -> SupportAttachmentKi
 		Sniffed::Text if lower.contains("crash") || lower.starts_with("hs_err") =>
 			SupportAttachmentKind::CrashReport,
 		Sniffed::Text if lower.ends_with(".log") => SupportAttachmentKind::Log,
-		Sniffed::Text => SupportAttachmentKind::File
+		Sniffed::Text | Sniffed::Binary => SupportAttachmentKind::File
 	}
 }
 
@@ -383,11 +408,13 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
-	/// Media always counts as a screenshot, whatever kind the client claimed, so it never
-	/// reaches the log pipeline.
+	/// Media always counts as a screenshot and a download-only file as a file,
+	/// whatever kind the client claimed, so neither reaches the log pipeline.
 	pub(super) fn kind(&self, claimed: SupportAttachmentKind) -> SupportAttachmentKind {
 		if is_media_type(&self.content_type) {
 			SupportAttachmentKind::Screenshot
+		} else if self.content_type == DOWNLOAD_TYPE {
+			SupportAttachmentKind::File
 		} else {
 			claimed
 		}
@@ -418,6 +445,11 @@ pub(super) async fn prepare(
 		Sniffed::Image(content_type) | Sniffed::Video(content_type) => Some(Prepared {
 			bytes,
 			content_type: content_type.to_owned(),
+			redacted: false
+		}),
+		Sniffed::Binary => Some(Prepared {
+			bytes,
+			content_type: DOWNLOAD_TYPE.to_owned(),
 			redacted: false
 		}),
 		Sniffed::Text => {
@@ -967,13 +999,15 @@ mod tests {
 	use entities::sea_orm_active_enums::SupportAttachmentKind;
 
 	use super::{
-		MAX_VIDEO_BYTES,
+		DOWNLOAD_TYPE,
+		MAX_LARGE_BYTES,
 		Sniffed,
 		accepted_name,
 		clean_name,
 		daily_cap,
 		kind_for,
 		max_file_bytes,
+		prepare,
 		reference_cap,
 		sniff
 	};
@@ -983,7 +1017,8 @@ mod tests {
 	fn names_are_checked_by_extension() {
 		assert!(accepted_name("latest.log"));
 		assert!(accepted_name("Screenshot.JPEG"));
-		assert!(!accepted_name("mods.zip"));
+		assert!(accepted_name("mods.zip"));
+		assert!(!accepted_name("setup.exe"));
 		assert!(!accepted_name("noextension"));
 	}
 
@@ -1000,12 +1035,12 @@ mod tests {
 			Some(Sniffed::Image("image/png"))
 		);
 		assert_eq!(sniff(b"\x89PNG\r\n\x1a\nrest", "a.jpg"), None);
+		assert_eq!(sniff(b"bin\0ary", "options.json"), None);
 		assert_eq!(
 			sniff(b"[12:00:00] hello", "latest.log"),
 			Some(Sniffed::Text)
 		);
 		assert_eq!(sniff(b"PK\x03\x04", "latest.log"), Some(Sniffed::Text));
-		assert_eq!(sniff(b"bin\0ary", "latest.log"), None);
 		assert_eq!(
 			sniff(b"RIFF1234WEBPVP8 ", "a.webp"),
 			Some(Sniffed::Image("image/webp"))
@@ -1028,7 +1063,7 @@ mod tests {
 		);
 		assert_eq!(sniff(webm, "clip.webm"), Some(Sniffed::Video("video/webm")));
 		assert_eq!(sniff(webm, "clip.mp4"), None);
-		assert_eq!(sniff(mp4, "latest.log"), None);
+		assert_eq!(sniff(mp4, "latest.log"), Some(Sniffed::Binary));
 		assert_eq!(sniff(b"[12:00:00] hello", "clip.mp4"), None);
 		assert_eq!(
 			kind_for("clip.mp4", Sniffed::Video("video/mp4")),
@@ -1036,16 +1071,48 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn videos_get_a_50_mb_cap_and_other_files_keep_theirs() {
-		let limits = SupportLimitSettings::default();
-		for name in ["clip.mp4", "clip.mov", "clip.webm"] {
-			assert_eq!(max_file_bytes(name, &limits), 50 * 1024 * 1024);
-			assert!(reference_cap(name, &limits) >= MAX_VIDEO_BYTES);
+	#[tokio::test]
+	async fn archives_and_renamed_profiles_are_stored_untouched_as_downloads() {
+		let profile = b"\x1f\x8b\x08\0\0\0spark".to_vec();
+		for name in [
+			"crash-mod.jar",
+			"crash.zip",
+			"latest.sparkprofile",
+			"profile.txt",
+			"latest.log"
+		] {
+			let prepared = prepare(profile.clone(), name)
+				.await
+				.ok()
+				.flatten()
+				.unwrap_or_else(|| panic!("{name} was refused"));
+			assert_eq!(prepared.bytes, profile, "{name}");
+			assert_eq!(prepared.content_type, DOWNLOAD_TYPE, "{name}");
+			assert!(!prepared.redacted, "{name}");
 			assert_eq!(
-				daily_cap(name, limits.daily_ticket_bytes),
-				MAX_VIDEO_BYTES
+				prepared.kind(SupportAttachmentKind::Log),
+				SupportAttachmentKind::File,
+				"{name}"
 			);
+		}
+		let log = prepare(b"[12:00:00] hello".to_vec(), "latest.log").await;
+		assert!(log.is_ok_and(|log| log.is_some_and(|log| log.redacted)));
+	}
+
+	#[test]
+	fn large_files_get_a_50_mb_cap_and_other_files_keep_theirs() {
+		let limits = SupportLimitSettings::default();
+		for name in [
+			"clip.mp4",
+			"clip.mov",
+			"clip.webm",
+			"mod.jar",
+			"mods.zip",
+			"a.sparkprofile"
+		] {
+			assert_eq!(max_file_bytes(name, &limits), 50 * 1024 * 1024);
+			assert!(reference_cap(name, &limits) >= MAX_LARGE_BYTES);
+			assert_eq!(daily_cap(name, limits.daily_ticket_bytes), MAX_LARGE_BYTES);
 		}
 		for name in ["latest.log", "shot.png", "clip.avi"] {
 			assert_eq!(max_file_bytes(name, &limits), limits.max_stored_file_bytes);

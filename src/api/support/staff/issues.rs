@@ -135,7 +135,7 @@ pub(in crate::api::support) struct IssueFields {
 	steps: Vec<String>,
 	expected: String,
 	actual: String,
-	versions: String,
+	pub(in crate::api::support) versions: String,
 	#[serde(default)]
 	logs: Option<String>,
 	#[serde(default)]
@@ -295,7 +295,7 @@ pub(super) async fn file(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	staff.require(db, &ticket, Need::Manage).await?;
-	let prepared = prepare(&state, &ticket, &repo, fields).await?;
+	let prepared = prepare(&state, &ticket, &repo, fields, Typed::ByStaff).await?;
 
 	let pending = start_filing(db, &staff, ticket.id, NewIssue {
 		project_id: prepared.project_id,
@@ -346,7 +346,8 @@ pub(in crate::api::support) async fn prepare(
 	state: &ApiState,
 	ticket: &support_tickets::Model,
 	repo: &str,
-	fields: IssueFields
+	fields: IssueFields,
+	typed: Typed
 ) -> Result<Prepared, IssueError> {
 	let db = &state.database;
 	if let Some(attachment_id) = fields.log_attachment_id
@@ -358,7 +359,7 @@ pub(in crate::api::support) async fn prepare(
 		.into());
 	}
 	let fields = scrub_fields(fields);
-	check_personal(&fields, &ticket_blocklist(db, ticket).await?)?;
+	check_personal(&fields, &ticket_blocklist(db, ticket).await?, typed)?;
 	let panel = panel_origin(state);
 	let body = render(&fields, Some((ticket.number, ticket.id)), panel.as_deref());
 	let project_id = project_for(db, repo, ticket).await?;
@@ -944,8 +945,19 @@ fn server_host(text: &str) -> bool {
 	})
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::api::support) enum Typed {
+	/// Staff may name a public server, such as in the steps to reproduce.
+	ByStaff,
+	ByAgent
+}
+
 fn personal(text: &str, blocked: &[String]) -> bool {
-	if redaction::redact(text) != text || server_host(text) {
+	server_host(text) || identifying(text, blocked)
+}
+
+fn identifying(text: &str, blocked: &[String]) -> bool {
+	if redaction::redact(text) != text {
 		return true;
 	}
 	let lower = text.to_lowercase();
@@ -980,7 +992,8 @@ pub(in crate::api::support) fn public_value(
 
 pub(super) fn check_personal(
 	fields: &IssueFields,
-	blocked: &[String]
+	blocked: &[String],
+	typed: Typed
 ) -> Result<(), IssueError> {
 	let checks: [(&'static str, Vec<&str>); 8] = [
 		("title", vec![fields.title.as_str()]),
@@ -996,7 +1009,11 @@ pub(super) fn check_personal(
 		)
 	];
 	for (field, values) in checks {
-		if values.into_iter().any(|value| personal(value, blocked)) {
+		// Pasted log lines can hold any server the player joined.
+		let hosts_allowed = typed == Typed::ByStaff && field != "logs";
+		if values.into_iter().any(|value| {
+			identifying(value, blocked) || (!hosts_allowed && server_host(value))
+		}) {
 			return Err(IssueError::PersonalData { field });
 		}
 	}
@@ -1117,6 +1134,8 @@ mod tests {
 
 	use super::{
 		IssueFields,
+		Typed,
+		check_personal,
 		fence,
 		neutralize,
 		personal,
@@ -1226,6 +1245,34 @@ mod tests {
 		assert!(server_host("we play on example.mc"));
 		assert!(!server_host("net.minecraft.network"));
 		assert!(!server_host("fabric.mod.json and polyplus.mixins.json"));
+	}
+
+	#[test]
+	fn staff_can_name_a_public_server_but_nothing_that_identifies_a_player() {
+		let step = |step: &str| IssueFields {
+			steps: vec![step.to_owned()],
+			..fields()
+		};
+		let blocked = ["steve123".to_owned()];
+		let host = step("Join `play.wintersmp.fun` on 1.21.11 with Keyframe enabled.");
+		assert!(check_personal(&host, &blocked, Typed::ByStaff).is_ok());
+		assert!(check_personal(&host, &blocked, Typed::ByAgent).is_err());
+		for refused in [
+			"Join 84.21.190.17 on 1.21.11",
+			"Mail someone@example.com",
+			"Join steve123.example.fun",
+			"Ask Steve123"
+		] {
+			assert!(
+				check_personal(&step(refused), &blocked, Typed::ByStaff).is_err(),
+				"{refused}"
+			);
+		}
+		let pasted = IssueFields {
+			logs: Some("Lost connection to play.wintersmp.fun".to_owned()),
+			..fields()
+		};
+		assert!(check_personal(&pasted, &blocked, Typed::ByStaff).is_err());
 	}
 
 	#[test]
