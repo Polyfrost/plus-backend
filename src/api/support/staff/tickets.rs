@@ -50,7 +50,7 @@ use sea_orm::{
 	Set,
 	TransactionTrait,
 	Value as SqlValue,
-	sea_query::Expr
+	sea_query::{Expr, SimpleExpr}
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -152,6 +152,7 @@ pub(super) struct TicketQuery {
 	incident: Option<Uuid>,
 	watching: Option<bool>,
 	tag: Option<String>,
+	exclude_tags: Option<String>,
 	source: Option<SupportChannel>,
 	language: Option<String>,
 	q: Option<String>,
@@ -190,7 +191,8 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 lists the oldest escalation first, by `escalated_at`. `sort=unread`, \
 			 only with `incident`, lists the tickets unread for you first, then \
 			 newest first. `status` takes one \
-			 status or several separated by commas. `q` matches the subject, the contact's name or Discord name, a \
+			 status or several separated by commas. `exclude_tags` leaves out \
+			 tickets with any of the comma-separated tags. `q` matches the subject, the contact's name or Discord name, a \
 			 Discord ID, a Minecraft UUID or a ticket number (`1234` or `#1234`). It \
 			 doesn't search message text. `build_project` lists the tickets a test \
 			 build for that project can go to: the project is on the ticket or on an \
@@ -228,6 +230,18 @@ fn like_pattern(text: &str) -> String {
 		.replace('%', "\\%")
 		.replace('_', "\\_");
 	format!("%{escaped}%")
+}
+
+fn without_tags(raw: &str) -> Option<SimpleExpr> {
+	let tags: Vec<String> = raw
+		.split(',')
+		.map(str::trim)
+		.filter(|tag| !tag.is_empty())
+		.map(str::to_owned)
+		.collect();
+	(!tags.is_empty()).then(|| {
+		Expr::cust_with_values("NOT (support_tickets.tags && $1)", [SqlValue::from(tags)])
+	})
 }
 
 fn ownership_condition(ownership: Ownership, me: i32, timeout_secs: u64) -> Condition {
@@ -354,6 +368,9 @@ pub(super) async fn list(
 			.filter(Expr::cust_with_values("$1 = ANY(support_tickets.tags)", [
 				tag.to_owned()
 			]));
+	}
+	if let Some(condition) = query.exclude_tags.as_deref().and_then(without_tags) {
+		select = select.filter(condition);
 	}
 	if let Some(source) = query.source {
 		select = select.filter(support_tickets::Column::Source.eq(source));
@@ -1556,7 +1573,14 @@ pub(super) async fn put(
 
 #[cfg(test)]
 mod tests {
-	use entities::sea_orm_active_enums::SupportResolution;
+	use entities::{
+		prelude::*,
+		sea_orm_active_enums::SupportResolution,
+		support_tickets
+	};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ColumnTrait, ConnectionTrait, Database, EntityTrait, QueryFilter};
+	use uuid::Uuid;
 
 	use super::{
 		clean_language,
@@ -1564,8 +1588,45 @@ mod tests {
 		like_pattern,
 		parse_statuses,
 		parse_wait_cursor,
-		validate_resolution
+		validate_resolution,
+		without_tags
 	};
+
+	#[tokio::test]
+	async fn excluded_tags_leave_out_every_ticket_that_has_one() {
+		assert!(without_tags(" , ").is_none());
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let contact = Uuid::new_v4();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{contact}', \
+			 '{contact}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 ai_disclosed, subject, tags) SELECT gen_random_uuid(), '{contact}', \
+			 'discord', 'closed', true, subject, tags FROM (VALUES ('none', \
+			 '{{}}'::text[]), ('spam', '{{spam}}'), ('both', '{{spam,beta}}'), ('beta', \
+			 '{{beta}}'), ('other', '{{other}}')) AS seed (subject, tags)"
+		))
+		.await
+		.expect("test step");
+		let left = async |raw: &str| {
+			let mut subjects: Vec<String> = SupportTickets::find()
+				.filter(support_tickets::Column::ContactId.eq(contact))
+				.filter(without_tags(raw).expect("test step"))
+				.all(&db)
+				.await
+				.expect("test step")
+				.into_iter()
+				.map(|ticket| ticket.subject)
+				.collect();
+			subjects.sort();
+			subjects
+		};
+		assert_eq!(left("spam").await, ["beta", "none", "other"]);
+		assert_eq!(left("spam, beta").await, ["none", "other"]);
+	}
 
 	#[test]
 	fn third_party_mod_needs_the_mod_name() {
