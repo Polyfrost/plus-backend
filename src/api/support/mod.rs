@@ -18,6 +18,7 @@ mod encrypted;
 mod escalation;
 mod events;
 mod feed;
+mod fix_wait;
 mod github;
 mod guardrails;
 mod held;

@@ -1011,9 +1011,9 @@ pub(super) fn file_draft_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Runs the privacy check on the draft's fields again (`422 personal_data`), \
 			 files it with the `support` label and the repo's own bug label (`bug` when \
-			 it has none) and resolves its linked tickets as `bug_filed`, except those \
-			 with unfinished tracked issues, which reopen when only the draft held \
-			 them. `409 not_draft` when it's already filed, `409 issue_filing` while \
+			 it has none) and puts its unsolved linked tickets `on_hold` until the fix \
+			 ships, except those with unfinished tracked issues, which reopen when only \
+			 the draft held them. `409 not_draft` when it's already filed, `409 issue_filing` while \
 			 it's being filed, `503 github_not_configured` without the GitHub app, `502 \
 			 github_unavailable` when GitHub fails (the draft stays, with \
 			 `draft_reason: github_error`, and is retried for a week when GitHub surely \
@@ -1379,7 +1379,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Link a ticket to an issue")
 		.description(
 			"Links the ticket to this issue row. On an open filed issue, an unsolved \
-			 ticket resolves as `bug_filed` unless it has unfinished tracked issues. On \
+			 ticket goes `on_hold` until the fix ships unless it has unfinished tracked \
+			 issues. On \
 			 a draft, an open or pending ticket moves to `on_hold`. On an issue closed \
 			 as completed with its fixed version set, the ticket gets a release watch. \
 			 The player gets its message however long ago they last wrote, also when an \

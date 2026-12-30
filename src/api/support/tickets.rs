@@ -41,6 +41,7 @@ use crate::{
 		copy,
 		discord::{self, Say},
 		events,
+		fix_wait,
 		guardrails,
 		held,
 		localized,
@@ -153,6 +154,8 @@ fn not_split() -> SimpleExpr {
 	)
 }
 
+/// The tickets that count toward the player's limits. One that waits for a fix
+/// doesn't, since the player can't finish it.
 pub(super) async fn unsolved_of(
 	db: &impl ConnectionTrait,
 	contact_id: Uuid
@@ -160,6 +163,7 @@ pub(super) async fn unsolved_of(
 	SupportTickets::find()
 		.filter(support_tickets::Column::ContactId.eq(contact_id))
 		.filter(support_tickets::Column::Status.is_in(UNSOLVED))
+		.filter(fix_wait::waiting_filter().not())
 		.order_by_asc(support_tickets::Column::Number)
 		.all(db)
 		.await
@@ -985,6 +989,7 @@ pub(super) async fn count_unsolved(
 	SupportTickets::find()
 		.filter(support_tickets::Column::ContactId.eq(contact_id))
 		.filter(support_tickets::Column::Status.is_in(UNSOLVED))
+		.filter(fix_wait::waiting_filter().not())
 		.count(db)
 		.await
 }

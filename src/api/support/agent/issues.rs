@@ -545,7 +545,8 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 `versions` doesn't match `repo`. The backend renders the body and checks \
 			 every field for personal data first (`422 personal_data` names the field). \
 			 The ticket doesn't resolve on its own: resolve it as `bug_filed` once the \
-			 issue is filed. The issue is saved as a draft instead when the ticket or \
+			 issue is filed, which holds it until the fix ships. The issue is saved as \
+			 a draft instead when the ticket or \
 			 the issue's project is in shadow or draft mode (`draft_reason: mode`), or \
 			 when the agent already filed `support.issues.daily_cap` issues in the repo \
 			 today (`draft_reason: cap`); the ticket then goes `on_hold`, in shadow and \
@@ -752,7 +753,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 fixed version set, the ticket gets a release watch. In shadow and draft \
 			 modes those wait with the turn's draft (`drafted`, `409 reply_first` until \
 			 the turn has one). `409 category_first` as for a reply. The ticket doesn't \
-			 resolve on its own: resolve it as `bug_filed` when the issue is open. \
+			 resolve on its own: resolve it as `bug_filed` when the issue is open, which \
+			 holds it until the fix ships. \
 			 `workaround` is the issue's staff-approved workaround for the bug-filed \
 			 reply, or null. Five tickets linked to one issue within 24 hours raise an \
 			 incident candidate. `key` attaches the issue to that tracked issue \

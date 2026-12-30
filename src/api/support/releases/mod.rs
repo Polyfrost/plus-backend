@@ -77,6 +77,7 @@ use crate::{
 			contacts,
 			copy,
 			events,
+			fix_wait,
 			guardrails,
 			incidents,
 			issue_sync,
@@ -1321,8 +1322,19 @@ async fn fire_locked(
 	} else {
 		None
 	};
-	let delivered = if skipped.is_some() {
-		None
+	let waiting = watch.source == SupportWatchSource::Issue
+		&& fix_wait::is_waiting(db, ticket).await?;
+	let mut delivered = if skipped.is_some() {
+		waiting.then(|| Delivered {
+			ticket: ticket.clone(),
+			message: None,
+			user: None,
+			discord: false
+		})
+	} else if waiting {
+		// the player was promised to hear about this fix, however long it took
+		let text = format!("{text}\n\n{}", copy::FIX_SHIPPED_ASK);
+		Some(deliver_any_age(db, cipher, ticket.clone(), &text).await?)
 	} else {
 		// late messages are held back so that nobody gets one about a forgotten
 		// ticket out of the blue, but linking it is a deliberate choice
@@ -1349,6 +1361,10 @@ async fn fire_locked(
 	let mut active: support_release_watches::ActiveModel = watch.clone().into();
 	active.fired_at = Set(Some(now));
 	active.update(db).await?;
+	if waiting && let Some(delivered) = &mut delivered {
+		delivered.ticket =
+			fix_wait::shipped(db, delivered.ticket.clone(), watch.issue_id).await?;
+	}
 	events::write(
 		db,
 		ticket.id,
@@ -1933,7 +1949,12 @@ mod tests {
 	use std::slice;
 
 	use chrono::Utc;
-	use entities::{support_issues, support_release_watches, support_tickets};
+	use entities::{
+		sea_orm_active_enums::SupportTicketStatus,
+		support_issues,
+		support_release_watches,
+		support_tickets
+	};
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
 		ColumnTrait,
@@ -1963,7 +1984,10 @@ mod tests {
 		shipped_match,
 		told_same_fix
 	};
-	use crate::{api::support::issue_sync, utils::encryption::MessageCipher};
+	use crate::{
+		api::support::{issue_sync, tickets},
+		utils::encryption::MessageCipher
+	};
 
 	#[test]
 	fn the_latest_modrinth_version_is_the_release() {
@@ -2292,6 +2316,39 @@ mod tests {
 			.await
 			.expect("test step");
 		assert_eq!(deliveries, 2);
+	}
+
+	#[tokio::test]
+	async fn a_shipped_fix_ends_the_wait_and_asks_the_player() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let db = &scratch.db;
+		let issue = scratch.issue("closed_completed").await;
+		let ticket = scratch.ticket(scratch.contact().await, 90, None).await;
+		scratch
+			.run(format!(
+				"UPDATE support_tickets SET status = 'on_hold' WHERE id = '{0}'; INSERT \
+				 INTO support_events (ticket_id, kind, data) VALUES ('{0}', 'status', \
+				 '{{\"to\": \"on_hold\", \"reason\": \"waiting_fix\"}}'); INSERT INTO \
+				 support_ticket_issues (ticket_id, issue_id) VALUES ('{0}', '{1}')",
+				ticket.id, issue.id
+			))
+			.await;
+		let load = async || {
+			tickets::by_id(db, ticket.id)
+				.await
+				.expect("test step")
+				.expect("test step")
+		};
+		let held = load().await;
+		issue_sync::add_watches(db, &issue, std::slice::from_ref(&held), None, false)
+			.await
+			.expect("test step");
+		assert_eq!(scratch.fire(&held).await, vec![true]);
+		let asked = load().await;
+		assert_eq!(asked.status, SupportTicketStatus::Pending);
+		assert!(asked.pending_since.is_some() && asked.last_reply_at.is_some());
 	}
 
 	struct Scratch {

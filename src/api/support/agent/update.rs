@@ -62,6 +62,7 @@ use crate::{
 			copy,
 			discord,
 			events,
+			fix_wait,
 			guardrails::{self, Problem},
 			held::LINK_APPROVAL,
 			incidents,
@@ -190,15 +191,18 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 It's ignored once staff have renamed the ticket. `priority` can only be \
 			 raised. `status` is `pending`, `on_hold` or `resolved`; `on_hold` needs \
 			 `snoozed_until` or `snooze_release`, every unfinished tracked issue \
-			 waiting on a release, or puts back a ticket the Solved check took off \
-			 hold. With tracked issues (`support_agent_issues`), `resolved` needs every \
+			 waiting on a release, a linked bug that isn't fixed yet, or puts back a \
+			 ticket the Solved check took off hold. With tracked issues \
+			 (`support_agent_issues`), `resolved` needs every \
 			 one `done`, and `on_hold` and `pending` need none `open` (`422 \
 			 issues_open` names them). `pending` is also refused while every unfinished \
 			 one waits on a release (`422 issues_waiting_release`: use `on_hold`). \
 			 Tracked issues never set either one themselves. `resolved` needs a \
 			 `resolution`: `fixed`, `answered`, `user_error`, `third_party_mod` (with \
 			 `resolution_detail`), `player_setup`, `self_resolved`, `bug_filed` (with a \
-			 filed linked issue), and `not_support`, `unsupported` or `wont_fix` only \
+			 filed linked issue; while its fix isn't out this puts the ticket \
+			 `on_hold` until it ships instead of resolving it), and `not_support`, \
+			 `unsupported` or `wont_fix` only \
 			 after a reply that used a macro setting them (or `wont_fix` when a linked \
 			 issue closed as not planned). A ticket tagged `workaround` resolves only \
 			 as `bug_filed` (`422 workaround`). `self_resolved` needs a player message \
@@ -535,6 +539,15 @@ fn tracked_gate(
 	Ok(())
 }
 
+async fn waits_for_fix(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	tracked: &tracked::Open
+) -> SupportResult<bool> {
+	Ok(tracked.not_done.is_empty()
+		&& fix_wait::awaited(db, ticket.id, None).await?.is_some())
+}
+
 async fn check_against(
 	db: &impl ConnectionTrait,
 	ticket: &support_tickets::Model,
@@ -575,11 +588,13 @@ async fn check_against(
 	if moving == Some(SupportTicketStatus::OnHold)
 		&& !fields.snoozing()
 		&& !tracked.release_only
+		&& !waits_for_fix(db, ticket, &tracked).await?
 		&& !solve_check_took_off_hold(db, ticket).await?
 	{
 		return Err(SupportError::invalid(
 			"on_hold needs a snooze, unfinished tracked issues that all wait on a \
-			 release, or a ticket the Solved check took off hold"
+			 release, a linked bug that isn't fixed yet with every tracked issue done, \
+			 or a ticket the Solved check took off hold"
 		));
 	}
 	let workaround = fields
@@ -791,7 +806,14 @@ pub(super) async fn apply(
 		&& ticket.assignment == Some(SupportAssignment::Agent)
 		&& ticket.status != SupportTicketStatus::Resolved
 		&& let Some(reason) =
-			category_stop(db, &settings.support_agent, &ticket, category_before.is_none()).await?
+			category_stop(
+				db,
+				cipher,
+				&settings.support_agent,
+				&ticket,
+				category_before.is_none()
+			)
+			.await?
 	{
 		let outcome = hand_off(db, cipher, &settings.support_agent, ticket, Handoff {
 			reason,
@@ -839,6 +861,29 @@ pub(super) async fn apply(
 		fields.status
 	};
 	let mut lines = Vec::new();
+	let bug_stays_open = ticket.status != SupportTicketStatus::Resolved
+		&& match target {
+			Some(SupportTicketStatus::Resolved) =>
+				fields.resolution == Some(SupportResolution::BugFiled),
+			Some(SupportTicketStatus::OnHold) => !fields.snoozing(),
+			_ => false
+		};
+	if bug_stays_open
+		&& tracked::unfinished(db, ticket.id).await?.not_done.is_empty()
+		&& let Some(filed) = fix_wait::awaited(db, ticket.id, None).await?
+	{
+		let contact = contacts::by_id(db, ticket.contact_id)
+			.await?
+			.ok_or(SupportError::NotFound)?;
+		let (ticket, line) =
+			fix_wait::wait(db, cipher, &contact, ticket, None, filed).await?;
+		reviews::sample_resolved(db, &settings.support_agent, &ticket).await?;
+		return Ok(Applied {
+			ticket,
+			lines: line.into_iter().collect(),
+			alert: None
+		});
+	}
 	match target {
 		Some(SupportTicketStatus::Resolved) => {
 			let resolution = fields.resolution.ok_or_else(|| {
@@ -1691,7 +1736,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_filed_bug_resolves_once_every_tracked_issue_is_done() {
+	async fn a_filed_bug_waits_for_its_fix_once_every_tracked_issue_is_done() {
 		let Some(db) = scratch().await else {
 			return;
 		};
@@ -1742,6 +1787,27 @@ mod tests {
 		track(done).await.expect("test step");
 		let refused = resolve(SupportResolution::Answered).await.err();
 		assert_eq!(code(refused.expect("refused")), "workaround");
+		let applied = resolve(bug_filed).await.expect("test step");
+		assert_eq!(applied.ticket.status, SupportTicketStatus::OnHold);
+		assert_eq!(applied.ticket.resolution, None);
+		assert_eq!(applied.lines.len(), 1);
+
+		let holds = Fields {
+			status: Some(SupportTicketStatus::OnHold),
+			..Fields::default()
+		};
+		let hold = || {
+			apply(&db, &cipher, &settings, ticket.clone(), holds.clone(), None)
+		};
+		let applied = hold().await.expect("test step");
+		assert_eq!(applied.ticket.status, SupportTicketStatus::OnHold);
+
+		db.execute_unprepared(&format!(
+			"UPDATE support_issues SET state = 'closed_completed' WHERE id = '{issue}'"
+		))
+		.await
+		.expect("test step");
+		assert_eq!(code(hold().await.err().expect("refused")), "invalid");
 		let applied = resolve(bug_filed).await.expect("test step");
 		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
 		assert_eq!(applied.ticket.resolution, Some(bug_filed));

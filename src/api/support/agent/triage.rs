@@ -31,7 +31,8 @@ use crate::{
 		held,
 		mclogs,
 		messages,
-		settings::SupportAgentSettings
+		settings::SupportAgentSettings,
+		tickets
 	},
 	utils::encryption::MessageCipher
 };
@@ -277,6 +278,17 @@ pub(in crate::api) async fn staff_answered(
 		.count(db)
 		.await?;
 	Ok(woke == 0)
+}
+
+/// A plain thank-you or a greeting, which asks for nothing.
+pub(in crate::api) fn small_talk(
+	content: &str,
+	attachments: usize,
+	agent: &SupportAgentSettings
+) -> bool {
+	triage(content, attachments) == Triage::Ack
+		|| messages::is_acknowledgement(content, attachments)
+		|| tickets::is_greeting_only(content, attachments, agent)
 }
 
 pub(in crate::api) async fn attachment_counts(

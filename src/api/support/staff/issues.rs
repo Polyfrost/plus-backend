@@ -44,10 +44,12 @@ use crate::{
 		ApiState,
 		support::{
 			SupportError,
+			agent::tracked,
 			contacts,
 			copy,
 			discord,
 			events,
+			fix_wait,
 			github::{CreatedIssue, GitHubError},
 			issue_sync::{self, FILING_WINDOW, GITHUB_ERROR},
 			messages,
@@ -257,10 +259,10 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 personal data, files it through the GitHub app with the `support` label \
 			 and the repo's own bug label (`bug` when it has none), and links the \
 			 ticket to the new `support_issues` row. Once filed, an unsolved ticket \
-			 without unfinished tracked issues resolves as `bug_filed` and the player \
-			 is told on Discord and in game. One that stays unsolved reopens when only \
-			 an earlier draft held it. `repo` must be on `support.github_repos` or be a \
-			 support project's `github_repo`. `422 personal_data` names the field to \
+			 without unfinished tracked issues goes `on_hold` until the fix ships and \
+			 the player is told on Discord and in game. One with unfinished ones \
+			 reopens when only an earlier draft held it. `repo` must be on \
+			 `support.github_repos` or be a support project's `github_repo`. `422 personal_data` names the field to \
 			 fix. `409 issue_filing` while another filing for the same ticket is still \
 			 running. `503 github_not_configured` while the GitHub app isn't set up. \
 			 When GitHub refuses or is down, the issue is saved as a draft \
@@ -647,6 +649,8 @@ type Filed = (
 	Option<&'static str>
 );
 
+/// Holds the ticket until the fix ships, or marks an already resolved one as
+/// `bug_filed`.
 pub(in crate::api::support) async fn resolve_filed(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -665,16 +669,19 @@ pub(in crate::api::support) async fn resolve_filed(
 		Some(staff) => (Some(staff.user.id), "staff"),
 		None => (None, "issue_filed")
 	};
-	let ticket =
-		match tickets::auto_resolve(db, ticket, resolution, None, actor, reason, false)
-			.await?
-		{
-			Ok(resolved) => resolved,
-			Err(kept) => {
-				let kept = issue_sync::end_hold(db, kept, actor).await?;
-				return Ok((kept.ticket, Vec::new(), kept.wake));
-			}
-		};
+	let ticket = match tracked::keep_owed(db, ticket, actor, false).await? {
+		Ok(kept) => {
+			let kept = issue_sync::end_hold(db, kept, actor).await?;
+			return Ok((kept.ticket, Vec::new(), kept.wake));
+		}
+		Err(ticket) => ticket
+	};
+	if ticket.status != SupportTicketStatus::Resolved {
+		let (ticket, line) =
+			fix_wait::wait(db, cipher, contact, ticket, actor, true).await?;
+		return Ok((ticket, line.into_iter().collect(), None));
+	}
+	let ticket = tickets::resolve(db, ticket, resolution, None, actor, reason).await?;
 	let (in_game, on_discord, rating) = match staff {
 		Some(staff) =>
 			solved_lines(resolution, &public_name::shown_name(db, &staff.user).await?),

@@ -277,9 +277,10 @@ const OUR_BUGS: &str = "SELECT p.project_id AS project_id, sp.name AS name, coun
 	FROM support_tickets t
 	CROSS JOIN LATERAL unnest(t.project_ids) AS p(project_id)
 	LEFT JOIN support_projects sp ON sp.id = p.project_id
-	WHERE t.resolution = 'bug_filed'
-	AND COALESCE(t.resolved_at, t.closed_at) >= $1 AND COALESCE(t.resolved_at, t.closed_at) \
-                        < $2
+	WHERE ((t.resolution = 'bug_filed' AND COALESCE(t.resolved_at, t.closed_at) >= $1
+	AND COALESCE(t.resolved_at, t.closed_at) < $2) OR EXISTS (SELECT 1 FROM support_events e
+	WHERE e.ticket_id = t.id AND e.kind = 'status' AND e.data->>'reason' = 'waiting_fix'
+	AND e.created_at >= $1 AND e.created_at < $2))
 	@FILTER@
 	GROUP BY p.project_id, sp.name ORDER BY count DESC";
 
@@ -388,7 +389,8 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 per UTC day. First reply time runs from ticket creation to the first \
 			 public reply from the agent or staff, over tickets created in the window. \
 			 The resolution median covers tickets resolved in the window. \
-			 `our_bugs_by_project` counts tickets resolved as `bug_filed` per project. \
+			 `our_bugs_by_project` counts tickets resolved as `bug_filed` or put on \
+			 hold for a fix per project. \
 			 Rule hit counts are all-time. Appeals count only for callers with \
 			 `VIEW_REPORTS`. `by_persona` splits tickets created in the window by \
 			 persona and test arm (`f` or `s`), with each number a share of the \

@@ -76,6 +76,7 @@ use crate::{
 			discord,
 			escalation,
 			events,
+			fix_wait::WAITING_FIX,
 			guardrails::{self, HUMAN_ONLY, SELF_HARM},
 			held,
 			incidents,
@@ -95,7 +96,7 @@ use crate::{
 
 const MAX_LABEL: usize = 100;
 const DATA_LOSS: &str = "data_loss";
-const REOPEN_LIMIT: i64 = 2;
+const REOPEN_LIMIT: usize = 2;
 const REPEAT_LIMIT: i64 = 3;
 const REPEAT_DAYS: i64 = 7;
 const HOURLY_RETRY: Duration = Duration::from_secs(60);
@@ -399,19 +400,24 @@ async fn last_reopen(
 async fn paused_ownership(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
-	since: DateTime<FixedOffset>
+	since: DateTime<FixedOffset>,
+	now: DateTime<FixedOffset>
 ) -> Result<TimeDelta, DbErr> {
 	let rows = SupportEvents::find()
 		.filter(support_events::Column::TicketId.eq(ticket_id))
 		.filter(
-			support_events::Column::Kind
-				.is_in([escalation::EVENT_KIND, incidents::EVENT_KIND])
+			support_events::Column::Kind.is_in([
+				escalation::EVENT_KIND,
+				incidents::EVENT_KIND,
+				"status"
+			])
 		)
 		.order_by_asc(support_events::Column::Id)
 		.all(db)
 		.await?;
 	let mut escalated = false;
 	let mut in_incident = false;
+	let mut waiting_fix = false;
 	let mut paused_from: Option<DateTime<FixedOffset>> = None;
 	let mut total = TimeDelta::zero();
 	for event in rows {
@@ -421,9 +427,10 @@ async fn paused_ownership(
 			(escalation::EVENT_KIND, Some("cleared")) => escalated = false,
 			(incidents::EVENT_KIND, Some(incidents::JOIN)) => in_incident = true,
 			(incidents::EVENT_KIND, Some(incidents::DETACH)) => in_incident = false,
+			("status", _) => waiting_fix = event.data["reason"] == WAITING_FIX,
 			_ => continue
 		}
-		match (escalated || in_incident, paused_from) {
+		match (escalated || in_incident || waiting_fix, paused_from) {
 			(true, None) => paused_from = Some(event.created_at),
 			(false, Some(from)) => {
 				let start = from.max(since);
@@ -433,6 +440,9 @@ async fn paused_ownership(
 			}
 			_ => {}
 		}
+	}
+	if let Some(from) = paused_from {
+		total += now - from.max(since);
 	}
 	Ok(total)
 }
@@ -602,7 +612,7 @@ pub(super) async fn over_caps(
 	{
 		let given = agent_stint(db, ticket).await?.since;
 		let since = reopened.map_or(given, |reopened| reopened.max(given));
-		let paused = paused_ownership(db, ticket.id, since).await?;
+		let paused = paused_ownership(db, ticket.id, since, now.fixed_offset()).await?;
 		if now.fixed_offset() - since - paused
 			> TimeDelta::days(i64::from(caps.ownership_days))
 		{
@@ -704,7 +714,7 @@ async fn stop_for(
 		if replied_after_not_support(db, ticket).await? {
 			return Ok(Some(Stop::HandOff(HUMAN_ONLY)));
 		}
-		if let Some(reason) = repeat_contact(db, ticket).await? {
+		if let Some(reason) = repeat_contact(db, cipher, agent, ticket).await? {
 			return Ok(Some(Stop::HandOff(reason)));
 		}
 		if data_loss_answered(db, ticket.id).await? {
@@ -720,7 +730,8 @@ struct Count {
 }
 
 const REOPENS_SQL: &str =
-	"SELECT count(*) AS count FROM support_events e WHERE e.ticket_id = $1 AND e.kind = \
+	"SELECT e.data->>'reason' AS reason, e.created_at FROM support_events e WHERE \
+	 e.ticket_id = $1 AND e.kind = \
 	 'status' AND e.data->>'from' = 'resolved' AND e.data->>'to' = 'open' AND \
 	 e.created_at > $2 AND (SELECT r.data->>'reason' FROM support_events r WHERE \
 	 r.ticket_id = e.ticket_id AND r.kind = 'status' AND r.data->>'to' = 'resolved' AND \
@@ -764,14 +775,69 @@ async fn replied_after_not_support(
 	.await? > 0)
 }
 
+#[derive(Debug, FromQueryResult)]
+struct Reopen {
+	reason: Option<String>,
+	created_at: DateTime<FixedOffset>
+}
+
+/// How often the player came back after the agent resolved the ticket. A
+/// thank-you or a greeting that reopened it doesn't count.
+async fn reopens(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket_id: Uuid,
+	since: DateTime<FixedOffset>
+) -> SupportResult<usize> {
+	let rows = Reopen::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		REOPENS_SQL,
+		[ticket_id.into(), since.into()]
+	))
+	.all(db)
+	.await?;
+	let mut reopens = 0;
+	for row in rows {
+		let message = if row.reason.as_deref() == Some("contact_reply") {
+			SupportMessages::find()
+				.filter(support_messages::Column::TicketId.eq(ticket_id))
+				.filter(
+					support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact)
+				)
+				.filter(support_messages::Column::Internal.eq(false))
+				.filter(support_messages::Column::CreatedAt.lte(row.created_at))
+				.order_by_desc(support_messages::Column::CreatedAt)
+				.one(db)
+				.await?
+		} else {
+			None
+		};
+		let polite = match message {
+			Some(message) => {
+				let files = triage::attachment_counts(db, vec![message.id]).await?;
+				let files = files.get(&message.id).copied().unwrap_or_default();
+				cipher
+					.decrypt(&message.content)
+					.is_ok_and(|text| triage::small_talk(&text, files, agent))
+			}
+			None => false
+		};
+		if !polite {
+			reopens += 1;
+		}
+	}
+	Ok(reopens)
+}
+
 async fn repeat_contact(
 	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model
-) -> Result<Option<&'static str>, DbErr> {
+) -> SupportResult<Option<&'static str>> {
 	let stint = agent_stint(db, ticket).await?;
-	let reopens =
-		count(db, REOPENS_SQL, vec![ticket.id.into(), stint.since.into()]).await?;
-	if reopens >= REOPEN_LIMIT {
+	if reopens(db, cipher, agent, ticket.id, stint.since).await? >= REOPEN_LIMIT {
 		return Ok(Some("reopened_twice"));
 	}
 	let Some(category) = ticket.category.clone() else {
@@ -800,15 +866,16 @@ async fn repeat_contact(
 /// project changed. `first` is whether it had no category before.
 pub(in crate::api) async fn category_stop(
 	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	first: bool
-) -> Result<Option<&'static str>, DbErr> {
+) -> SupportResult<Option<&'static str>> {
 	let category = ticket.category.as_deref();
 	if guardrails::human_only_category(category, agent) {
 		return Ok(Some(HUMAN_ONLY));
 	}
-	if let Some(reason) = repeat_contact(db, ticket).await? {
+	if let Some(reason) = repeat_contact(db, cipher, agent, ticket).await? {
 		return Ok(Some(reason));
 	}
 	if first && pacing::paces(category) && agent_stint(db, ticket).await?.intake {
@@ -1701,21 +1768,88 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn waiting_for_a_fix_pauses_the_ownership_cap() {
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		db.execute_unprepared(&format!(
+			"UPDATE support_tickets SET created_at = now() - interval '9 days' WHERE id \
+			 = '{}'",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		let ticket = SupportTickets::find_by_id(ticket.id)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let agent = SupportAgentSettings::default();
+		for (days_ago, to, reason, expected) in [
+			(8, "on_hold", "agent", Some("cap")),
+			(7, "on_hold", WAITING_FIX, None),
+			(1, "open", "contact_reply", None)
+		] {
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_events (ticket_id, kind, data, created_at) VALUES \
+				 ('{}', 'status', '{}', now() - interval '{days_ago} days')",
+				ticket.id,
+				json!({ "to": to, "reason": reason })
+			))
+			.await
+			.expect("test step");
+			let stop = over_caps(&db, &agent, &ticket, Utc::now())
+				.await
+				.expect("test step");
+			assert_eq!(stop, expected, "{reason}");
+		}
+	}
+
+	#[tokio::test]
 	async fn a_new_resolution_does_not_hide_a_reopen() {
 		let Some((db, ticket)) = scratch_ticket().await else {
 			return;
 		};
-		for (from, to, by, expected) in [
-			("open", "resolved", "agent", None),
-			("resolved", "resolved", "staff", None),
-			("resolved", "open", "contact_reply", None),
-			("open", "resolved", "agent", None),
-			("resolved", "open", "contact_reply", Some("reopened_twice"))
+		let cipher = MessageCipher::from_config(
+			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"a"
+		)
+		.expect("valid config")
+		.expect("keys set");
+		let agent = SupportAgentSettings::default();
+		for (from, to, by, said, expected) in [
+			("open", "resolved", "agent", None, None),
+			("resolved", "resolved", "staff", None, None),
+			("resolved", "open", "contact_reply", Some("it crashes"), None),
+			("open", "resolved", "agent", None, None),
+			("resolved", "open", "contact_reply", Some("ok thanks"), None),
+			("open", "resolved", "agent", None, None),
+			("resolved", "open", "contact_reply", Some("hello"), None),
+			("open", "resolved", "agent", None, None),
+			(
+				"resolved",
+				"open",
+				"contact_reply",
+				Some("it crashes"),
+				Some("reopened_twice")
+			)
 		] {
+			if let Some(content) = said {
+				messages::insert(&db, &cipher, messages::NewMessage {
+					ticket_id: ticket.id,
+					author_kind: Some(SupportAuthorKind::Contact),
+					content,
+					..Default::default()
+				})
+				.await
+				.expect("test step");
+			}
 			db.execute_unprepared(&status(&ticket, from, to, by))
 				.await
 				.expect("test step");
-			let stop = repeat_contact(&db, &ticket).await.expect("test step");
+			let stop = repeat_contact(&db, &cipher, &agent, &ticket)
+				.await
+				.expect("test step");
 			assert_eq!(stop, expected);
 		}
 	}

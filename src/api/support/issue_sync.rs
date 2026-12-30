@@ -65,9 +65,9 @@ use crate::api::{
 			ISSUE_NOT_FILED
 		},
 		contacts,
-		copy,
 		count_comment,
 		events,
+		fix_wait,
 		github::{Followed, GitHubError, IssueLookup, RemoteIssue},
 		history,
 		incidents,
@@ -82,8 +82,7 @@ use crate::api::{
 			LINKED_FIRST,
 			SOURCE_NONE,
 			WATCH_EVENT,
-			after_deliver,
-			deliver
+			after_deliver
 		},
 		snooze,
 		staff::issue_admin::retry_filings,
@@ -685,6 +684,7 @@ pub(super) fn issue_gone() -> SupportError {
 pub(super) struct After {
 	delivered: Vec<Delivered>,
 	notes: Vec<(support_tickets::Model, support_messages::Model)>,
+	reopened: Vec<tracked::Reconciled>,
 	fire: Vec<Uuid>,
 	rows: Vec<support_issues::Model>,
 	candidates: Vec<support_alerts::Model>,
@@ -702,6 +702,10 @@ impl After {
 		}
 		for (ticket, message) in &self.notes {
 			runtime.staff_events().message(ticket, message);
+		}
+		for ended in &self.reopened {
+			runtime.staff_events().ticket_updated(&ended.ticket);
+			snooze::wake_after(state, &ended.ticket, ended.wake, ended.moved).await;
 		}
 		for watch_id in self.fire {
 			if let Err(error) = releases::fire_watch(state, watch_id).await {
@@ -975,16 +979,13 @@ async fn not_planned(
 				issue_name(row),
 				escape_untrusted(&row.title)
 			);
-			note(db, state, &ticket, &text, true, after).await?;
+			let ended = fix_wait::end(db, &ticket, "issue_not_planned").await?;
+			let ticket = ended.as_ref().map_or(&ticket, |ended| &ended.ticket);
+			note(db, state, ticket, &text, true, after).await?;
+			after.reopened.extend(ended);
 		} else {
-			let delivered = deliver(
-				db,
-				cipher,
-				&settings.support,
-				ticket,
-				copy::ISSUE_NOT_PLANNED
-			)
-			.await?;
+			let delivered =
+				fix_wait::not_planned(db, cipher, &settings.support, ticket).await?;
 			after.delivered.push(delivered);
 		}
 	}
@@ -1811,17 +1812,27 @@ pub(super) async fn end_hold(
 	actor: Option<i32>
 ) -> Result<tracked::Reconciled, DbErr> {
 	let ticket = &kept.ticket;
-	let held = SupportEvents::find()
-		.filter(support_events::Column::TicketId.eq(ticket.id))
+	if !held_for(db, ticket.id, HELD_FOR_DRAFT).await?
+		|| ticket.incident_id.is_some()
+		|| has_draft(db, ticket.id).await?
+	{
+		return Ok(kept);
+	}
+	snooze::end_hold(db, kept, actor, "issue_filed").await
+}
+
+pub(super) async fn held_for(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	reason: &str
+) -> Result<bool, DbErr> {
+	Ok(SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
 		.filter(support_events::Column::Kind.eq("status"))
 		.order_by_desc(support_events::Column::Id)
 		.one(db)
 		.await?
-		.is_some_and(|event| event.data["reason"] == HELD_FOR_DRAFT);
-	if !held || ticket.incident_id.is_some() || has_draft(db, ticket.id).await? {
-		return Ok(kept);
-	}
-	snooze::end_hold(db, kept, actor, "issue_filed").await
+		.is_some_and(|event| event.data["reason"] == reason))
 }
 
 pub(super) async fn has_draft(
@@ -2114,6 +2125,9 @@ pub(in crate::api) fn spawn_issue_sync(state: ApiState) {
 			}
 			if let Err(error) = issue_edits::retry_due(&state).await {
 				tracing::warn!(%error, "the GitHub issue edit retry failed");
+			}
+			if let Err(error) = fix_wait::sweep(&state).await {
+				tracing::warn!(%error, "the sweep of waits for a fix failed");
 			}
 			if let Err(error) = count_comment::tick(&state).await {
 				tracing::warn!(%error, "the GitHub count comment check failed");

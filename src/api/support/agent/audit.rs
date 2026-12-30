@@ -47,7 +47,7 @@ use crate::{
 			alerts,
 			copy,
 			events,
-			issue_sync,
+			fix_wait,
 			messages,
 			reviews,
 			screening::{
@@ -334,7 +334,7 @@ async fn standing(
 				&& ticket.snooze_release.is_none()
 				&& ticket.incident_id.is_none()
 				&& tracked::ever_tracked(db, ticket.id).await?
-				&& !issue_sync::has_draft(db, ticket.id).await? =>
+				&& fix_wait::awaited(db, ticket.id, None).await?.is_none() =>
 			"on hold with nothing to end the hold: set the status to pending or \
 			 resolved, or snooze it",
 		SupportTicketStatus::OnHold => "on hold",
