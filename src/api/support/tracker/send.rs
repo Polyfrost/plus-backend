@@ -865,6 +865,7 @@ async fn ask(
 		agent_run_id: None,
 		keep_status: false,
 		offers_fix: false,
+		reply_to_id: None,
 		files_ask: None,
 		split_lines: false
 	})

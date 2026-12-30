@@ -183,6 +183,7 @@ pub(super) async fn deliver_for(state: &ApiState, contact_id: Uuid) -> SupportRe
 			author_user_id: user.as_ref().map(|user| user.id),
 			channel: row.channel,
 			discord_message_id: row.discord_message_id.clone(),
+			reply_to_id: row.reply_to_id,
 			idempotency_key: row.idempotency_key.clone(),
 			queued_at: Some(row.created_at),
 			created_at: None
@@ -535,7 +536,8 @@ async fn attach_files(
 			&DiscordSource {
 				discord_user_id,
 				dm_channel_id,
-				discord_message_id
+				discord_message_id,
+				reply_to: None
 			},
 			Intake {
 				fetched,

@@ -406,6 +406,7 @@ async fn send_held(
 		agent_run_id: message.agent_run_id,
 		keep_status: false,
 		offers_fix: message.offers_fix,
+		reply_to_id: None,
 		files_ask: None,
 		split_lines
 	})

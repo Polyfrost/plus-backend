@@ -101,6 +101,7 @@ pub(in crate::api) struct Reply<'a> {
 	pub(in crate::api) agent_run_id: Option<Uuid>,
 	pub(in crate::api) keep_status: bool,
 	pub(in crate::api) offers_fix: bool,
+	pub(in crate::api) reply_to_id: Option<i64>,
 	/// How to send the files asked for with this reply, shown under it on
 	/// Discord.
 	pub(in crate::api) files_ask: Option<String>,
@@ -189,6 +190,7 @@ async fn insert_reply(
 		article_id,
 		agent_run_id: reply.agent_run_id,
 		offers_fix: reply.offers_fix,
+		reply_to_id: reply.reply_to_id,
 		..Default::default()
 	})
 	.await?)
@@ -254,6 +256,9 @@ async fn deliver_reply(
 			let solved = components.as_array().is_some_and(|rows| !rows.is_empty());
 			let mut extra = json!({});
 			extra[discord::SOLVED_BUTTONS] = json!(solved);
+			if let Some(target) = discord::answered_message(db, &message).await? {
+				extra[discord::REPLY_TO] = json!(target);
+			}
 			let delivery = discord::say(db, cipher, &route.discord_user_id, Say {
 				message_id: Some(message.id),
 				components,
@@ -373,7 +378,8 @@ pub(super) struct PostStaffMessage {
 	#[serde(default)]
 	offers_fix: bool,
 	#[serde(default)]
-	image_ids: Vec<Uuid>
+	image_ids: Vec<Uuid>,
+	reply_to_id: Option<i64>
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -413,7 +419,10 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 			 game and on Discord; a note's or whisper's stay with the team. \
 			 `attachments` lists the images now on the message. `422 \
 			 too_many_images` over 4, `422 image_missing` when an image expired, was \
-			 already used or belongs to another ticket."
+			 already used or belongs to another ticket. `reply_to_id` is the message on \
+			 this ticket the new one answers; a public reply shows as a reply to it on \
+			 Discord. `422 reply_target` when it isn't on this ticket, or when a public \
+			 reply points at a deleted message or one the player can't see."
 		)
 		.tag("support")
 }
@@ -440,6 +449,30 @@ async fn locked_ticket(
 		.one(db)
 		.await?
 		.ok_or(SupportError::NotFound)
+}
+
+/// A player must never learn of a note, draft or deleted message through a
+/// reply to it.
+async fn check_reply_target(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	id: i64,
+	internal: bool
+) -> SupportResult<()> {
+	let mut target = SupportMessages::find_by_id(id)
+		.filter(support_messages::Column::TicketId.eq(ticket_id));
+	if !internal {
+		target = target
+			.filter(support_messages::Column::DeletedAt.is_null())
+			.filter(messages::player_visible());
+	}
+	if target.one(db).await?.is_none() {
+		return Err(SupportError::unprocessable(
+			"reply_target",
+			"You can't reply to that message"
+		));
+	}
+	Ok(())
 }
 
 fn check_public(
@@ -510,6 +543,9 @@ pub(super) async fn post_message(
 	let txn = state.database.begin().await?;
 	let ticket = locked_ticket(&txn, path.id).await?;
 	let access = staff.require(&txn, &ticket, Need::Note).await?;
+	if let Some(id) = body.reply_to_id {
+		check_reply_target(&txn, ticket.id, id, internal).await?;
+	}
 	if internal {
 		let message = messages::insert(&txn, cipher, NewMessage {
 			ticket_id: ticket.id,
@@ -520,6 +556,7 @@ pub(super) async fn post_message(
 			internal: true,
 			to_agent: body.to_agent,
 			macro_id: body.macro_id,
+			reply_to_id: body.reply_to_id,
 			..Default::default()
 		})
 		.await?;
@@ -574,6 +611,7 @@ pub(super) async fn post_message(
 		agent_run_id: None,
 		keep_status: false,
 		offers_fix: body.offers_fix,
+		reply_to_id: body.reply_to_id,
 		files_ask: None,
 		split_lines: false
 	};
@@ -1036,6 +1074,7 @@ mod tests {
 		prelude::*,
 		sea_orm_active_enums::{
 			SupportAuthorKind,
+			SupportChannel,
 			SupportDeliveryKind,
 			SupportDeliveryStatus,
 			SupportTicketStatus
@@ -1062,6 +1101,7 @@ mod tests {
 		Change,
 		Reply,
 		SentReply,
+		check_reply_target,
 		edited_text,
 		next_status,
 		push_discord_change,
@@ -1074,6 +1114,7 @@ mod tests {
 			cards::{self, CARD, Card, CardFile},
 			discord,
 			encrypted::open_delivery_components,
+			messages::{self, NewMessage},
 			stream::{FORBIDDEN, fail_pending_pieces}
 		},
 		utils::encryption::MessageCipher
@@ -1099,6 +1140,7 @@ mod tests {
 			agent_run_id: None,
 			keep_status: false,
 			offers_fix: true,
+			reply_to_id: None,
 			files_ask: None,
 			split_lines: true
 		}
@@ -1159,6 +1201,20 @@ mod tests {
 			send_reply(&self.db, &self.cipher, ticket, reply)
 				.await
 				.expect("test step")
+		}
+
+		async fn contact_message(&self, discord_message_id: &str) -> i64 {
+			messages::insert(&self.db, &self.cipher, NewMessage {
+				ticket_id: self.ticket,
+				author_kind: Some(SupportAuthorKind::Contact),
+				channel: Some(SupportChannel::Discord),
+				content: "where is it?",
+				discord_message_id: Some(discord_message_id.to_owned()),
+				..Default::default()
+			})
+			.await
+			.expect("test step")
+			.id
 		}
 
 		async fn edit(&self, sent: &SentReply, before: &str, after: &str) {
@@ -1228,6 +1284,108 @@ mod tests {
 			let text = self.cipher.decrypt(sealed).expect("test step");
 			cards::plain(&Card::from_value(row.payload.get(CARD)), &text)
 		}
+	}
+
+	#[tokio::test]
+	async fn a_reply_to_a_message_is_a_discord_reply_on_its_first_part() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let asked = format!("{}-asked", setup.contact);
+		let target = setup.contact_message(&asked).await;
+		let sent = setup
+			.send(Reply {
+				reply_to_id: Some(target),
+				..agent_reply("one\ntwo")
+			})
+			.await;
+		assert_eq!(sent.message.reply_to_id, Some(target));
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows[0].payload[discord::REPLY_TO], json!(asked));
+		assert_eq!(rows[1].payload.get(discord::REPLY_TO), None);
+
+		fail_pending_pieces(&setup.db, sent.message.id, FORBIDDEN)
+			.await
+			.expect("test step");
+		setup.resend().await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows[2].payload[discord::REPLY_TO], json!(asked));
+		assert_eq!(rows[3].payload.get(discord::REPLY_TO), None);
+	}
+
+	#[tokio::test]
+	async fn a_public_reply_cannot_point_at_a_note_or_another_ticket() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let Some(other) = Setup::new().await else {
+			return;
+		};
+		let note = messages::system_note(&setup.db, &setup.cipher, setup.ticket, "note")
+			.await
+			.expect("test step")
+			.id;
+		let asked = setup.contact_message(&setup.contact.to_string()).await;
+		let check = async |ticket: Uuid, id: i64, internal: bool| {
+			check_reply_target(&setup.db, ticket, id, internal)
+				.await
+				.is_ok()
+		};
+		assert!(check(setup.ticket, asked, false).await);
+		assert!(!check(setup.ticket, note, false).await);
+		assert!(check(setup.ticket, note, true).await);
+		assert!(!check(other.ticket, asked, false).await);
+		assert!(!check(other.ticket, asked, true).await);
+
+		setup
+			.send(Reply {
+				reply_to_id: Some(note),
+				..agent_reply("hi")
+			})
+			.await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		assert_eq!(rows[0].payload.get(discord::REPLY_TO), None);
+	}
+
+	#[tokio::test]
+	async fn a_player_reply_is_matched_to_the_message_it_answers() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let Some(other) = Setup::new().await else {
+			return;
+		};
+		let sent = setup.offer("one\ntwo").await;
+		let rows = setup.rows(SupportDeliveryKind::Deliver).await;
+		for (index, row) in rows.into_iter().enumerate() {
+			setup.ack(row, &format!("{}-{index}", setup.contact)).await;
+		}
+		let answered = async |of: &Setup, id: String| {
+			let contact = SupportContacts::find_by_id(of.contact)
+				.one(&of.db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			discord::message_sent_as(&of.db, &contact, &id)
+				.await
+				.expect("test step")
+		};
+		let second = format!("{}-1", setup.contact);
+		assert_eq!(
+			answered(&setup, second.clone()).await,
+			Some(sent.message.id)
+		);
+		assert_eq!(answered(&other, second).await, None);
+
+		let elsewhere = messages::insert(&other.db, &other.cipher, NewMessage {
+			ticket_id: other.ticket,
+			content: "hi",
+			reply_to_id: Some(sent.message.id),
+			..Default::default()
+		})
+		.await
+		.expect("test step");
+		assert_eq!(elsewhere.reply_to_id, None);
 	}
 
 	#[tokio::test]
