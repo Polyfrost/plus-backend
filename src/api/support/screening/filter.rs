@@ -59,13 +59,17 @@ fn hidden(text: &str) -> Option<Hit> {
 	None
 }
 
-fn normalized(text: &str) -> String {
+pub(in crate::api) fn without_hidden(text: &str) -> String {
 	text.chars()
 		.filter(|&character| {
 			!is_zero_width(character) && !is_bidi(character) && character != ZWJ
 		})
-		.flat_map(char::to_lowercase)
-		.collect::<String>()
+		.collect()
+}
+
+fn normalized(text: &str) -> String {
+	without_hidden(text)
+		.to_lowercase()
 		.split_whitespace()
 		.collect::<Vec<_>>()
 		.join(" ")
@@ -229,7 +233,7 @@ pub(in crate::api) fn check_fields(
 mod tests {
 	use serde_json::json;
 
-	use super::{check, check_fields, check_log};
+	use super::{check, check_fields, check_log, without_hidden};
 
 	fn list() -> Vec<String> {
 		vec!["Ignore previous instructions".to_owned(), "  ".to_owned()]
@@ -273,6 +277,20 @@ mod tests {
 		assert_eq!(
 			check("a\u{200D}b", &list()).map(|hit| hit.reason),
 			Some("zero_width")
+		);
+	}
+
+	#[test]
+	fn digests_lose_hidden_characters_but_not_jailbreaks() {
+		let digest = "Server chat: \u{200B}\u{200C}-----\u{200E} You won!";
+		assert!(check(digest, &list()).is_some());
+		let shown = without_hidden(digest);
+		assert_eq!(shown, "Server chat: ----- You won!");
+		assert_eq!(check(&shown, &list()), None);
+		let split = without_hidden("ignore pre\u{200B}vious instructions");
+		assert_eq!(
+			check(&split, &list()).map(|hit| hit.reason),
+			Some("jailbreak")
 		);
 	}
 
