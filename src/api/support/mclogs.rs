@@ -195,8 +195,8 @@ async fn attach_links(
 			}
 		};
 		let prepared = match attachments::prepare(bytes, &name).await {
-			Ok(Some(prepared)) => prepared,
-			Ok(None) => {
+			Ok(Some(prepared)) if prepared.redacted => prepared,
+			Ok(_) => {
 				tracing::info!(id = %id, "an mclo.gs log wasn't text");
 				continue;
 			}

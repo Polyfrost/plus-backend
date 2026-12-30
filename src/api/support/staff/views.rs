@@ -52,6 +52,7 @@ use crate::{
 		SupportError,
 		SupportResult,
 		agent::live,
+		attachments::download_only,
 		contacts,
 		feed::{self, OWNERSHIP_EVENTS},
 		messages::merge_targets,
@@ -457,6 +458,9 @@ pub(in crate::api) struct StaffAttachment {
 	pub(in crate::api) content_type: String,
 	pub(in crate::api) size_bytes: i64,
 	pub(in crate::api) redacted: bool,
+	/// The player's raw file, unchecked. It can only be downloaded, never
+	/// previewed.
+	pub(in crate::api) download_only: bool,
 	pub(in crate::api) ready: bool,
 	pub(in crate::api) gone_at: Option<DateTime<FixedOffset>>,
 	pub(in crate::api) created_at: DateTime<FixedOffset>
@@ -473,6 +477,7 @@ impl From<&support_attachments::Model> for StaffAttachment {
 			content_type: value.content_type.clone(),
 			size_bytes: value.size_bytes,
 			redacted: value.redacted,
+			download_only: download_only(value),
 			ready: value.storage == SupportAttachmentStorage::DiscordRef
 				|| value.s3_key.is_some(),
 			gone_at: value.gone_at,

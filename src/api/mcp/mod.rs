@@ -932,6 +932,17 @@ impl Shared {
 			if entry.logs_reads() {
 				self.log_read(entry, caller, arguments, None).await;
 			}
+			if entry.path == ATTACHMENT_CONTENT_PATH
+				&& mime_type.as_deref() == Some(BINARY_TYPE)
+			{
+				return (
+					failure(
+						"This is a player's raw file. It can only be downloaded from the \
+						 panel."
+					),
+					status
+				);
+			}
 			let content = match mime_type {
 				Some(mime_type) if mime_type.starts_with("image/") =>
 					ContentBlock::image(STANDARD.encode(&bytes), mime_type),

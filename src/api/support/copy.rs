@@ -79,10 +79,11 @@ pub(crate) fn alt_unsolved(limit: u32) -> String {
 pub(crate) const ALT_PRESS: &str = "Open your ticket from the Support page in \
                                     OneClient, or link your Minecraft account and press \
                                     Open a ticket again.";
-pub(crate) const ACCEPTED_TYPES: &str = "Save logs as .log, .txt or .json, pictures as \
-                                         .png, .jpg, .webp or .gif and videos as .mp4, \
-                                         .mov or .webm (up to 50 MB), then send them \
-                                         again.";
+pub(crate) const ACCEPTED_TYPES: &str =
+	"We take logs (.log, .txt, .json), pictures (.png, .jpg, .webp, .gif), videos \
+	 (.mp4, .mov, .webm) and .zip, .jar or .sparkprofile files. Videos and those last \
+	 three can be up to 50 MB. Don't rename a file to change its type. Put anything \
+	 else in a .zip.";
 pub(crate) const LINK_BUTTON: &str = "Link Minecraft account";
 pub(crate) const LINK_BUTTON_PROMPT: &str =
 	"Use this link to connect your Minecraft account. It works once, for 15 minutes.";
@@ -301,6 +302,25 @@ pub(crate) fn wrong_types(skipped: &[String], kept: usize) -> String {
 	}
 	lines.push(ACCEPTED_TYPES.to_owned());
 	lines.join("\n")
+}
+
+pub(crate) fn refused_type(file: &str) -> String {
+	format!("{file} (not a file type we accept)")
+}
+
+pub(crate) fn refused_size(file: &str) -> String { format!("{file} (too big)") }
+
+pub(crate) fn refused_daily(file: &str) -> String {
+	format!("{file} (over today's limit for this ticket)")
+}
+
+/// Shown to staff only.
+pub(crate) fn files_refused(files: &[String]) -> String {
+	format!(
+		"The player sent {}, but we refused {}.",
+		files.join(", "),
+		if files.len() == 1 { "it" } else { "them" }
+	)
 }
 
 pub(crate) fn reference_too_big(limit: u64, file: &str) -> String {
@@ -848,9 +868,9 @@ mod tests {
 			"You sent 7 files in one message, and I can take 5. I added the first 5. \
 			 Send the other 2 in a new message."
 		);
-		let text = wrong_types(&["mods.zip".to_owned(), "a.exe".to_owned()], 2);
+		let text = wrong_types(&["setup.exe".to_owned(), "a.exe".to_owned()], 2);
 		assert!(text.starts_with(
-			"I couldn't add 2 of your files:\nmods.zip isn't a file type we accept."
+			"I couldn't add 2 of your files:\nsetup.exe isn't a file type we accept."
 		));
 		assert!(text.contains("The other 2 got through."));
 	}

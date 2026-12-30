@@ -57,7 +57,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			attachments,
+			attachments::{self, download_only},
 			contacts,
 			copy,
 			discord::{self, Say},
@@ -547,6 +547,9 @@ fn facts_of(
 		return FileFacts::Image;
 	}
 	let is_log = matches!(
+	if download_only(attachment) {
+		return FileFacts::Other;
+	}
 		attachment.kind,
 		SupportAttachmentKind::Log | SupportAttachmentKind::CrashReport
 	) || looks_like_log(&attachment.file_name);
@@ -1254,6 +1257,7 @@ async fn finish_fulfil(
 	message: &support_messages::Model,
 	request: &support_requests::Model,
 	spark_url: Option<String>,
+		let is_log = is_log && !download_only(attachment);
 	client_info: Option<Value>
 ) -> SupportResult<Option<Finished>> {
 	let cipher = state.support_runtime.cipher()?;

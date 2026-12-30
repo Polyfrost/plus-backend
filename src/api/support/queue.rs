@@ -549,6 +549,27 @@ async fn attach_files(
 	if target.row.channel == SupportChannel::Discord {
 		let notes =
 			discord_notes(settings, &claimed, kept, &files.too_big, files.too_many);
+		let refused: Vec<String> = claimed
+			.wrong_type
+			.iter()
+			.map(|file| copy::refused_type(file))
+			.chain(files.too_big.iter().map(|file| copy::refused_size(file)))
+			.chain(
+				claimed
+					.over_daily
+					.iter()
+					.map(|(file, _)| copy::refused_daily(file))
+			)
+			.collect();
+		if !refused.is_empty() {
+			messages::system_note(
+				db,
+				cipher,
+				message.ticket_id,
+				&copy::files_refused(&refused)
+			)
+			.await?;
+		}
 		if !notes.is_empty()
 			&& let Some(discord_user_id) = target.discord_user_id
 		{
