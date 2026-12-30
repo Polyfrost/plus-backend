@@ -278,6 +278,21 @@ pub(super) struct Reply {
 	pub(super) usage: Usage
 }
 
+impl Reply {
+	pub(super) fn text(&self) -> Result<&str, String> {
+		match self.stop_reason.as_deref() {
+			Some("end_turn") => {}
+			Some(other) => return Err(format!("stopped with {other}")),
+			None => return Err("no stop reason".to_owned())
+		}
+		self.content
+			.iter()
+			.find(|block| block.kind == "text")
+			.map(|block| block.text.trim())
+			.ok_or_else(|| "no text block".to_owned())
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Guess {
 	pub(super) summary: String,
@@ -308,18 +323,8 @@ fn clean(text: &str, max_chars: usize) -> String {
 }
 
 pub(super) fn guess_of(reply: &Reply) -> Result<Guess, String> {
-	match reply.stop_reason.as_deref() {
-		Some("end_turn") => {}
-		Some(other) => return Err(format!("stopped with {other}")),
-		None => return Err("no stop reason".to_owned())
-	}
-	let text = reply
-		.content
-		.iter()
-		.find(|block| block.kind == "text")
-		.ok_or("no text block")?;
 	let answer: Value =
-		serde_json::from_str(text.text.trim()).map_err(|_| "the answer isn't JSON")?;
+		serde_json::from_str(reply.text()?).map_err(|_| "the answer isn't JSON")?;
 	let severity = answer
 		.get("severity")
 		.and_then(Value::as_str)

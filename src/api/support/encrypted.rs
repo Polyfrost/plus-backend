@@ -18,6 +18,12 @@ pub(crate) const COLUMNS: &[EncryptedColumn] = &[
 		ColumnKind::Text
 	),
 	column(
+		"support_message_translations",
+		IdType::BigInt,
+		"content",
+		ColumnKind::Text
+	),
+	column(
 		"support_queued_messages",
 		IdType::BigInt,
 		"content",

@@ -23,6 +23,7 @@ macro_rules! incident_issues {
 
 mod access;
 mod alerts;
+pub(in crate::api::support) mod ask;
 mod edits;
 mod environments;
 pub(in crate::api) mod fingerprints;

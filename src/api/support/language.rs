@@ -126,7 +126,7 @@ pub(in crate::api) fn detect(text: &str) -> &'static str {
 }
 
 /// `None` when the text doesn't clearly match one language.
-fn detect_clear(text: &str) -> Option<&'static str> {
+pub(super) fn detect_clear(text: &str) -> Option<&'static str> {
 	let text = text.to_lowercase();
 	let (mut latin, mut cyrillic) = (0usize, 0usize);
 	for ch in text.chars().filter(|ch| ch.is_alphabetic()) {
