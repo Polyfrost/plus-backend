@@ -156,18 +156,16 @@ const KNOWN_SQL: &str =
 	 'open' OR (COALESCE(g.state_reason, 'completed') = 'completed' AND g.closed_at > \
 	 now() - interval '90 days')) AND g.gone_at IS NULL AND lower(r.full_name) = \
 	 lower($1)";
-// Discarding a reply clears its actions, so the run is what still ties it to
-// the draft. Only a reply staff can still send or threw away blocks: one that
-// was replaced says nothing about the bug.
-const UNSENT_REPLY_SQL: &str =
-	"SELECT 1 FROM support_issues i JOIN support_messages m ON m.ticket_id = \
-	 i.body_ticket_id OR m.ticket_id IN (SELECT l.ticket_id FROM support_ticket_issues \
-	 l WHERE l.issue_id = i.id) JOIN support_tickets t ON t.id = m.ticket_id WHERE \
-	 i.id = $1 AND (m.agent_run_id = i.agent_run_id OR m.draft_actions->'actions' @> \
-	 jsonb_build_array(jsonb_build_object('issue_id', $1::text))) AND (m.delivery = \
-	 'held' OR (m.deleted_at IS NOT NULL AND (m.draft_state <> 'sent' OR m.delivery = \
-	 'dropped')) OR (m.draft_state = 'pending' AND m.delivery <> 'dropped' AND \
-	 t.assignment = 'agent' AND t.status <> 'closed')) LIMIT 1";
+// A draft waits while staff can still send a reply of the agent, and for a day
+// after they threw one away, so they have time to discard the draft as well.
+const UNDECIDED_REPLY_SQL: &str =
+	"SELECT 1 FROM support_messages m JOIN support_tickets t ON t.id = m.ticket_id \
+	 WHERE (t.id = (SELECT i.body_ticket_id FROM support_issues i WHERE i.id = $1) OR \
+	 t.id IN (SELECT l.ticket_id FROM support_ticket_issues l WHERE l.issue_id = $1)) \
+	 AND m.author_kind = 'agent' AND (m.deleted_at > now() - interval '1 day' OR \
+	 (m.deleted_at IS NULL AND (m.delivery = 'held' OR (m.draft_state = 'pending' AND \
+	 m.delivery <> 'dropped' AND t.assignment = 'agent' AND t.status <> 'closed')))) \
+	 LIMIT 1";
 const LATER: TimeDelta = TimeDelta::hours(1);
 const SIMILAR_AT: f64 = 0.3;
 const DUPLICATE_AT: f64 = 0.6;
@@ -1229,7 +1227,7 @@ async fn next_held(
 				ticket_mode(settings, ticket) != AgentMode::Send
 					|| ticket.agent_paused_until.is_some_and(|until| until > now)
 			}) || filed_today(db, &issue.repo).await? >= cap
-			|| in_unsent_reply(db, issue.id).await?
+			|| reply_undecided(db, issue.id).await?
 			|| already_known(db, &issue, &tickets).await?
 		{
 			continue;
@@ -1258,16 +1256,14 @@ fn needs_no_issue(ticket: &support_tickets::Model) -> bool {
 		)
 }
 
-/// Whether staff still decide on a reply this draft came with, or threw it
-/// away.
-async fn in_unsent_reply(
+async fn reply_undecided(
 	db: &impl ConnectionTrait,
 	issue_id: Uuid
 ) -> Result<bool, DbErr> {
 	Ok(db
 		.query_one(Statement::from_sql_and_values(
 			DbBackend::Postgres,
-			UNSENT_REPLY_SQL,
+			UNDECIDED_REPLY_SQL,
 			[issue_id.into()]
 		))
 		.await?
@@ -2081,7 +2077,9 @@ mod tests {
 		.await;
 		assert_eq!(next(&settings).await, None);
 		run(format!(
-			"DELETE FROM support_messages WHERE ticket_id = '{moded}'"
+			"UPDATE support_messages SET deleted_at = now() - interval '2 days' WHERE id \
+			 = {}",
+			reply.id
 		))
 		.await;
 		assert_eq!(next(&settings).await, Some(moded));
