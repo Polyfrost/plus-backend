@@ -50,6 +50,7 @@ const PER_SWEEP: usize = 100;
 /// The watchdog hands a ticket to a person when the agent doesn't get to it in time.
 const WAKES_PER_SWEEP: usize = 10;
 const WAKE: &str = "hand_back";
+const RETRY_REASON: &str = "circuit_breaker_retry";
 
 /// Open tickets nobody has owned since the agent was released from them while it
 /// was switched off, and ones that came in during that time. Other tickets count
@@ -90,24 +91,21 @@ async fn lost(db: &impl ConnectionTrait, id: Option<Uuid>) -> Result<Vec<Lost>, 
 }
 
 fn retry_after(rows: &[support_settings_history::Model]) -> Option<DateTime<FixedOffset>> {
-	let switched_off =
-		|row: &support_settings_history::Model| row.after == Some(json!(false));
+	let because = |row: &support_settings_history::Model, reason: &str| {
+		row.actor_user_id.is_none()
+			&& row.data.as_ref().is_some_and(|data| data["reason"] == reason)
+	};
 	let last = rows.first()?;
-	let tripped = switched_off(last)
-		&& last.actor_user_id.is_none()
-		&& last
-			.data
-			.as_ref()
-			.is_some_and(|data| data["reason"] == BREAKER_REASON);
-	if !tripped {
+	if !because(last, BREAKER_REASON) {
 		return None;
 	}
 	let earlier = rows[1..]
 		.iter()
 		.take_while(|row| {
-			row.actor_user_id.is_none() && row.created_at > last.created_at - TRIP_WINDOW
+			row.created_at > last.created_at - TRIP_WINDOW
+				&& (because(row, BREAKER_REASON) || because(row, RETRY_REASON))
 		})
-		.filter(|row| switched_off(row))
+		.filter(|row| because(row, BREAKER_REASON))
 		.count();
 	let minutes = RETRY_MINUTES.get(earlier)?;
 	Some(last.created_at + TimeDelta::minutes(*minutes))
@@ -135,7 +133,7 @@ pub(in crate::api) async fn sweep(state: &ApiState) -> SupportResult<()> {
 		history::system_change(
 			state,
 			json!({ "support_agent": { "enabled": true } }),
-			"circuit_breaker_retry",
+			RETRY_REASON,
 			Map::new()
 		)
 		.await?;
@@ -262,7 +260,7 @@ mod tests {
 			retry_after(rows).map(|at| (at - rows[0].created_at).num_minutes())
 		};
 		let trip = |ago| row(ago, false, None, BREAKER_REASON);
-		let retried = |ago| row(ago, true, None, "circuit_breaker_retry");
+		let retried = |ago| row(ago, true, None, RETRY_REASON);
 		let person = |ago, on| row(ago, on, Some(1), "why");
 		assert_eq!(wait(&[]), None);
 		assert_eq!(wait(&[person(0, false)]), None);
@@ -286,6 +284,12 @@ mod tests {
 			None
 		);
 		assert_eq!(wait(&[trip(0), person(5, true), trip(20)]), Some(15));
+		let api_key = |ago, on| row(ago, on, None, "why");
+		assert_eq!(wait(&[api_key(0, false), trip(5)]), None);
+		assert_eq!(
+			wait(&[trip(0), api_key(5, true), api_key(10, false)]),
+			Some(15)
+		);
 		assert_eq!(wait(&[trip(0), retried(1500), trip(1515)]), Some(15));
 	}
 

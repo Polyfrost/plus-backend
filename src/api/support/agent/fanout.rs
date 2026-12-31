@@ -125,13 +125,13 @@ async fn breaker(state: &ApiState) -> SupportResult<()> {
 		failed_turns = trip,
 		"The support agent circuit breaker turned the agent off"
 	);
+	release_all(state, BREAKER_REASON).await;
 	pacing::raise(
 		state,
 		alerts::AGENT_CIRCUIT_BREAKER,
 		json!({ "failed_turns": trip, "retry_at": recovery::next_retry(db).await? })
 	)
 	.await?;
-	release_all(state, BREAKER_REASON).await;
 	Ok(())
 }
 
