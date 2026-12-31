@@ -23,7 +23,7 @@ use crate::api::{
 };
 
 pub(super) const MIN_SAMPLE: i64 = 20;
-const WINDOW: TimeDelta = TimeDelta::days(7);
+const WINDOW: TimeDelta = TimeDelta::days(14);
 /// Newer handoffs are left out: only their quick replies are in yet.
 const SETTLED_AFTER: TimeDelta = TimeDelta::days(1);
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -338,7 +338,7 @@ fn estimate_doc(op: TransformOperation) -> TransformOperation {
 		.summary("The expected wait players see after a handoff")
 		.description(
 			"How long tickets wait from going up for grabs to the first public staff \
-			 reply, for tickets that went up for grabs one to seven days ago within an \
+			 reply, for tickets that went up for grabs one to 14 days ago within an \
 			 hour of the current UTC hour (`hour_utc`). Each ticket counts once, from \
 			 the first time it went up for grabs; an open one without a reply counts \
 			 with its wait so far. Recomputed hourly. `hours` is the wait three in four \
@@ -440,7 +440,7 @@ mod tests {
 			(2, None, "on_hold", true),
 			(2, None, "open", true),
 			(2, Some(20), "open", true),
-			(9, Some(1), "open", false),
+			(16, Some(1), "open", false),
 			(0, Some(0), "open", false)
 		] {
 			let id = Uuid::new_v4();
