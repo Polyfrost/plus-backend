@@ -1440,8 +1440,12 @@ pub(super) async fn start(
 		ticket.assignment == Some(SupportAssignment::Agent)
 	)
 	.await?;
-	if !filing
-		&& let Some(ready) = waiting.ready_at(agent)
+	let ready_at = if filing {
+		waiting.importing_until
+	} else {
+		waiting.ready_at(agent)
+	};
+	if let Some(ready) = ready_at
 		&& ready > now.fixed_offset()
 	{
 		txn.commit().await?;

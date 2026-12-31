@@ -71,8 +71,16 @@ const DRAFTED: &str = "EXISTS (SELECT 1 FROM support_ticket_issues l JOIN \
 const NEVER_ALERTED: &str = "NOT EXISTS (SELECT 1 FROM support_alerts n WHERE n.kind = \
                              $1 AND n.data->>'ticket_id' = support_tickets.id::text)";
 
+fn files(ticket: &support_tickets::Model) -> bool {
+	ticket
+		.category
+		.as_deref()
+		.is_some_and(|category| CATEGORIES.contains(&category))
+}
+
 pub(super) fn offered(ticket: &support_tickets::Model) -> bool {
 	ticket.filing_since.is_some()
+		&& files(ticket)
 		&& ticket.status != SupportTicketStatus::Closed
 		&& ticket.assignment != Some(SupportAssignment::Agent)
 		&& ticket.solve_check.is_none()
@@ -125,10 +133,7 @@ pub(super) async fn due(
 	Ok(!guardrails::safety_reason(reason)
 		&& reason != HUMAN_ONLY
 		&& reason != SCREENED
-		&& ticket
-			.category
-			.as_deref()
-			.is_some_and(|category| CATEGORIES.contains(&category))
+		&& files(ticket)
 		&& !has_issue(db, ticket.id).await?)
 }
 
@@ -202,6 +207,7 @@ fn lock_cutoff(agent: &SupportAgentSettings) -> DateTime<FixedOffset> {
 
 fn unfiled(agent: &SupportAgentSettings) -> Select<SupportTickets> {
 	SupportTickets::find()
+		.filter(support_tickets::Column::Category.is_in(CATEGORIES))
 		.filter(support_tickets::Column::Status.ne(SupportTicketStatus::Closed))
 		.filter(Expr::cust(
 			"support_tickets.assignment IS DISTINCT FROM 'agent'"
@@ -236,7 +242,6 @@ async fn missed(
 	agent: &SupportAgentSettings
 ) -> Result<Vec<support_tickets::Model>, DbErr> {
 	unfiled(agent)
-		.filter(support_tickets::Column::Category.is_in(CATEGORIES))
 		.filter(Expr::cust_with_values(HANDED_BEFORE, [(Utc::now()
 			- MISSED_AFTER)
 			.fixed_offset()]))
@@ -486,6 +491,18 @@ mod tests {
 		)
 		.await;
 		assert_eq!(codes().await, allowed);
+
+		for (category, expected) in [("account", stale), ("bug", allowed)] {
+			run(
+				&db,
+				format!(
+					"UPDATE support_tickets SET category = '{category}' WHERE id = \
+					 '{id}'"
+				)
+			)
+			.await;
+			assert_eq!(codes().await, expected, "{category}");
+		}
 
 		let back = ownership::set_owner(
 			&db,
