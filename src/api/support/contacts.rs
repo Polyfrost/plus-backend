@@ -234,12 +234,20 @@ pub(super) async fn record_membership(
 	discord_user_id: &str,
 	guild_joined_at: Option<DateTime<Utc>>
 ) -> Result<(), DbErr> {
+	let stored = support_contacts::Column::GuildJoinedAt;
+	// An unchanged date must not wait for the row lock: this runs in the stream
+	// loop.
+	let changed = match guild_joined_at {
+		Some(joined) => stored.is_null().or(stored.ne(joined.fixed_offset())),
+		None => stored.is_not_null()
+	};
 	SupportContacts::update_many()
 		.col_expr(
-			support_contacts::Column::GuildJoinedAt,
+			stored,
 			Expr::value(guild_joined_at.map(|joined| joined.fixed_offset()))
 		)
 		.filter(support_contacts::Column::DiscordUserId.eq(discord_user_id))
+		.filter(changed)
 		.exec(db)
 		.await?;
 	Ok(())
