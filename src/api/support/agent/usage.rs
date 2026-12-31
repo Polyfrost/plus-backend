@@ -29,7 +29,7 @@ use crate::api::{
 			AgentCaller,
 			TurnPath,
 			pacing::{self, Pick},
-			turns::{Stop, after_stop, apply_stop, hold_turn}
+			turns::{Stop, after_stop, apply_stop, hold_filing}
 		},
 		alerts,
 		contacts
@@ -173,7 +173,7 @@ pub(super) async fn key_empty(
 		.ok_or_else(|| SupportError::invalid("Unknown key_ref"))?;
 	let now = Utc::now();
 	let txn = state.database.begin().await?;
-	let held = hold_turn(&txn, &settings, path.id, path.turn_id).await?;
+	let held = hold_filing(&txn, &settings, path.id, path.turn_id).await?;
 	let until = pacing::mark_empty(&txn, key, now).await?;
 	match pacing::pick(&txn, agent, Some(&held.ticket), now).await? {
 		Pick::Key {

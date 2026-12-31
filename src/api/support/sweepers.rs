@@ -57,6 +57,7 @@ use crate::{
 				approvals,
 				audit,
 				canary,
+				filing,
 				org_usage,
 				pacing,
 				recovery,
@@ -192,6 +193,7 @@ async fn run_clocks(state: &ApiState) -> bool {
 	enqueued |= logged("agent pauses", pause::sweep(state).await);
 	logged("agent recovery", recovery::sweep(state).await.map(|()| false));
 	enqueued |= logged("agent watchdog", watchdog::sweep(state, *BOOTED).await);
+	logged("bug filing", filing::sweep(state).await.map(|()| false));
 	enqueued |= logged("link approvals", approvals::expire(state).await);
 	logged("agent pacing", pacing::refresh(state).await.map(|()| false));
 	enqueued

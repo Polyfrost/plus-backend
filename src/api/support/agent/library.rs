@@ -36,7 +36,7 @@ use crate::api::{
 		agent::{
 			AgentCaller,
 			require_on,
-			turns::{may_act, not_actionable}
+			turns::{may_read, not_actionable}
 		},
 		incidents::rule_of,
 		kb::{agent_score, article_url, articles_base, cutoff, is_fresh, words},
@@ -364,7 +364,7 @@ pub(super) async fn macro_one(
 				.ok_or(SupportError::NotFound)?;
 			require_on(&settings, &ticket)?;
 			let now = Utc::now().fixed_offset();
-			if !may_act(&ticket, now) {
+			if !may_read(&ticket, now) {
 				return Err(not_actionable(&ticket, now));
 			}
 			let summary = open_json(cipher, ticket.log_summary.clone())?;

@@ -1987,7 +1987,15 @@ async fn sweep_crashed_filings(state: &ApiState) -> SupportResult<()> {
 				})
 			)
 			.await?;
-			held.push(hold(&txn, ticket, None).await?);
+			let filed_for_staff = row.agent_run_id.is_some()
+				&& ticket.assignment != Some(SupportAssignment::Agent);
+			held.push(
+				if filed_for_staff {
+					ticket
+				} else {
+					hold(&txn, ticket, None).await?
+				}
+			);
 		}
 		txn.commit().await?;
 		for ticket in &held {

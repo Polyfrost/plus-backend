@@ -123,8 +123,8 @@ const CANDIDATES_SQL: &str =
 	 (SELECT 1 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = 'audit' AND \
 	 e.created_at > COALESCE((SELECT MAX(a.started_at) FROM support_agent_turns a WHERE \
 	 a.ticket_id = t.id AND a.ended_at IS NOT NULL AND a.outcome IS DISTINCT FROM \
-	 'error'), '-infinity'::timestamptz)) ORDER BY (t.id = ANY($1)) DESC, d.at ASC \
-	 NULLS FIRST, t.updated_at ASC LIMIT $2";
+	 'error' AND NOT a.filing), '-infinity'::timestamptz)) ORDER BY (t.id = ANY($1)) \
+	 DESC, d.at ASC NULLS FIRST, t.updated_at ASC LIMIT $2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

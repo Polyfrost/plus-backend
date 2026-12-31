@@ -22,7 +22,7 @@ use crate::api::{
 		agent::{
 			AgentCaller,
 			tickets::{sent_by_staff, shown_to_agent},
-			turns::{hold, hold_turn, staff_whispered}
+			turns::{hold_filing, staff_whispered}
 		},
 		attachments::{download_only, extension, is_binary, is_media_type},
 		copy,
@@ -40,7 +40,8 @@ const MEDIA_LINK_SECS: u32 = 10 * 60;
 const CHARGE: &str = "UPDATE support_agent_turns SET log_bytes = log_bytes + $2 WHERE \
                       id = $1 AND log_bytes + $2 <= $3 AND (SELECT \
                       COALESCE(SUM(t.log_bytes), 0) FROM support_agent_turns t WHERE \
-                      t.ticket_id = support_agent_turns.ticket_id) + $2 <= $4";
+                      t.ticket_id = support_agent_turns.ticket_id AND NOT t.filing) + \
+                      $2 <= $4";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct AttachmentPath {
@@ -173,7 +174,7 @@ pub(super) async fn media(
 		.ok_or(SupportError::NotFound)?;
 	let key = media_key(&attachment, message.ticket_id, turn.ticket_id)?;
 	let txn = db.begin().await?;
-	hold(&txn, &settings, message.ticket_id, query.turn_id).await?;
+	hold_filing(&txn, &settings, message.ticket_id, query.turn_id).await?;
 	txn.commit().await?;
 	let item = Item::file_name(attachment.id);
 	let shown = sent_by_staff(db, &message).await?
@@ -296,7 +297,7 @@ async fn ticket_bytes(db: &impl ConnectionTrait, ticket_id: Uuid) -> SupportResu
 		.query_one(Statement::from_sql_and_values(
 			DbBackend::Postgres,
 			"SELECT COALESCE(SUM(log_bytes), 0)::bigint AS used FROM \
-			 support_agent_turns WHERE ticket_id = $1",
+			 support_agent_turns WHERE ticket_id = $1 AND NOT filing",
 			[ticket_id.into()]
 		))
 		.await?;
@@ -349,9 +350,11 @@ pub(super) async fn slice(
 		.ok_or(SupportError::NotFound)?;
 	let budget_cfg = &settings.support_agent.budget;
 	let txn = db.begin().await?;
-	let held = hold_turn(&txn, &settings, message.ticket_id, query.turn_id).await?;
+	let held = hold_filing(&txn, &settings, message.ticket_id, query.turn_id).await?;
 	let used = ticket_bytes(&txn, held.ticket.id).await?;
-	let ticket_cap = if staff_whispered(&txn, &held.ticket, held.turn.started_at).await? {
+	let ticket_cap = if held.turn.filing
+		|| staff_whispered(&txn, &held.ticket, held.turn.started_at).await?
+	{
 		u64::MAX
 	} else {
 		budget_cfg.ticket_log_bytes

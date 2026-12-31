@@ -30,7 +30,8 @@ pub struct Model {
 	pub canary_id: Option<Uuid>,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub main_model: Option<String>,
-	pub skip_breaker: bool
+	pub skip_breaker: bool,
+	pub filing: bool
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

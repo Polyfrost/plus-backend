@@ -26,7 +26,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			agent::{AgentCaller, tickets::checked_text, turns::hold},
+			agent::{AgentCaller, tickets::checked_text, turns::hold_filing},
 			guardrails::{self, Problem},
 			redaction,
 			settings::SupportAgentSettings
@@ -358,7 +358,9 @@ pub(super) async fn write(
 	let content = checked_text(&body.content, settings.support.limits.max_message_chars)?;
 	let content = screened(content, &settings.support_agent)?;
 	let txn = state.database.begin().await?;
-	let ticket = hold(&txn, &settings, body.ticket_id, body.turn_id).await?;
+	let ticket = hold_filing(&txn, &settings, body.ticket_id, body.turn_id)
+		.await?
+		.ticket;
 	txn.execute(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		"INSERT INTO support_findings (key, ticket_id, contact_id, content) VALUES ($1, \

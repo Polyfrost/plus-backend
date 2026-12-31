@@ -54,7 +54,8 @@ pub(super) async fn failed_twice(
 	let mut select = SupportAgentTurns::find()
 		.select_only()
 		.column(support_agent_turns::Column::Failed)
-		.filter(support_agent_turns::Column::TicketId.eq(ticket_id));
+		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
+		.filter(support_agent_turns::Column::Filing.eq(false));
 	if let Some(since) = since {
 		select = select.filter(support_agent_turns::Column::StartedAt.gt(since));
 	}
@@ -101,7 +102,8 @@ async fn breaker(state: &ApiState) -> SupportResult<()> {
 		.filter(support_agent_turns::Column::EndedAt.is_not_null())
 		.filter(Expr::cust("NOT (outcome = 'error' AND NOT failed)"))
 		.filter(support_agent_turns::Column::ScreeningError.eq(false))
-		.filter(support_agent_turns::Column::SkipBreaker.eq(false));
+		.filter(support_agent_turns::Column::SkipBreaker.eq(false))
+		.filter(support_agent_turns::Column::Filing.eq(false));
 	if let Some(since) = enabled_since(db).await? {
 		select = select.filter(support_agent_turns::Column::EndedAt.gt(since));
 	}

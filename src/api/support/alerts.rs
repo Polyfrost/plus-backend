@@ -66,6 +66,7 @@ pub(in crate::api) const AUDIT_RUNS_FAILING: &str = "audit_runs_failing";
 pub(in crate::api) const SAFETY_THREAT: &str = "safety_threat";
 pub(in crate::api) const GITHUB_FAILING: &str = "github_failing";
 pub(in crate::api) const ISSUE_NOT_FILED: &str = "issue_not_filed";
+pub(in crate::api) const BUG_NOT_FILED: &str = "bug_not_filed";
 pub(in crate::api) const GITHUB_SUSPENDED: &str = "github_app_suspended";
 pub(in crate::api) const ESCALATION_UNREACHABLE: &str = "escalation_unreachable";
 pub(in crate::api) const ESCALATION_OVERDUE: &str = "escalation_overdue";
@@ -368,6 +369,10 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 		(ISSUE_NOT_FILED, ..) => "A bug issue couldn't be filed on GitHub, so it's \
 		                          saved as a draft."
 			.to_owned(),
+		(BUG_NOT_FILED, Some(number), _) => format!(
+			"Ticket #{number} is a bug the team has had for over an hour with no issue. \
+			 File or link one."
+		),
 		(GITHUB_SUSPENDED, ..) =>
 			"The GitHub app was suspended, so issues can't be filed or synced.".to_owned(),
 		(ESCALATION_UNREACHABLE, Some(number), _) =>

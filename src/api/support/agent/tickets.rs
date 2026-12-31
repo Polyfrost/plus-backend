@@ -63,11 +63,19 @@ use crate::{
 				HistoryPath,
 				audit::{AuditFinding, open_finding},
 				files,
+				filing,
 				handoff::{self, Handoff, Outcome, hand_off},
 				require_on,
 				tracked::{self, TrackedIssue},
 				triage::{self, Triage, triage},
-				turns::{data_loss_pending, hold, may_act, not_actionable}
+				turns::{
+					answers_request,
+					data_loss_pending,
+					hold,
+					hold_filing,
+					may_read,
+					not_actionable
+				}
 			},
 			contacts,
 			copy,
@@ -105,17 +113,17 @@ const WORK_SQL: &str =
 	 'contact' AND NOT m.internal) OR (m.to_agent AND t.assignment = 'agent')) AND \
 	 m.created_at > COALESCE(( SELECT MAX(a.started_at) FROM support_agent_turns a \
 	 WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND a.outcome IS DISTINCT FROM \
-	 'error'), '-infinity'::timestamptz) ) w ON true LEFT JOIN LATERAL ( SELECT \
-	 MIN(e.created_at) AS woke_at, (ARRAY_AGG(e.data->>'wake' ORDER BY e.id DESC))[1] \
-	 AS wake FROM support_events e WHERE e.ticket_id = t.id AND e.data->>'wake' IS NOT \
-	 NULL AND e.created_at > COALESCE(( SELECT MAX(a.started_at) FROM \
-	 support_agent_turns a WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND \
-	 a.outcome IS DISTINCT FROM 'error'), '-infinity'::timestamptz) ) k ON true LEFT \
-	 JOIN LATERAL ( SELECT MIN(e.created_at) AS audit_at FROM support_events e WHERE \
-	 e.ticket_id = t.id AND e.kind = 'audit' AND e.created_at > COALESCE(( SELECT \
-	 MAX(a.started_at) FROM support_agent_turns a WHERE a.ticket_id = t.id AND \
-	 a.ended_at IS NOT NULL AND a.outcome IS DISTINCT FROM 'error'), \
-	 '-infinity'::timestamptz) ) u ON true WHERE t.status <> 'closed' AND \
+	 'error' AND NOT a.filing), '-infinity'::timestamptz) ) w ON true LEFT JOIN LATERAL \
+	 ( SELECT MIN(e.created_at) AS woke_at, (ARRAY_AGG(e.data->>'wake' ORDER BY e.id \
+	 DESC))[1] AS wake FROM support_events e WHERE e.ticket_id = t.id AND \
+	 e.data->>'wake' IS NOT NULL AND e.created_at > COALESCE(( SELECT MAX(a.started_at) \
+	 FROM support_agent_turns a WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND \
+	 a.outcome IS DISTINCT FROM 'error' AND NOT a.filing), '-infinity'::timestamptz) ) \
+	 k ON true LEFT JOIN LATERAL ( SELECT MIN(e.created_at) AS audit_at FROM \
+	 support_events e WHERE e.ticket_id = t.id AND e.kind = 'audit' AND e.created_at > \
+	 COALESCE(( SELECT MAX(a.started_at) FROM support_agent_turns a WHERE a.ticket_id = \
+	 t.id AND a.ended_at IS NOT NULL AND a.outcome IS DISTINCT FROM 'error' AND NOT \
+	 a.filing), '-infinity'::timestamptz) ) u ON true WHERE t.status <> 'closed' AND \
 	 t.greeting_hold_at IS NULL AND ((t.assignment = 'agent' AND (t.agent_paused_until \
 	 IS NULL OR t.agent_paused_until <= now())) OR t.solve_check IS NOT NULL OR \
 	 t.info_gathering_since IS NOT NULL) AND (w.waiting_since IS NOT NULL OR \
@@ -181,14 +189,16 @@ pub(super) fn work_doc(op: TransformOperation) -> TransformOperation {
 			 unanswered contact message, tickets whose Solved check hasn't asked its \
 			 question yet, agent-owned tickets with a `wake` no finished turn has \
 			 covered (`reason: wake`) and agent-owned tickets with an audit finding no \
-			 finished turn has covered (`reason: audit`), oldest first. `wake` is the \
-			 latest such wake's reason, with the same values as the event stream's \
-			 `wake` event. It comes with any `reason`, since a message can wait at the \
-			 same time. Plain acknowledgements don't count as waiting, except during a \
-			 Solved check. `ready_at` is when the quiet window after the player's last \
-			 message ends, or when that message was sent if it already looks complete; \
-			 a turn started before it answers `429 quiet_window`. Read it after a \
-			 reconnect; the event stream is the normal wake-up."
+			 finished turn has covered (`reason: audit`), oldest first. Bugs handed to \
+			 staff before anyone filed them come last, with `reason: wake` and `wake: \
+			 file_bug`. `wake` is the latest such wake's reason, with the same values \
+			 as the event stream's `wake` event. It comes with any `reason`, since a \
+			 message can wait at the same time. Plain acknowledgements don't count as \
+			 waiting, except during a Solved check. `ready_at` is when the quiet window \
+			 after the player's last message ends, or when that message was sent if it \
+			 already looks complete; a turn started before it answers `429 \
+			 quiet_window`. Read it after a reconnect; the event stream is the normal \
+			 wake-up."
 		)
 		.tag("support-agent")
 }
@@ -262,6 +272,24 @@ pub(super) async fn work(
 		if last_page {
 			break;
 		}
+	}
+	for ticket in filing::pending(agent).all(&state.database).await? {
+		if items.len() >= WORK_LIMIT {
+			break;
+		}
+		if agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+			== AgentMode::Off
+		{
+			continue;
+		}
+		items.push(WorkItem {
+			ticket_id: ticket.id,
+			number: ticket.number,
+			reason: WorkReason::Wake,
+			wake: Some(filing::WAKE.to_owned()),
+			waiting_since: ticket.filing_since,
+			ready_at: None
+		});
 	}
 	Ok(Json(items))
 }
@@ -388,7 +416,9 @@ pub(super) struct AgentTicketView {
 	messages: Vec<AgentMessage>,
 	whispers: Vec<AgentMessage>,
 	audit_finding: Option<AuditFinding>,
-	handoff_after_reply: Option<String>
+	handoff_after_reply: Option<String>,
+	asked_for_person: bool,
+	filing_only: bool
 }
 
 pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
@@ -412,8 +442,12 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 `support_agent_issues`, oldest first. `projects` names the ticket's \
 			 projects, `linked` says whether the player linked a Minecraft account, and \
 			 `release_watches` lists the watches that haven't fired yet, with the ids \
-			 `remove_release_watch` takes. `409 not_agent_owned` when the agent can't \
-			 act on the ticket, `403` when its mode is `off`."
+			 `remove_release_watch` takes. `asked_for_person` is true while the turn \
+			 started by the player's first request for a person hasn't answered it: the \
+			 agent has sent nothing yet, and this is its one turn before the ticket \
+			 goes to a person. `filing_only` is true when staff have the ticket and the \
+			 turn is only there to file or link the bug. `409 not_agent_owned` when the \
+			 agent can't act on the ticket, `403` when its mode is `off`."
 		)
 		.tag("support-agent")
 }
@@ -585,7 +619,7 @@ pub(super) async fn get(
 		.ok_or(SupportError::NotFound)?;
 	let mode = require_on(&settings, &ticket)?;
 	let now = Utc::now().fixed_offset();
-	if !may_act(&ticket, now) {
+	if !may_read(&ticket, now) {
 		return Err(not_actionable(&ticket, now));
 	}
 	let contact = contacts::by_id(db, ticket.contact_id)
@@ -877,6 +911,8 @@ pub(super) async fn get(
 		messages,
 		whispers,
 		audit_finding: open_finding(db, cipher, ticket.id).await?,
+		asked_for_person: answers_request(db, &ticket).await?,
+		filing_only: filing::offered(&ticket),
 		handoff_after_reply: data_loss_pending(db, ticket.id)
 			.await?
 			.then(|| "data_loss".to_owned())
@@ -929,7 +965,9 @@ pub(super) async fn note(
 	let settings = state.settings.get();
 	let content = checked_text(&body.content, settings.support.limits.max_message_chars)?;
 	let txn = state.database.begin().await?;
-	let ticket = hold(&txn, &settings, path.id, body.turn_id).await?;
+	let ticket = hold_filing(&txn, &settings, path.id, body.turn_id)
+		.await?
+		.ticket;
 	let message = messages::insert(&txn, cipher, NewMessage {
 		ticket_id: ticket.id,
 		author_kind: Some(SupportAuthorKind::Agent),
@@ -977,8 +1015,9 @@ pub(super) fn handoff_doc(op: TransformOperation) -> TransformOperation {
 			 `reason` is a short snake_case code; any other text is kept as `detail` \
 			 with reason `other`. `detail` is an optional plain reason staff see as the \
 			 ticket's `handoff_detail`, cut at 500 characters. `409 turn_stale` when \
-			 the turn no longer holds the ticket, `409 gathering_only` during \
-			 info-gathering, `409 not_agent_owned` when the agent doesn't own it."
+			 the turn no longer holds the ticket, `409 filing_only` in a filing turn, \
+			 `409 gathering_only` during info-gathering, `409 not_agent_owned` when the \
+			 agent doesn't own it."
 		)
 		.tag("support-agent")
 }
@@ -1086,7 +1125,7 @@ pub(super) async fn history(
 		.ok_or(SupportError::NotFound)?;
 	require_on(&settings, &ticket)?;
 	let now = Utc::now().fixed_offset();
-	if !may_act(&ticket, now) {
+	if !may_read(&ticket, now) {
 		return Err(not_actionable(&ticket, now));
 	}
 	let list = &settings.support_agent.screening.jailbreak_list;

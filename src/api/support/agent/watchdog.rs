@@ -65,20 +65,20 @@ const OVERDUE_SQL: &str =
 	"SELECT t.id, t.updated_at FROM support_tickets t WHERE t.assignment = 'agent' AND \
 	 t.status <> 'closed' AND t.greeting_hold_at IS NULL AND (t.agent_paused_until IS \
 	 NULL OR t.agent_paused_until <= now()) AND NOT EXISTS (SELECT 1 FROM \
-	 support_agent_turns r WHERE r.ticket_id = t.id AND r.ended_at IS NULL AND \
-	 r.started_at > $2) AND EXISTS (SELECT 1 FROM support_messages m WHERE m.ticket_id \
-	 = t.id AND m.deleted_at IS NULL AND NOT m.awaiting_choice AND ((m.author_kind = \
-	 'contact' AND NOT m.internal) OR m.to_agent) AND m.created_at <= $1 AND \
-	 m.created_at > COALESCE((SELECT MAX(a.started_at) FROM support_agent_turns a WHERE \
-	 a.ticket_id = t.id AND a.ended_at IS NOT NULL AND a.outcome IS DISTINCT FROM \
-	 'error'), '-infinity'::timestamptz) AND m.created_at > COALESCE((SELECT \
-	 MAX(h.created_at) FROM support_messages h WHERE h.ticket_id = t.id AND \
-	 h.author_kind = 'agent' AND h.deleted_at IS NULL AND (h.delivery = 'held' OR \
-	 h.draft_state = 'pending')), '-infinity'::timestamptz) AND m.created_at > COALESCE((SELECT MAX(p.created_at) \
-	 FROM support_messages p WHERE p.ticket_id = t.id AND p.author_kind IN ('staff', \
-	 'auto') AND NOT p.internal AND p.deleted_at IS NULL), '-infinity'::timestamptz)) \
-	 AND ($4::timestamptz IS NULL OR (t.updated_at, t.id) > ($4, $5)) ORDER BY \
-	 t.updated_at ASC, t.id ASC LIMIT $3";
+	 support_agent_turns r WHERE r.ticket_id = t.id AND r.ended_at IS NULL AND NOT \
+	 r.filing AND r.started_at > $2) AND EXISTS (SELECT 1 FROM support_messages m WHERE \
+	 m.ticket_id = t.id AND m.deleted_at IS NULL AND NOT m.awaiting_choice AND \
+	 ((m.author_kind = 'contact' AND NOT m.internal) OR m.to_agent) AND m.created_at <= \
+	 $1 AND m.created_at > COALESCE((SELECT MAX(a.started_at) FROM support_agent_turns \
+	 a WHERE a.ticket_id = t.id AND a.ended_at IS NOT NULL AND a.outcome IS DISTINCT \
+	 FROM 'error' AND NOT a.filing), '-infinity'::timestamptz) AND m.created_at > \
+	 COALESCE((SELECT MAX(h.created_at) FROM support_messages h WHERE h.ticket_id = \
+	 t.id AND h.author_kind = 'agent' AND h.deleted_at IS NULL AND (h.delivery = 'held' \
+	 OR h.draft_state = 'pending')), '-infinity'::timestamptz) AND m.created_at > \
+	 COALESCE((SELECT MAX(p.created_at) FROM support_messages p WHERE p.ticket_id = \
+	 t.id AND p.author_kind IN ('staff', 'auto') AND NOT p.internal AND p.deleted_at IS \
+	 NULL), '-infinity'::timestamptz)) AND ($4::timestamptz IS NULL OR (t.updated_at, \
+	 t.id) > ($4, $5)) ORDER BY t.updated_at ASC, t.id ASC LIMIT $3";
 
 #[derive(Debug, FromQueryResult)]
 struct OverdueRow {
@@ -304,6 +304,7 @@ async fn timeout_one(
 		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
 		.filter(support_agent_turns::Column::EndedAt.is_null())
 		.filter(support_agent_turns::Column::StartedAt.gt(now - lock))
+		.filter(support_agent_turns::Column::Filing.eq(false))
 		.count(&txn)
 		.await?;
 	if running > 0 {

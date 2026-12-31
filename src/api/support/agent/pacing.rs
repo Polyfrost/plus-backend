@@ -406,6 +406,7 @@ pub(in crate::api) async fn turns_last_hour(
 	now: DateTime<Utc>
 ) -> Result<u64, DbErr> {
 	SupportAgentTurns::find()
+		.filter(support_agent_turns::Column::Filing.eq(false))
 		.filter(
 			support_agent_turns::Column::StartedAt
 				.gt((now - TimeDelta::hours(1)).fixed_offset())

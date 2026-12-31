@@ -9,6 +9,7 @@ pub(in crate::api) mod evals;
 pub(in crate::api) mod events;
 pub(in crate::api) mod fanout;
 mod files;
+pub(in crate::api) mod filing;
 pub(in crate::api) mod findings;
 mod gaps;
 pub(in crate::api) mod handoff;

@@ -63,6 +63,7 @@ use crate::{
 				assign::{CATEGORY_PICK_VIA, INTAKE_VIA, SWITCHED_ON_VIA},
 				canary,
 				fanout,
+				filing,
 				handoff::{self, Handoff, Outcome, hand_off},
 				pacing::{self, Pick},
 				requests,
@@ -77,7 +78,7 @@ use crate::{
 			escalation,
 			events,
 			fix_wait::WAITING_FIX,
-			guardrails::{self, HUMAN_ONLY, SELF_HARM},
+			guardrails::{self, HUMAN, HUMAN_ONLY, SELF_HARM},
 			held,
 			incidents,
 			messages,
@@ -85,7 +86,7 @@ use crate::{
 			realtime,
 			requests as ticket_requests,
 			screening::{self, SCREENED},
-			settings::SupportAgentSettings,
+			settings::{AgentMode, SupportAgentSettings},
 			solve_check::{self, By, Choice, Solved},
 			tickets
 		},
@@ -96,6 +97,8 @@ use crate::{
 
 const MAX_LABEL: usize = 100;
 const DATA_LOSS: &str = "data_loss";
+/// Marks the one turn the agent gets to answer the first request for a person.
+const PERSON_REQUEST: &str = "person_request";
 const REOPEN_LIMIT: i64 = 2;
 const REPEAT_LIMIT: i64 = 3;
 const REPEAT_DAYS: i64 = 7;
@@ -132,6 +135,14 @@ pub(super) fn may_act(
 	ticket.solve_check.is_some() || ticket.info_gathering_since.is_some()
 }
 
+/// Like [`may_act`], and also lets a filing turn read the ticket.
+pub(super) fn may_read(
+	ticket: &support_tickets::Model,
+	now: DateTime<FixedOffset>
+) -> bool {
+	may_act(ticket, now) || filing::offered(ticket)
+}
+
 pub(super) fn not_actionable(
 	ticket: &support_tickets::Model,
 	now: DateTime<FixedOffset>
@@ -149,7 +160,7 @@ fn startable(
 	ticket: &support_tickets::Model,
 	now: DateTime<FixedOffset>
 ) -> SupportResult<()> {
-	if !may_act(ticket, now) {
+	if !may_read(ticket, now) {
 		return Err(not_actionable(ticket, now));
 	}
 	if ticket.greeting_hold_at.is_some() {
@@ -217,7 +228,22 @@ async fn owner_changed_since(
 		> 0)
 }
 
+/// Locks the ticket for a write that isn't allowed in a filing turn.
 pub(super) async fn hold_turn(
+	db: &impl ConnectionTrait,
+	settings: &Settings,
+	ticket_id: Uuid,
+	turn_id: Uuid
+) -> SupportResult<Held> {
+	let held = hold_filing(db, settings, ticket_id, turn_id).await?;
+	if held.turn.filing {
+		return Err(filing::filing_only());
+	}
+	Ok(held)
+}
+
+/// Locks the ticket for a write that a filing turn may make too.
+pub(super) async fn hold_filing(
 	db: &impl ConnectionTrait,
 	settings: &Settings,
 	ticket_id: Uuid,
@@ -233,11 +259,15 @@ pub(super) async fn hold_turn(
 		.await?
 		.filter(|turn| live(turn, now, &settings.support_agent))
 		.ok_or_else(stale)?;
-	if !may_act(&ticket, now)
-		|| owner_changed_since(db, ticket.id, turn.started_at).await?
-		|| (ticket.assignment == Some(SupportAssignment::Agent)
-			&& triage::staff_replied_since(db, ticket.id, turn.started_at).await?)
-	{
+	let lost = if turn.filing {
+		!filing::offered(&ticket)
+	} else {
+		!may_act(&ticket, now)
+			|| owner_changed_since(db, ticket.id, turn.started_at).await?
+			|| (ticket.assignment == Some(SupportAssignment::Agent)
+				&& triage::staff_replied_since(db, ticket.id, turn.started_at).await?)
+	};
+	if lost {
 		return Err(stale());
 	}
 	Ok(Held { ticket, turn })
@@ -293,15 +323,21 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			 or with the key pool exhausted: the ticket goes to a person, or a Solved \
 			 check resolves with the player's choice. `409 handed_off` when the backend \
 			 handed the ticket to a person instead (a cap, the budget, a request for a \
-			 person, human-only work, failed turns, a screening flag or cutoff). The \
-			 backend screens the ticket's player text first: when the classifier can't \
-			 answer, no turn starts and the start answers `503 screening_unavailable`; \
-			 retry it later. The watchdog hands the ticket to a person if screening \
-			 stays down. `429 hourly_cap` while the hourly turn cap is reached, and for \
-			 Discord-only contacts past its linked-first share. `409 not_agent_owned`, \
-			 `409 paused`, `409 closed`, `409 greeting_hold` while a greeting-only \
-			 ticket waits for the player's next message, `403` when the ticket's mode \
-			 is `off`."
+			 person, human-only work, failed turns, a screening flag or cutoff). A \
+			 first plain request for a person doesn't hand off when the agent has sent \
+			 the player nothing yet: the turn starts with `asked_for_person: true` on \
+			 the ticket, and the ticket goes to a person when the turn ends without a \
+			 reply. A bug or crash ticket that went to staff before its bug was filed \
+			 starts a turn with `filing_only: true`: it can only file or link the issue \
+			 and write notes and findings, and every other write answers `409 \
+			 filing_only`. The backend screens the ticket's player text first: when the \
+			 classifier can't answer, no turn starts and the start answers `503 \
+			 screening_unavailable`; retry it later. The watchdog hands the ticket to a \
+			 person if screening stays down. `429 hourly_cap` while the hourly turn cap \
+			 is reached, and for Discord-only contacts past its linked-first share. \
+			 `409 not_agent_owned`, `409 paused`, `409 closed`, `409 greeting_hold` \
+			 while a greeting-only ticket waits for the player's next message, `403` \
+			 when the ticket's mode is `off`."
 		)
 		.tag("support-agent")
 }
@@ -332,6 +368,7 @@ async fn ticket_usage(
 		.column_as(Expr::cust("COALESCE(SUM(tokens_in), 0)::bigint"), "tokens")
 		.column_as(Expr::cust("COALESCE(SUM(log_bytes), 0)::bigint"), "bytes")
 		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
+		.filter(support_agent_turns::Column::Filing.eq(false))
 		.into_tuple()
 		.one(db)
 		.await?;
@@ -455,7 +492,7 @@ async fn uncovered_contact_texts(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	ticket: &support_tickets::Model
-) -> SupportResult<Vec<String>> {
+) -> SupportResult<Vec<(DateTime<FixedOffset>, String)>> {
 	let ticket_id = ticket.id;
 	let mut select = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket_id))
@@ -474,7 +511,7 @@ async fn uncovered_contact_texts(
 	for row in select.all(db).await? {
 		// One unreadable message must not keep the ticket from reaching a person.
 		match cipher.decrypt(&row.content) {
-			Ok(text) => texts.push(text),
+			Ok(text) => texts.push((row.created_at, text)),
 			Err(error) => {
 				tracing::warn!(%error, message_id = row.id, "couldn't read a player message");
 			}
@@ -577,16 +614,163 @@ pub(in crate::api) async fn asks_for_person(
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model
 ) -> SupportResult<Option<&'static str>> {
+	Ok(person_ask(db, cipher, agent, ticket)
+		.await?
+		.map(|ask| ask.reason))
+}
+
+struct PersonAsk {
+	reason: &'static str,
+	last_at: DateTime<FixedOffset>
+}
+
+/// The most serious reason in the player's unanswered messages, and when they
+/// last gave it.
+async fn person_ask(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> SupportResult<Option<PersonAsk>> {
 	let texts = uncovered_contact_texts(db, cipher, ticket).await?;
-	let mut reasons = texts
+	let asks: Vec<PersonAsk> = texts
 		.iter()
-		.filter_map(|text| guardrails::person_reason(text, agent));
-	let first = reasons.next();
-	Ok(if reasons.any(|reason| reason == SELF_HARM) {
-		Some(SELF_HARM)
+		.filter_map(|(at, text)| {
+			guardrails::person_reason(text, agent).map(|reason| PersonAsk {
+				reason,
+				last_at: *at
+			})
+		})
+		.collect();
+	Ok(asks.into_iter().max_by_key(|ask| {
+		let rank = match ask.reason {
+			SELF_HARM => 2,
+			HUMAN_ONLY => 1,
+			_ => 0
+		};
+		(rank, ask.last_at)
+	}))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+	/// Nothing was sent to the player yet, so the agent may answer this one.
+	First,
+	/// Part of the burst the agent's first reply already answered.
+	Answered,
+	Due
+}
+
+async fn request_turn(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<Option<support_events::Model>, DbErr> {
+	SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq(PERSON_REQUEST))
+		.order_by_desc(support_events::Column::Id)
+		.one(db)
+		.await
+}
+
+async fn first_reply_at(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<Option<DateTime<FixedOffset>>, DbErr> {
+	Ok(SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket_id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Agent))
+		.filter(messages::player_visible())
+		.order_by_asc(support_messages::Column::Id)
+		.one(db)
+		.await?
+		.map(|reply| reply.created_at))
+}
+
+async fn person_request(
+	db: &impl ConnectionTrait,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model,
+	last_at: DateTime<FixedOffset>
+) -> Result<Request, DbErr> {
+	if ticket.assignment != Some(SupportAssignment::Agent)
+		|| agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+			!= AgentMode::Send
+	{
+		return Ok(Request::Due);
+	}
+	let replied = first_reply_at(db, ticket.id).await?;
+	if request_turn(db, ticket.id).await?.is_some() {
+		return Ok(if replied.is_some_and(|at| last_at <= at) {
+			Request::Answered
+		} else {
+			Request::Due
+		});
+	}
+	let handed_before = SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket.id))
+		.filter(support_events::Column::Kind.eq("handoff"))
+		.count(db)
+		.await?
+		> 0;
+	Ok(if replied.is_none() && !handed_before {
+		Request::First
 	} else {
-		first
+		Request::Due
 	})
+}
+
+/// Why the player's messages send the ticket to a person now, and whether they
+/// are a first request the agent may answer instead.
+async fn person_stop(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> SupportResult<(Option<&'static str>, bool)> {
+	let Some(ask) = person_ask(db, cipher, agent, ticket).await? else {
+		return Ok((None, false));
+	};
+	if ask.reason != HUMAN {
+		return Ok((Some(ask.reason), false));
+	}
+	Ok(
+		match person_request(db, agent, ticket, ask.last_at).await? {
+			Request::First => (None, true),
+			Request::Answered => (None, false),
+			Request::Due => (Some(HUMAN), false)
+		}
+	)
+}
+
+/// Whether `turn_id` was given to the agent to answer the first request for a
+/// person and the player hasn't seen a reply yet.
+async fn owes_request(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	turn_id: Uuid
+) -> Result<bool, DbErr> {
+	Ok(ticket.assignment == Some(SupportAssignment::Agent)
+		&& request_turn(db, ticket.id)
+			.await?
+			.is_some_and(|event| event.data["turn_id"] == json!(turn_id))
+		&& first_reply_at(db, ticket.id).await?.is_none())
+}
+
+/// Whether the turn running on the ticket still owes that answer.
+pub(super) async fn answers_request(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<bool, DbErr> {
+	let running = SupportAgentTurns::find()
+		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
+		.filter(support_agent_turns::Column::EndedAt.is_null())
+		.one(db)
+		.await?;
+	match running {
+		Some(turn) => owes_request(db, ticket, turn.id).await,
+		None => Ok(false)
+	}
 }
 
 pub(super) async fn over_caps(
@@ -629,6 +813,7 @@ pub(super) async fn over_caps(
 			support_agent_turns::Relation::SupportTickets.def()
 		)
 		.filter(support_tickets::Column::ContactId.eq(ticket.contact_id))
+		.filter(support_agent_turns::Column::Filing.eq(false))
 		.filter(
 			support_agent_turns::Column::StartedAt
 				.gt((now - TimeDelta::days(1)).fixed_offset())
@@ -687,11 +872,11 @@ pub(super) async fn staff_whispered(
 
 async fn stop_for(
 	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	contact: &support_contacts::Model,
 	pick: &Pick,
+	person: Option<&'static str>,
 	now: DateTime<Utc>
 ) -> SupportResult<Option<Stop>> {
 	if contact
@@ -708,7 +893,7 @@ async fn stop_for(
 	if checking_only {
 		return Ok(None);
 	}
-	if let Some(reason) = asks_for_person(db, cipher, agent, ticket).await? {
+	if let Some(reason) = person {
 		return Ok(Some(Stop::HandOff(reason)));
 	}
 	if guardrails::human_only_category(ticket.category.as_deref(), agent) {
@@ -1013,7 +1198,7 @@ async fn mark_data_loss(
 	let seen = uncovered_contact_texts(db, cipher, &ticket)
 		.await?
 		.iter()
-		.any(|text| guardrails::data_loss(text, agent));
+		.any(|(_, text)| guardrails::data_loss(text, agent));
 	if !seen {
 		return Ok(ticket);
 	}
@@ -1141,9 +1326,13 @@ pub(super) async fn start(
 	let contact = contacts::by_id(&txn, ticket.contact_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
+	let filing = filing::offered(&ticket);
+	let mut ticket = ticket;
 	let mut expired = false;
 	if let Some(open) = open {
-		if live(&open, now.fixed_offset(), agent) {
+		// A filing turn that lost the ticket must not keep the player waiting.
+		let moot = open.filing && !filing;
+		if live(&open, now.fixed_offset(), agent) && !moot {
 			return Err(SupportError::conflict(
 				"turn_running",
 				"Another turn holds this ticket"
@@ -1158,21 +1347,44 @@ pub(super) async fn start(
 		active.ended_at = Set(Some(now.fixed_offset()));
 		active.outcome = Set(Some(SupportTurnOutcome::Error));
 		active.failed = Set(true);
-		active.update(&txn).await?;
+		let ended = active.update(&txn).await?;
+		if ended.filing {
+			ticket = filing::turn_ended(&txn, ticket, &ended).await?;
+		}
 		expired = true;
 	}
-	let hourly = pacing::turns_last_hour(&txn, now).await?;
+	if filing {
+		let cut_off = contact
+			.agent_cutoff_until
+			.is_some_and(|until| until > now.fixed_offset());
+		if cut_off || filing::has_issue(&txn, ticket.id).await? {
+			ticket = filing::cancel(&txn, ticket).await?;
+		}
+		if !filing::offered(&ticket) {
+			txn.commit().await?;
+			return Err(not_actionable(&ticket, now.fixed_offset()));
+		}
+	}
+	let mut hourly = pacing::turns_last_hour(&txn, now).await?;
+	if filing {
+		hourly += filing::turns_last_hour(&txn, now).await?;
+	}
 	let cap = u64::from(agent.caps.turns_per_hour);
 	if hourly >= cap
-		|| (contact.user_id.is_none() && hourly >= agent.caps.linked_first_turns())
+		|| ((filing || contact.user_id.is_none())
+			&& hourly >= agent.caps.linked_first_turns())
 	{
 		txn.commit().await?;
 		return Err(hourly_refused());
 	}
 	let pick = pacing::pick(&txn, agent, Some(&ticket), now).await?;
-	let mut stop = stop_for(&txn, cipher, agent, &ticket, &contact, &pick, now).await?;
-	if stop.is_none() && expired && failed_twice(&txn, &ticket).await? {
+	let (person, first_request) = person_stop(&txn, cipher, agent, &ticket).await?;
+	let mut stop = stop_for(&txn, agent, &ticket, &contact, &pick, person, now).await?;
+	if stop.is_none() && !filing && expired && failed_twice(&txn, &ticket).await? {
 		stop = Some(Stop::HandOff("agent_error"));
+	}
+	if stop.is_none() && first_request && caught_up.pending > 0 {
+		stop = Some(Stop::HandOff(HUMAN));
 	}
 	if let Some(stop) = stop {
 		let stopped = apply_stop(&txn, cipher, agent, ticket, &contact, stop).await?;
@@ -1212,7 +1424,8 @@ pub(super) async fn start(
 		ticket.assignment == Some(SupportAssignment::Agent)
 	)
 	.await?;
-	if let Some(ready) = waiting.ready_at(agent)
+	if !filing
+		&& let Some(ready) = waiting.ready_at(agent)
 		&& ready > now.fixed_offset()
 	{
 		txn.commit().await?;
@@ -1226,12 +1439,14 @@ pub(super) async fn start(
 		));
 	}
 	let ticket = mark_data_loss(&txn, cipher, agent, ticket).await?;
-	if held::rewriting(&txn, ticket.id).await? != Some(true) {
-		held::drop_held(&txn, ticket.id, "new_turn").await?;
+	if !filing {
+		if held::rewriting(&txn, ticket.id).await? != Some(true) {
+			held::drop_held(&txn, ticket.id, "new_turn").await?;
+		}
+		held::supersede_drafts(&txn, ticket.id).await?;
 	}
-	held::supersede_drafts(&txn, ticket.id).await?;
 	let (used_tokens, used_bytes) =
-		if staff_whispered(&txn, &ticket, now.fixed_offset()).await? {
+		if filing || staff_whispered(&txn, &ticket, now.fixed_offset()).await? {
 			(0, 0)
 		} else {
 			ticket_usage(&txn, ticket.id).await?
@@ -1259,11 +1474,26 @@ pub(super) async fn start(
 		screening_error: Set(false),
 		canary_id: Set(assigned.canary_id),
 		main_model: Set(None),
-		skip_breaker: Set(false)
+		skip_breaker: Set(false),
+		filing: Set(filing)
 	})
 	.exec_without_returning(&txn)
 	.await?;
-	let route = discord::route(&txn, &ticket, &contact).await?;
+	if first_request {
+		events::write(
+			&txn,
+			ticket.id,
+			None,
+			PERSON_REQUEST,
+			json!({ "turn_id": turn_id })
+		)
+		.await?;
+	}
+	let route = if filing {
+		None
+	} else {
+		discord::route(&txn, &ticket, &contact).await?
+	};
 	txn.commit().await?;
 	if expired {
 		fanout::check_breaker(&state).await;
@@ -1274,7 +1504,7 @@ pub(super) async fn start(
 			.stream()
 			.typing(&route.discord_user_id);
 	}
-	if let Some(user_id) = contact.user_id {
+	if let Some(user_id) = contact.user_id.filter(|_| !filing) {
 		match User::find_by_id(user_id).one(&state.database).await {
 			Ok(Some(user)) => {
 				realtime::to_player(&state, user.minecraft_uuid, || {
@@ -1335,28 +1565,29 @@ pub(super) fn end_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Releases the ticket's turn lock and records the outcome, the highest model \
 			 tier the turn used, `main_model` (the model that actually ran the turn, \
-			 optional) and the prompt version. A canary turn counts toward the \
-			 canary's numbers only when `main_model` matches the canary's model, or \
-			 when it's left out. `ack` marks the messages the \
-			 turn covered as handled, and moves a ticket those messages took from \
-			 `pending` to `open` back to `pending`. A turn that covered the player's answer to a \
-			 Solved check ends the check (`solve_check` clears) unless its outcome is \
-			 `error`. An `error` outcome, or a turn longer than the lock, counts as a \
-			 failed turn and is saved as `error`: the second failed turn in a row on a \
-			 ticket hands it to a person with reason `agent_error`, and \
-			 `support_agent.error_trip` failed \
-			 turns in a row across all tickets turn the agent off. It turns back on by \
-			 itself after 15 minutes, then 1 hour, then 4 hours if it trips again \
-			 within a day, and takes back the tickets it lost. Set \
-			 `screening_error` when the turn failed because screening couldn't answer: \
-			 it still counts for the ticket but not toward the circuit breaker. Set \
-			 `skip_breaker` when the turn failed for a reason outside the agent, such \
-			 as a backend tool that answered too slowly: it also counts for the ticket \
-			 but not toward the circuit breaker. \
-			 `detail` is an optional plain reason for a failed turn, such as a model \
-			 refusal; it's kept as a `turn_error` event and becomes the handoff's \
-			 `detail` when the failure hands the ticket off. `409 turn_stale` when \
-			 the turn already ended."
+			 optional) and the prompt version. A canary turn counts toward the canary's \
+			 numbers only when `main_model` matches the canary's model, or when it's \
+			 left out. `ack` marks the messages the turn covered as handled, and moves \
+			 a ticket those messages took from `pending` to `open` back to `pending`. A \
+			 turn that covered the player's answer to a Solved check ends the check \
+			 (`solve_check` clears) unless its outcome is `error`. An `error` outcome, \
+			 or a turn longer than the lock, counts as a failed turn and is saved as \
+			 `error`: the second failed turn in a row on a ticket hands it to a person \
+			 with reason `agent_error`, and `support_agent.error_trip` failed turns in \
+			 a row across all tickets turn the agent off. It turns back on by itself \
+			 after 15 minutes, then 1 hour, then 4 hours if it trips again within a \
+			 day, and takes back the tickets it lost. Set `screening_error` when the \
+			 turn failed because screening couldn't answer: it still counts for the \
+			 ticket but not toward the circuit breaker. Set `skip_breaker` when the \
+			 turn failed for a reason outside the agent, such as a backend tool that \
+			 answered too slowly: it also counts for the ticket but not toward the \
+			 circuit breaker. `detail` is an optional plain reason for a failed turn, \
+			 such as a model refusal; it's kept as a `turn_error` event and becomes the \
+			 handoff's `detail` when the failure hands the ticket off. A turn that ends \
+			 without answering the player's first request for a person hands the ticket \
+			 to one with reason `human`. A failed filing turn is offered again up to 2 \
+			 times and counts toward neither limit. `409 turn_stale` when the turn \
+			 already ended."
 		)
 		.tag("support-agent")
 }
@@ -1468,7 +1699,36 @@ pub(super) async fn end(
 		let added = requests::unannounced(&txn, &ended).await?;
 		ticket_requests::tell_discord(&state, &txn, &ticket, &contact, &added).await?;
 	}
+	if ended.filing {
+		filing::turn_ended(&txn, ticket, &ended).await?;
+		txn.commit().await?;
+		if let Err(error) = close_out(&state, &ended).await {
+			tracing::warn!(%error, "couldn't tell staff a filing turn ended");
+		}
+		return Ok(StatusCode::NO_CONTENT);
+	}
+	// In the same transaction as the turn's end, which marks the request as
+	// covered.
+	let unanswered = if ticket.status != SupportTicketStatus::Closed
+		&& owes_request(&txn, &ticket, ended.id).await?
+	{
+		Some(
+			hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {
+				reason: HUMAN,
+				note: None,
+				run_id: None,
+				turn_id: Some(ended.id),
+				extra: json!({ "by": "backend" })
+			})
+			.await?
+		)
+	} else {
+		None
+	};
 	txn.commit().await?;
+	if let Some(outcome) = &unanswered {
+		handoff::after(&state, outcome).await;
+	}
 	if let Err(error) = close_out(&state, &ended).await {
 		tracing::warn!(%error, "couldn't tell Discord a turn ended");
 	}
@@ -1562,7 +1822,7 @@ pub(super) async fn end(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{Database, DatabaseConnection};
 	use tokio::sync::OnceCell;
@@ -1571,7 +1831,8 @@ mod tests {
 	use crate::api::{permissions::perm, support::messages::NewMessage};
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
-	async fn scratch_ticket() -> Option<(DatabaseConnection, support_tickets::Model)> {
+	pub(in crate::api::support::agent) async fn scratch_ticket()
+	-> Option<(DatabaseConnection, support_tickets::Model)> {
 		let url = std::env::var("SUPPORT_TEST_DATABASE_URL").ok()?;
 		static MIGRATED: OnceCell<()> = OnceCell::const_new();
 		let db = Database::connect(url).await.expect("test step");
@@ -1638,17 +1899,230 @@ mod tests {
 		}
 	}
 
+	pub(in crate::api::support::agent) fn test_cipher() -> MessageCipher {
+		MessageCipher::from_config("a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "a")
+			.expect("test step")
+			.expect("test step")
+	}
+
+	fn sending() -> SupportAgentSettings {
+		SupportAgentSettings {
+			mode: AgentMode::Send,
+			..Default::default()
+		}
+	}
+
+	async fn say(
+		db: &DatabaseConnection,
+		ticket: &support_tickets::Model,
+		author_kind: SupportAuthorKind,
+		content: &str
+	) {
+		messages::insert(db, &test_cipher(), NewMessage {
+			ticket_id: ticket.id,
+			author_kind: Some(author_kind),
+			content,
+			..Default::default()
+		})
+		.await
+		.expect("test step");
+	}
+
+	pub(in crate::api::support::agent) async fn begin_turn(
+		db: &DatabaseConnection,
+		ticket: &support_tickets::Model,
+		filing: bool
+	) -> support_agent_turns::Model {
+		let id = Uuid::now_v7();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_agent_turns (id, ticket_id, run_id, started_at, \
+			 filing) VALUES ('{id}', '{}', '{id}', clock_timestamp(), {filing})",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		SupportAgentTurns::find_by_id(id)
+			.one(db)
+			.await
+			.expect("test step")
+			.expect("test step")
+	}
+
+	pub(in crate::api::support::agent) async fn finish_turn(
+		db: &DatabaseConnection,
+		turn: &support_agent_turns::Model,
+		failed: bool
+	) -> support_agent_turns::Model {
+		let mut active: support_agent_turns::ActiveModel = turn.clone().into();
+		active.ended_at = Set(Some(Utc::now().fixed_offset()));
+		active.outcome = Set(Some(
+			if failed {
+				SupportTurnOutcome::Error
+			} else {
+				SupportTurnOutcome::Replied
+			}
+		));
+		active.failed = Set(failed);
+		active.update(db).await.expect("test step")
+	}
+
+	async fn grant(
+		db: &DatabaseConnection,
+		ticket: &support_tickets::Model
+	) -> support_agent_turns::Model {
+		let turn = begin_turn(db, ticket, false).await;
+		events::write(
+			db,
+			ticket.id,
+			None,
+			PERSON_REQUEST,
+			json!({ "turn_id": turn.id })
+		)
+		.await
+		.expect("test step");
+		turn
+	}
+
+	#[tokio::test]
+	async fn the_first_request_for_a_person_gets_one_answer() {
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let (cipher, agent) = (test_cipher(), sending());
+		let stop = async || {
+			person_stop(&db, &cipher, &agent, &ticket)
+				.await
+				.expect("test step")
+		};
+		let player = SupportAuthorKind::Contact;
+		assert_eq!(stop().await, (None, false));
+		say(&db, &ticket, player, "my game crashes when I join").await;
+		say(&db, &ticket, player, "human").await;
+		say(&db, &ticket, player, "human").await;
+		assert_eq!(stop().await, (None, true));
+
+		let turn = grant(&db, &ticket).await;
+		assert!(answers_request(&db, &ticket).await.expect("test step"));
+		assert_eq!(stop().await, (Some(HUMAN), false));
+		say(&db, &ticket, player, "human please").await;
+		say(
+			&db,
+			&ticket,
+			SupportAuthorKind::Agent,
+			"Which mods do you use?"
+		)
+		.await;
+		assert!(!answers_request(&db, &ticket).await.expect("test step"));
+		assert!(
+			!owes_request(&db, &ticket, turn.id)
+				.await
+				.expect("test step")
+		);
+		finish_turn(&db, &turn, false).await;
+		assert_eq!(stop().await, (None, false));
+
+		say(&db, &ticket, player, "human").await;
+		assert_eq!(stop().await, (Some(HUMAN), false));
+	}
+
+	#[tokio::test]
+	async fn an_unanswered_request_for_a_person_is_never_lost() {
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let (cipher, agent) = (test_cipher(), sending());
+		say(&db, &ticket, SupportAuthorKind::Contact, "human").await;
+		let turn = grant(&db, &ticket).await;
+		for failed in [true, false] {
+			finish_turn(&db, &turn, failed).await;
+			assert!(
+				owes_request(&db, &ticket, turn.id)
+					.await
+					.expect("test step")
+			);
+		}
+		finish_turn(&db, &turn, true).await;
+		let next = begin_turn(&db, &ticket, false).await;
+		assert!(
+			!owes_request(&db, &ticket, next.id)
+				.await
+				.expect("test step")
+		);
+		let stop = person_stop(&db, &cipher, &agent, &ticket)
+			.await
+			.expect("test step");
+		assert_eq!(stop, (Some(HUMAN), false));
+
+		messages::insert(&db, &cipher, NewMessage {
+			ticket_id: ticket.id,
+			author_kind: Some(SupportAuthorKind::Agent),
+			content: "asked for a person",
+			internal: true,
+			..Default::default()
+		})
+		.await
+		.expect("test step");
+		assert!(
+			owes_request(&db, &ticket, turn.id)
+				.await
+				.expect("test step")
+		);
+	}
+
+	#[tokio::test]
+	async fn a_safety_reason_next_to_a_first_request_hands_off_at_once() {
+		let (cipher, agent) = (test_cipher(), sending());
+		let crisis = agent.self_harm_keywords[0].clone();
+		for (texts, expected) in [
+			(["human", crisis.as_str()], SELF_HARM),
+			([crisis.as_str(), "human"], SELF_HARM),
+			(["human", "I want a refund"], HUMAN_ONLY),
+			(["I want a refund", "human"], HUMAN_ONLY)
+		] {
+			let Some((db, ticket)) = scratch_ticket().await else {
+				return;
+			};
+			for text in texts {
+				say(&db, &ticket, SupportAuthorKind::Contact, text).await;
+			}
+			let stop = person_stop(&db, &cipher, &agent, &ticket)
+				.await
+				.expect("test step");
+			assert_eq!(stop, (Some(expected), false), "{texts:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn only_a_live_first_contact_gets_the_answer() {
+		for name in ["replied", "handed before", "draft mode"] {
+			let Some((db, ticket)) = scratch_ticket().await else {
+				return;
+			};
+			let mut agent = sending();
+			match name {
+				"replied" =>
+					say(&db, &ticket, SupportAuthorKind::Agent, "Which version?").await,
+				"handed before" => {
+					events::write(&db, ticket.id, None, "handoff", json!({}))
+						.await
+						.expect("test step");
+				}
+				_ => agent.mode = AgentMode::Draft
+			}
+			say(&db, &ticket, SupportAuthorKind::Contact, "human").await;
+			let stop = person_stop(&db, &test_cipher(), &agent, &ticket)
+				.await
+				.expect("test step");
+			assert_eq!(stop, (Some(HUMAN), false), "{name}");
+		}
+	}
+
 	#[tokio::test]
 	async fn a_helper_reply_answers_for_the_agent() {
 		let Some((db, ticket)) = scratch_ticket().await else {
 			return;
 		};
-		let cipher = MessageCipher::from_config(
-			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-			"a"
-		)
-		.expect("test step")
-		.expect("test step");
+		let cipher = test_cipher();
 		let say = async |author_kind: SupportAuthorKind, to_agent: bool| {
 			messages::insert(&db, &cipher, NewMessage {
 				ticket_id: ticket.id,

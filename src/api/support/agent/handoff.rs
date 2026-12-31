@@ -25,19 +25,23 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			agent::turns::{asks_for_person, raise_priority},
+			agent::{
+				filing,
+				turns::{asks_for_person, raise_priority}
+			},
 			alerts,
 			cards::Card,
 			contacts,
 			discord,
 			events,
-			guardrails::{self, SELF_HARM},
+			guardrails::{self, HUMAN, SELF_HARM},
 			held,
 			localized,
 			messages::{self, NewMessage},
 			ownership::{self, Owner},
 			persona,
 			player::{announce_messages, announce_ticket},
+			screening::SCREENED,
 			settings::SupportAgentSettings,
 			tickets,
 			wait
@@ -120,6 +124,9 @@ pub(in crate::api) async fn hand_off(
 	}
 	let agent_owned = ticket.assignment == Some(SupportAssignment::Agent);
 	if !agent_owned && ticket.info_gathering_since.is_none() {
+		if ticket.filing_since.is_some() && handoff.reason == SCREENED {
+			return Ok(Outcome::Skipped(filing::cancel(db, ticket).await?));
+		}
 		return Ok(Outcome::Skipped(ticket));
 	}
 	if !guardrails::safety_reason(handoff.reason)
@@ -232,11 +239,19 @@ pub(in crate::api) async fn hand_off(
 	if let (Value::Object(data), Value::Object(extra)) = (&mut data, handoff.extra) {
 		data.extend(extra);
 	}
+	let files = filing::due(db, &ticket, handoff.reason).await?;
+	data[filing::OFFERED] = files.into();
 	let ticket =
 		ownership::set_owner(db, ticket, Owner::UpForGrabs, None, "handoff", data)
 			.await?;
+	let ticket = if files {
+		filing::offer(db, ticket).await?
+	} else {
+		ticket
+	};
 	let ticket = if ticket.status == SupportTicketStatus::Pending
-		|| (safety && ticket.status == SupportTicketStatus::Resolved)
+		|| ((safety || handoff.reason == HUMAN)
+			&& ticket.status == SupportTicketStatus::Resolved)
 	{
 		tickets::reopen(db, ticket, None, "handoff", None)
 			.await?
@@ -300,6 +315,7 @@ pub(in crate::api) async fn after(state: &ApiState, outcome: &Outcome) {
 			if let Some(alert) = alert {
 				alerts::announce(runtime, alert);
 			}
+			runtime.agent_events().file_bug(ticket);
 		}
 		Outcome::Stopped(ticket) => runtime.staff_events().ticket_updated(ticket),
 		Outcome::Skipped(_) => {}

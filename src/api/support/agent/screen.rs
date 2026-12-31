@@ -18,7 +18,7 @@ use crate::api::{
 			AgentCaller,
 			AgentTicketPath,
 			require_on,
-			turns::{may_act, not_actionable}
+			turns::{may_read, not_actionable}
 		},
 		screening::{self, Item, Mode, Probe, filter::without_hidden},
 		tickets
@@ -79,7 +79,7 @@ pub(super) async fn screen(
 		.ok_or(SupportError::NotFound)?;
 	require_on(&settings, &ticket)?;
 	let now = Utc::now().fixed_offset();
-	if !may_act(&ticket, now) {
+	if !may_read(&ticket, now) {
 		return Err(not_actionable(&ticket, now));
 	}
 	let item = Item::digest(body.attachment_id, &text);

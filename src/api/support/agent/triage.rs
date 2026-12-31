@@ -182,6 +182,7 @@ pub(in crate::api) async fn covered_since(
 		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
 		.filter(support_agent_turns::Column::EndedAt.is_not_null())
 		.filter(Expr::cust("outcome IS DISTINCT FROM 'error'"))
+		.filter(support_agent_turns::Column::Filing.eq(false))
 		.into_tuple()
 		.one(db)
 		.await?;

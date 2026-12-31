@@ -47,10 +47,11 @@ use crate::api::{
 			AgentCaller,
 			AgentTicketPath,
 			drafts::{self, Act, draft_mode},
+			filing,
 			require_category,
 			require_on,
 			tracked,
-			turns::hold_turn
+			turns::{Held, hold_filing}
 		},
 		alerts,
 		count_comment,
@@ -250,8 +251,9 @@ fn pull_hits(repo: &str, found: Vec<FoundIssue>) -> Vec<PullHit> {
 		.collect()
 }
 
-fn agent_owned(ticket: &support_tickets::Model) -> SupportResult<()> {
-	if ticket.assignment == Some(SupportAssignment::Agent) {
+fn may_file(held: &Held) -> SupportResult<()> {
+	let ticket = &held.ticket;
+	if held.turn.filing || ticket.assignment == Some(SupportAssignment::Agent) {
 		return Ok(());
 	}
 	Err(if ticket.info_gathering_since.is_some() {
@@ -336,17 +338,20 @@ async fn issue_event(
 async fn effects(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
-	issue: &support_issues::Model
+	issue: &support_issues::Model,
+	filing: bool
 ) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
 	if issue.gone_at.is_some() {
 		return Ok((ticket, Vec::new()));
 	}
 	match issue.state {
+		SupportIssueState::Draft if filing => Ok((ticket, Vec::new())),
 		SupportIssueState::Draft =>
 			Ok((issue_sync::hold(db, ticket, None).await?, Vec::new())),
 		SupportIssueState::ClosedCompleted => {
 			let fire = issue_sync::linked_watches(db, issue, &ticket, None).await?;
-			Ok((ticket, fire))
+			// A filing turn must not message the player, and firing would.
+			Ok((ticket, if filing { Vec::new() } else { fire }))
 		}
 		_ => Ok((ticket, Vec::new()))
 	}
@@ -400,7 +405,7 @@ pub(super) async fn queued(
 		return Ok((ticket, Vec::new()));
 	}
 	match SupportIssues::find_by_id(issue_id).one(db).await? {
-		Some(issue) => effects(db, ticket, &issue).await,
+		Some(issue) => effects(db, ticket, &issue, false).await,
 		None => Ok((ticket, Vec::new()))
 	}
 }
@@ -549,21 +554,23 @@ pub(super) fn file_doc(op: TransformOperation) -> TransformOperation {
 			 every field for personal data first (`422 personal_data` names the field). \
 			 The ticket doesn't resolve on its own: resolve it as `bug_filed` once the \
 			 issue is filed, which holds it until the fix ships. The issue is saved as \
-			 a draft instead when the ticket or \
-			 the issue's project is in shadow or draft mode (`draft_reason: mode`), or \
-			 when the agent already filed `support.issues.daily_cap` issues in the repo \
-			 today (`draft_reason: cap`); the ticket then goes `on_hold`, in shadow and \
-			 draft only once staff send the turn's draft (`drafted`). When GitHub \
-			 refuses, is down or the app isn't set up, the issue is saved as a draft \
-			 (`draft_reason: github_error`), the ticket goes `on_hold`, and the route \
-			 answers `502 github_unavailable` with the draft's `issue_id`. `409 \
-			 issue_filing` while another filing for the ticket runs, `409 reply_first` \
-			 in shadow and draft until the turn has a reply, `409 turn_stale`, `409 \
-			 gathering_only`, `409 not_agent_owned`, `409 category_first` as for a \
-			 reply, `403` when the agent is off for the repo's bug issues. `key` \
-			 attaches the issue to that tracked issue (`support_agent_issues`), \
-			 creating it `open` when new, which a resolved or closed ticket refuses \
-			 (`409 resolved`)."
+			 a draft instead when the ticket or the issue's project is in shadow or \
+			 draft mode (`draft_reason: mode`), or when the agent already filed \
+			 `support.issues.daily_cap` issues in the repo today (`draft_reason: cap`); \
+			 the ticket then goes `on_hold`, in shadow and draft only once staff send \
+			 the turn's draft (`drafted`). When GitHub refuses, is down or the app \
+			 isn't set up, the issue is saved as a draft (`draft_reason: \
+			 github_error`), the ticket goes `on_hold`, and the route answers `502 \
+			 github_unavailable` with the draft's `issue_id`. `409 issue_filing` while \
+			 another filing for the ticket runs, `409 reply_first` in shadow and draft \
+			 until the turn has a reply, `409 turn_stale`, `409 gathering_only`, `409 \
+			 not_agent_owned`, `409 category_first` as for a reply, `403` when the \
+			 agent is off for the repo's bug issues. `key` attaches the issue to that \
+			 tracked issue (`support_agent_issues`), creating it `open` when new, which \
+			 a resolved or closed ticket refuses (`409 resolved`). In a filing turn \
+			 (`filing_only` on the ticket) staff keep the ticket and its status, `key` \
+			 is ignored, no reply is needed first, and `409 already_filed` when the \
+			 ticket already has an issue."
 		)
 		.tag("support-agent")
 }
@@ -588,12 +595,24 @@ pub(super) async fn file(
 	let github = state.support_runtime.github();
 
 	let txn = state.database.begin().await?;
-	let held = hold_turn(&txn, &settings, path.id, body.turn_id).await?;
+	let held = hold_filing(&txn, &settings, path.id, body.turn_id).await?;
+	may_file(&held)?;
+	let filing = held.turn.filing;
 	let ticket = held.ticket;
-	agent_owned(&ticket)?;
 	let mode = require_on(&settings, &ticket)?;
 	require_category(&settings, &ticket, mode)?;
-	let act = drafts::act(&txn, mode, &held.turn).await?;
+	let act = if filing {
+		Act::Now
+	} else {
+		drafts::act(&txn, mode, &held.turn).await?
+	};
+	if filing && filing::has_issue(&txn, ticket.id).await? {
+		return Err(SupportError::conflict(
+			"already_filed",
+			"This ticket already has an issue"
+		)
+		.into());
+	}
 	if filing_in_progress(&txn, ticket.id).await? {
 		return Err(SupportError::conflict(
 			"issue_filing",
@@ -608,7 +627,7 @@ pub(super) async fn file(
 		)
 		.into());
 	}
-	let draft_reason = if matches!(act, Act::Draft(_)) || draft_mode(project_mode) {
+	let draft_reason = if draft_mode(mode) || draft_mode(project_mode) {
 		Some(MODE_REASON)
 	} else if filed_today(&txn, &repo).await?
 		>= u64::from(settings.support.issues.daily_cap)
@@ -633,8 +652,9 @@ pub(super) async fn file(
 	link_row(&txn, ticket.id, &issue, caller.run_id).await?;
 	let before = ticket.clone();
 	let ticket = match &key {
-		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
-		None => ticket
+		Some(key) if !filing =>
+			tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		_ => ticket
 	};
 
 	if let Some(reason) = draft_reason {
@@ -649,6 +669,7 @@ pub(super) async fn file(
 				.await?;
 				(ticket, true)
 			}
+			Act::Now if filing => (ticket, false),
 			Act::Now => (issue_sync::hold(&txn, ticket, None).await?, false)
 		};
 		txn.commit().await?;
@@ -731,7 +752,11 @@ pub(super) async fn file(
 				tickets.into_iter().find(|linked| linked.id == ticket.id)
 			{
 				issue_event(&txn, ticket.id, "draft", &issue, caller.run_id).await?;
-				let ticket = issue_sync::hold(&txn, before.clone(), None).await?;
+				let ticket = if filing {
+					before.clone()
+				} else {
+					issue_sync::hold(&txn, before.clone(), None).await?
+				};
 				held = Some((before, ticket));
 			}
 			txn.commit().await?;
@@ -756,15 +781,16 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 fixed version set, the ticket gets a release watch. In shadow and draft \
 			 modes those wait with the turn's draft (`drafted`, `409 reply_first` until \
 			 the turn has one). `409 category_first` as for a reply. The ticket doesn't \
-			 resolve on its own: resolve it as `bug_filed` when the issue is open, which \
-			 holds it until the fix ships. \
-			 `workaround` is the issue's staff-approved workaround for the bug-filed \
-			 reply, or null. Five tickets linked to one issue within 24 hours raise an \
-			 incident candidate. `key` attaches the issue to that tracked issue \
-			 (`support_agent_issues`), creating it `open` when new, which a resolved or \
-			 closed ticket refuses (`409 resolved`). `409 issue_gone` when the issue is \
-			 gone from GitHub, `409 turn_stale`, `409 gathering_only`, `409 \
-			 not_agent_owned`."
+			 resolve on its own: resolve it as `bug_filed` when the issue is open, \
+			 which holds it until the fix ships. `workaround` is the issue's \
+			 staff-approved workaround for the bug-filed reply, or null. Five tickets \
+			 linked to one issue within 24 hours raise an incident candidate. `key` \
+			 attaches the issue to that tracked issue (`support_agent_issues`), \
+			 creating it `open` when new, which a resolved or closed ticket refuses \
+			 (`409 resolved`). `409 issue_gone` when the issue is gone from GitHub, \
+			 `409 turn_stale`, `409 gathering_only`, `409 not_agent_owned`. In a filing \
+			 turn (`filing_only` on the ticket) staff keep the ticket and its status, \
+			 `key` is ignored, no reply is needed first and the player isn't messaged."
 		)
 		.tag("support-agent")
 }
@@ -810,12 +836,17 @@ pub(super) async fn link(
 	};
 
 	let txn = state.database.begin().await?;
-	let held = hold_turn(&txn, &settings, path.id, body.turn_id).await?;
+	let held = hold_filing(&txn, &settings, path.id, body.turn_id).await?;
+	may_file(&held)?;
+	let filing = held.turn.filing;
 	let ticket = held.ticket;
-	agent_owned(&ticket)?;
 	let mode = require_on(&settings, &ticket)?;
 	require_category(&settings, &ticket, mode)?;
-	let act = drafts::act(&txn, mode, &held.turn).await?;
+	let act = if filing {
+		Act::Now
+	} else {
+		drafts::act(&txn, mode, &held.turn).await?
+	};
 	let issue = SupportIssues::find_by_id(issue_id)
 		.lock_exclusive()
 		.one(&txn)
@@ -827,8 +858,9 @@ pub(super) async fn link(
 	let linked = link_row(&txn, ticket.id, &issue, caller.run_id).await?;
 	let before = ticket.clone();
 	let ticket = match &key {
-		Some(key) => tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
-		None => ticket
+		Some(key) if !filing =>
+			tracked::attach(&txn, ticket, key, issue.id).await?.ticket,
+		_ => ticket
 	};
 	let reported = issue_sync::after_fix(&txn, &issue, &ticket, !linked, None).await?;
 	if !linked {
@@ -847,7 +879,7 @@ pub(super) async fn link(
 			}
 			Act::Draft(_) => (ticket, false),
 			Act::Now => {
-				let (ticket, added) = effects(&txn, ticket, &issue).await?;
+				let (ticket, added) = effects(&txn, ticket, &issue, filing).await?;
 				fire = added;
 				(ticket, false)
 			}
@@ -872,7 +904,7 @@ pub(super) async fn link(
 			(ticket, true)
 		}
 		Act::Now => {
-			let (ticket, added) = effects(&txn, ticket, &issue).await?;
+			let (ticket, added) = effects(&txn, ticket, &issue, filing).await?;
 			fire = added;
 			(ticket, false)
 		}

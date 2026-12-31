@@ -58,6 +58,7 @@ pub struct Model {
 	#[sea_orm(column_type = "JsonBinary", nullable)]
 	pub solve_check: Option<Json>,
 	pub info_gathering_since: Option<DateTimeWithTimeZone>,
+	pub filing_since: Option<DateTimeWithTimeZone>,
 	#[sea_orm(column_type = "Text", nullable)]
 	pub idempotency_key: Option<String>,
 	pub pending_since: Option<DateTimeWithTimeZone>,

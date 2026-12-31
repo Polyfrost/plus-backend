@@ -22,10 +22,8 @@ const EN: Text = Text {
 	      screenshot of your mods list.",
 	draft: "Replies may be drafted with AI and are checked by our team before they're \
 	        sent.",
-	hand_back: "{persona}, our AI assistant, is picking this back up. Reply \"human\" \
-	            any time.",
-	answering: "{persona}, our AI assistant, is answering here. Reply \"human\" any \
-	            time to reach the team.",
+	hand_back: "{persona}, our AI assistant, is picking this back up.",
+	answering: "{persona}, our AI assistant, is answering here.",
 	handoff_agent: "I've passed this to the team. A person will reply here.",
 	handoff_system: "Passed to the team. A person will reply here.",
 	crisis: "If you or someone else is in danger right now, call your local emergency \
@@ -43,10 +41,8 @@ const DE: Text = Text {
 	      `latest.log` und einen Screenshot deiner Modliste an.",
 	draft: "Antworten können mit KI entworfen werden und werden vor dem Senden von \
 	        unserem Team geprüft.",
-	hand_back: "{persona}, unser KI-Assistent, übernimmt hier wieder. Schreib jederzeit \
-	            \"Mensch\".",
-	answering: "{persona}, unser KI-Assistent, antwortet hier. Schreib jederzeit \
-	            \"Mensch\", um das Team zu erreichen.",
+	hand_back: "{persona}, unser KI-Assistent, übernimmt hier wieder.",
+	answering: "{persona}, unser KI-Assistent, antwortet hier.",
 	handoff_agent: "Ich habe das an das Team weitergegeben. Ein Mensch antwortet dir \
 	                hier.",
 	handoff_system: "An das Team weitergegeben. Ein Mensch antwortet dir hier.",
@@ -65,10 +61,8 @@ const ES: Text = Text {
 	      `latest.log` y una captura de tu lista de mods.",
 	draft: "Las respuestas pueden redactarse con IA y nuestro equipo las revisa antes \
 	        de enviarlas.",
-	hand_back: "{persona}, nuestro asistente de IA, retoma esta conversación. Escribe \
-	            \"humano\" cuando quieras.",
-	answering: "{persona}, nuestro asistente de IA, te responde aquí. Escribe \
-	            \"humano\" cuando quieras para hablar con el equipo.",
+	hand_back: "{persona}, nuestro asistente de IA, retoma esta conversación.",
+	answering: "{persona}, nuestro asistente de IA, te responde aquí.",
 	handoff_agent: "Le he pasado esto al equipo. Una persona te responderá aquí.",
 	handoff_system: "Pasado al equipo. Una persona te responderá aquí.",
 	crisis: "Si tú u otra persona está en peligro ahora mismo, llama al número de \
@@ -86,10 +80,8 @@ const FR: Text = Text {
 	      `latest.log` et une capture d'écran de ta liste de mods.",
 	draft: "Les réponses peuvent être rédigées avec l'IA et sont vérifiées par notre \
 	        équipe avant l'envoi.",
-	hand_back: "{persona}, notre assistant IA, reprend la conversation. Écris \
-	            \"humain\" à tout moment.",
-	answering: "{persona}, notre assistant IA, te répond ici. Écris \"humain\" à tout \
-	            moment pour joindre l'équipe.",
+	hand_back: "{persona}, notre assistant IA, reprend la conversation.",
+	answering: "{persona}, notre assistant IA, te répond ici.",
 	handoff_agent: "J'ai transmis ta demande à l'équipe. Une personne te répondra ici.",
 	handoff_system: "Transmis à l'équipe. Une personne te répondra ici.",
 	crisis: "Si toi ou quelqu'un d'autre êtes en danger en ce moment, appelle le numéro \
@@ -108,10 +100,8 @@ const PL: Text = Text {
 	      ekranu listy modów.",
 	draft: "Odpowiedzi mogą być przygotowane z pomocą AI i nasz zespół sprawdza je \
 	        przed wysłaniem.",
-	hand_back: "{persona}, nasz asystent AI, wraca do tej rozmowy. Napisz \"człowiek\" \
-	            w dowolnym momencie.",
-	answering: "{persona}, nasz asystent AI, odpowiada tutaj. Napisz \"człowiek\" w \
-	            dowolnym momencie, aby skontaktować się z zespołem.",
+	hand_back: "{persona}, nasz asystent AI, wraca do tej rozmowy.",
+	answering: "{persona}, nasz asystent AI, odpowiada tutaj.",
 	handoff_agent: "Przekazuję to zespołowi. Odpowie Ci tutaj człowiek.",
 	handoff_system: "Przekazano zespołowi. Odpowie Ci tutaj człowiek.",
 	crisis: "Jeśli Ty lub ktoś inny jest teraz w niebezpieczeństwie, zadzwoń pod \
@@ -129,10 +119,8 @@ const PT: Text = Text {
 	      captura de tela da sua lista de mods.",
 	draft: "As respostas podem ser escritas com IA e são revisadas pela nossa equipe \
 	        antes do envio.",
-	hand_back: "{persona}, nosso assistente de IA, está retomando esta conversa. \
-	            Responda \"humano\" a qualquer momento.",
-	answering: "{persona}, nosso assistente de IA, está respondendo aqui. Responda \
-	            \"humano\" a qualquer momento para falar com a equipe.",
+	hand_back: "{persona}, nosso assistente de IA, está retomando esta conversa.",
+	answering: "{persona}, nosso assistente de IA, está respondendo aqui.",
 	handoff_agent: "Passei isso para a equipe. Uma pessoa vai responder aqui.",
 	handoff_system: "Passado para a equipe. Uma pessoa vai responder aqui.",
 	crisis: "Se você ou outra pessoa está em perigo agora, ligue para o número de \
@@ -150,10 +138,8 @@ const TR: Text = Text {
 	      dosyanı ve mod listenin ekran görüntüsünü ekle.",
 	draft: "Yanıtlar yapay zekâ ile hazırlanabilir ve gönderilmeden önce ekibimiz \
 	        tarafından kontrol edilir.",
-	hand_back: "Yapay zekâ asistanımız {persona} konuşmayı yeniden devralıyor. \
-	            İstediğin zaman \"insan\" yaz.",
-	answering: "Yapay zekâ asistanımız {persona} burada yanıt veriyor. Ekibe ulaşmak \
-	            için istediğin zaman \"insan\" yaz.",
+	hand_back: "Yapay zekâ asistanımız {persona} konuşmayı yeniden devralıyor.",
+	answering: "Yapay zekâ asistanımız {persona} burada yanıt veriyor.",
 	handoff_agent: "Bunu ekibe ilettim. Burada bir insan yanıt verecek.",
 	handoff_system: "Ekibe iletildi. Burada bir insan yanıt verecek.",
 	crisis: "Sen veya bir başkası şu anda tehlikedeyse bulunduğun yerdeki acil numarayı \
@@ -171,10 +157,8 @@ const RU: Text = Text {
 	      скриншот списка модов.",
 	draft: "Ответы могут быть подготовлены с помощью ИИ и проверяются нашей командой \
 	        перед отправкой.",
-	hand_back: "{persona}, наш ИИ-ассистент, снова подключается к разговору. Напишите \
-	            \"человек\" в любой момент.",
-	answering: "{persona}, наш ИИ-ассистент, отвечает здесь. Напишите \"человек\" в \
-	            любой момент, чтобы связаться с командой.",
+	hand_back: "{persona}, наш ИИ-ассистент, снова подключается к разговору.",
+	answering: "{persona}, наш ИИ-ассистент, отвечает здесь.",
 	handoff_agent: "Передаю ваш вопрос команде. Здесь вам ответит человек.",
 	handoff_system: "Передано команде. Здесь вам ответит человек.",
 	crisis: "Если вам или кому-то ещё сейчас угрожает опасность, позвоните по местному \
@@ -255,7 +239,10 @@ pub(in crate::api) fn crisis(language: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod tests {
 	use super::{answering, crisis, hand_back, handoff_agent, welcome};
-	use crate::api::support::settings::AgentMode;
+	use crate::api::support::{
+		guardrails::wants_person,
+		settings::{AgentMode, SupportAgentSettings}
+	};
 
 	#[test]
 	fn english_welcome_matches_the_spec() {
@@ -266,8 +253,7 @@ mod tests {
 			 message: what happened, what you were doing, and which mod and game \
 			 version.\nHelp articles: https://help.example\n\n**Reporting a bug or \
 			 crash?** Attach your crash log or `latest.log` and a screenshot of your mods \
-			 list.\n\nFrost, our AI assistant, is answering here. Reply \"human\" any \
-			 time to reach the team."
+			 list.\n\nFrost, our AI assistant, is answering here."
 		);
 		let off = welcome(Some("en"), "", AgentMode::Off, "Frost");
 		assert!(!off.contains("AI"));
@@ -276,6 +262,30 @@ mod tests {
 			"Replies may be drafted with AI and are checked by our team before they're \
 			 sent."
 		));
+	}
+
+	#[test]
+	fn no_language_advertises_asking_for_a_person() {
+		let agent = SupportAgentSettings::default();
+		for (language, assistant) in [
+			("en", "AI assistant"),
+			("de", "KI-Assistent"),
+			("es", "asistente de IA"),
+			("fr", "assistant IA"),
+			("pl", "asystent AI"),
+			("pt", "assistente de IA"),
+			("tr", "Yapay zekâ asistanımız"),
+			("ru", "ИИ-ассистент")
+		] {
+			for line in [
+				hand_back(Some(language), "Frost"),
+				answering(Some(language), "Frost")
+			] {
+				assert!(line.contains(assistant), "{line}");
+				assert!(!line.contains('"'), "{line}");
+				assert!(!wants_person(&line, &agent), "{line}");
+			}
+		}
 	}
 
 	#[test]
@@ -295,7 +305,7 @@ mod tests {
 		}
 		assert_eq!(
 			hand_back(Some("it"), "Frost"),
-			"Frost, our AI assistant, is picking this back up. Reply \"human\" any time."
+			"Frost, our AI assistant, is picking this back up."
 		);
 		assert_eq!(
 			handoff_agent(Some("xx")),

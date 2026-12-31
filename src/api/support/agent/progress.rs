@@ -15,7 +15,7 @@ use crate::api::{
 	ApiState,
 	support::{
 		SupportResult,
-		agent::{AgentCaller, AgentTicketPath, turns::hold},
+		agent::{AgentCaller, AgentTicketPath, turns::hold_filing},
 		redaction
 	}
 };
@@ -65,7 +65,9 @@ pub(super) async fn progress(
 ) -> SupportResult<StatusCode> {
 	let settings = state.settings.get();
 	let txn = state.database.begin().await?;
-	let ticket = hold(&txn, &settings, path.id, body.turn_id).await?;
+	let ticket = hold_filing(&txn, &settings, path.id, body.turn_id)
+		.await?
+		.ticket;
 	txn.commit().await?;
 	state.support_runtime.staff_events().agent_progress(
 		&ticket,

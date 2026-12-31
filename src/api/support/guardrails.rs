@@ -1,6 +1,6 @@
 use std::{slice, sync::LazyLock};
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use reqwest::Url;
 use uuid::Uuid;
 
@@ -12,6 +12,7 @@ use crate::api::support::{
 
 const PHRASE_CHARS: usize = 80;
 pub(super) const SELF_HARM: &str = "self_harm";
+pub(super) const HUMAN: &str = "human";
 pub(super) const HUMAN_ONLY: &str = "human_only";
 
 /// Hand-off reasons where someone may be in danger. The agent picks its own reason
@@ -36,13 +37,29 @@ static FIX: LazyLock<Option<Regex>> =
 static MARKDOWN_LINK: LazyLock<Option<Regex>> =
 	LazyLock::new(|| Regex::new(r"\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?\s*\)").ok());
 static AI_QUESTION: LazyLock<Option<Regex>> = LazyLock::new(|| {
-	const FILL: &str = "(?:[ \\t]+(?:an?|the|real|actual|actually|really|just|ein|eine|einem|einer|echter|echten|una?|uma?|une))*";
-	const WHO: &str = "[ \\t]+(?:(?:ai|ki|ia)[ \\t]+bot|ai|ki|ia|bot|robot|(?:human[ \\t]+)?staff[ \\t]+member|human|person|staff|mensch|menschen|humano|humana|humain|persona|pessoa)";
-	Regex::new(&format!(
-		r"(?i)\b(?:are you|r u|is this|am i (?:talking|speaking|chatting) (?:to|with)|bist du|ist das|spreche ich mit|schreibe ich mit|eres|es-tu|tu es|você é|vc é){FILL}{WHO}(?:[ \t]+typing)?(?:,?[ \t]+(?:or|oder|o|ou){FILL}{WHO})*\b"
-	))
-	.ok()
+	const TALK: &str = "(?:talking|speaking|chatting) (?:to|with)";
+	const FILL: &str = "(?: (?:an?|the|real|actual|actually|really|just|ein|eine|einem|einer|echter|echten|una?|uma?|une))*";
+	const WHO: &str =
+		" (?:(?:ai|ki|ia) bot|ai|ki|ia|bot|robot|(?:human )?staff \
+		 member|human|person|staff|mensch|menschen|humano|humana|humain|persona|pessoa)";
+	let questions = format!(
+		"(?:are|r) (?:you|u)|is this|is (?P<name>[\\w-]+) (?:an?|the)|am i {TALK}|bist \
+		 du|ist das|spreche ich mit|schreibe ich mit|eres|es-tu|tu es|você é|vc é"
+	);
+	let remarks = format!(
+		"you are|you['’]?re|u r|u are|ur|(?:you|u|ur|you['’]?re) (?:(?:are|r) \
+		 )?(?:sound|talk|act|reply|type|write|seem)(?:ing|s)? like|i thought (?:that \
+		 )?(?:i was|i['’]?m|i am) {TALK}|i thought (?:that )?(?:this|it|you|u) \
+		 (?:is|was|were)|(?:at least|glad) (?:i['’]?m|i am) {TALK}"
+	);
+	let pattern = format!(
+		"(?i)\\b(?:{questions}|{remarks}){FILL}{WHO}(?: typing)?(?:,? \
+		 (?:or|oder|o|ou){FILL}{WHO})*\\b"
+	);
+	Regex::new(&pattern.replace(' ', "[ \\t]+")).ok()
 });
+/// Words that make "is there a human" a request and not a question about a name.
+const NOT_NAMES: [&str; 6] = ["there", "it", "anyone", "anybody", "someone", "somebody"];
 const TRAILING: &[char] = &[
 	'.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>', '*', '_'
 ];
@@ -389,12 +406,27 @@ pub(super) fn human_only_category(
 	})
 }
 
-/// "are you a human or a bot" is a question the agent answers, not a request for a
-/// person, so it doesn't count as a human keyword.
+/// "are you a human or a bot" and "you sound like a human" are about the agent,
+/// not requests for a person, so they don't count as a human keyword.
 fn without_ai_question(text: &str) -> String {
 	AI_QUESTION.as_ref().map_or_else(
 		|| text.to_owned(),
-		|question| question.replace_all(text, " . ").into_owned()
+		|question| {
+			question
+				.replace_all(text, |found: &Captures| {
+					let request = found.name("name").is_some_and(|name| {
+						NOT_NAMES
+							.iter()
+							.any(|word| name.as_str().eq_ignore_ascii_case(word))
+					});
+					if request {
+						found[0].to_owned()
+					} else {
+						" . ".to_owned()
+					}
+				})
+				.into_owned()
+		}
 	)
 }
 
@@ -421,7 +453,7 @@ pub(super) fn person_reason(
 	}) {
 		Some(HUMAN_ONLY)
 	} else if wants_person(text, agent) {
-		Some("human")
+		Some(HUMAN)
 	} else {
 		None
 	}
@@ -640,6 +672,70 @@ mod tests {
 		}
 		assert_eq!(
 			person_reason("are you a human? i want a refund", &agent),
+			Some("human_only")
+		);
+	}
+
+	#[test]
+	fn a_remark_about_talking_to_a_person_is_not_a_request() {
+		let agent = SupportAgentSettings::default();
+		let mut counted = Vec::new();
+		for text in [
+			"are you a real person?",
+			"are u a human or ai?",
+			"are u a bot or ai or a real human",
+			"is frost a real person or a automated system / ai",
+			"is Robin a human",
+			"wait so are u a human or ai",
+			"you are replying like a real person",
+			"you sound like a human",
+			"i thought i was talking to a human",
+			"at least im talking to a human instead of a bot",
+			"i have a feeling that ur a human controlling this bot"
+		] {
+			if person_reason(text, &agent).is_some() {
+				counted.push(text);
+			}
+		}
+		assert!(counted.is_empty(), "{counted:#?}");
+	}
+
+	#[test]
+	fn an_unclear_mention_of_a_person_is_a_request() {
+		let agent = SupportAgentSettings::default();
+		for text in [
+			"human",
+			"human?",
+			"can i speak to a human",
+			"i want to speak to a human not you",
+			"can i get a human please?",
+			"is there a human",
+			"is there a real person i can talk to",
+			"is it possible to get a human",
+			"is a human going to read this",
+			"is anyone a human here",
+			"are u a human or ai? get me staff",
+			"are you a human? human",
+			"are you a bot or can i get a human",
+			"i thought i was talking to a human, get me one. staff",
+			"i thought i could talk to a human",
+			"i'm not talking to a human",
+			"im not talking to a human and i want to",
+			"why am i not talking to a human",
+			"i'd rather be talking to a human instead of a bot",
+			"i want to be talking to a human",
+			"when will i be talking to a human",
+			"i wish i was talking to a human",
+			"you are not a human",
+			"you're not a real person",
+			"if you are a human please help, if not get staff",
+			"at least im talking to a human instead of a bot, can staff check it",
+			"are you a human operator or can staff help"
+		] {
+			assert_eq!(person_reason(text, &agent), Some("human"), "{text}");
+		}
+		assert_eq!(
+			person_reason("i thought i was talking to a human, refund me", &agent),
 			Some("human_only")
 		);
 	}
