@@ -326,7 +326,8 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 		(AGENT_WATCHDOG, ..) => "The agent watchdog handed off a ticket.".to_owned(),
 		(AGENT_CIRCUIT_BREAKER, ..)
 			if alert.data.get("retry_at").is_some_and(|at| !at.is_null()) =>
-			"The agent circuit breaker tripped. The agent turns back on by itself later."
+			"The agent circuit breaker tripped. The agent turns back on by itself later. \
+			 To keep it off, turn it on and off again."
 				.to_owned(),
 		(AGENT_CIRCUIT_BREAKER, ..) => "The agent circuit breaker tripped. The agent \
 		                                stays off until someone turns it back on."

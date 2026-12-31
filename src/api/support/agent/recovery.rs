@@ -47,21 +47,24 @@ const RETRY_MINUTES: [i64; 3] = [15, 60, 240];
 const TRIP_WINDOW: TimeDelta = TimeDelta::hours(24);
 const HISTORY_ROWS: u64 = 10;
 const PER_SWEEP: usize = 100;
+/// The watchdog hands a ticket to a person when the agent doesn't get to it in time.
+const WAKES_PER_SWEEP: usize = 10;
 const SWITCHED_ON_VIA: &str = "switched_on";
 const WAKE: &str = "hand_back";
 
-/// Tickets nobody has owned since the agent was released from them for being
-/// off, and tickets that came in while it was off.
+/// Tickets nobody has owned since the agent was released from them while it was
+/// switched off, and tickets that came in during that time.
 const LOST_SQL: &str =
 	"SELECT t.id, t.category, t.project_ids, l.kind IS NOT NULL AS released FROM \
-	 support_tickets t LEFT JOIN LATERAL (SELECT e.kind, e.data->>'reason' AS reason \
-	 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($1) ORDER BY e.id \
-	 DESC LIMIT 1) l ON true WHERE t.assignment IS NULL AND t.status <> 'closed' AND \
-	 t.info_gathering_since IS NULL AND ($2::uuid IS NULL OR t.id = $2) AND ((l.kind = \
-	 'release' AND l.reason IN ('circuit_breaker', 'mode_off')) OR (l.kind IS NULL AND \
-	 (SELECT h.after FROM support_settings_history h WHERE h.key = \
-	 'support_agent.enabled' AND h.created_at <= t.created_at ORDER BY h.id DESC LIMIT \
-	 1) = 'false'::jsonb)) ORDER BY t.status = 'open' DESC, t.updated_at DESC";
+	 support_tickets t LEFT JOIN LATERAL (SELECT e.kind, e.data->>'reason' AS reason, \
+	 e.created_at FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($1) \
+	 ORDER BY e.id DESC LIMIT 1) l ON true WHERE t.assignment IS NULL AND t.status <> \
+	 'closed' AND t.info_gathering_since IS NULL AND ($2::uuid IS NULL OR t.id = $2) \
+	 AND (l.kind IS NULL OR (l.kind = 'release' AND l.reason IN ('circuit_breaker', \
+	 'mode_off'))) AND (SELECT h.after FROM support_settings_history h WHERE h.key = \
+	 'support_agent.enabled' AND h.created_at <= COALESCE(l.created_at, t.created_at) \
+	 ORDER BY h.id DESC LIMIT 1) = 'false'::jsonb ORDER BY t.status = 'open' DESC, \
+	 t.updated_at DESC";
 
 #[derive(Debug, FromQueryResult)]
 struct Lost {
@@ -141,30 +144,40 @@ pub(in crate::api) async fn sweep(state: &ApiState) -> SupportResult<()> {
 	pacing::settle(state, alerts::AGENT_KILL_SWITCH).await?;
 	let settings = state.settings.get();
 	let agent = &settings.support_agent;
+	if pacing::new_ticket_pause(db, agent, None).await?.is_some() {
+		return Ok(());
+	}
 	let rows = lost(db, None).await?;
 	let back = rows
 		.into_iter()
 		.filter(|row| {
 			agent.effective_mode(row.category.as_deref(), &row.project_ids)
-				!= AgentMode::Off
+				!= AgentMode::Off && !pacing::paces(row.category.as_deref())
 		})
 		.take(PER_SWEEP);
+	let mut woken = 0;
 	for row in back {
-		if let Err(error) = give_back(state, row.id).await {
-			tracing::warn!(id = %row.id, %error, "couldn't give a ticket back to the agent");
+		match give_back(state, row.id).await {
+			Ok(wakes) => woken += usize::from(wakes),
+			Err(error) => {
+				tracing::warn!(id = %row.id, %error, "couldn't give a ticket back to the agent");
+			}
+		}
+		if woken >= WAKES_PER_SWEEP {
+			break;
 		}
 	}
 	Ok(())
 }
 
-async fn give_back(state: &ApiState, id: Uuid) -> SupportResult<()> {
+async fn give_back(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 	let cipher = state.support_runtime.cipher()?;
 	let txn = state.database.begin().await?;
 	let settings = state.settings.get();
 	let Some((ticket, wakes)) =
 		take_back(&txn, cipher, &settings.support_agent, id).await?
 	else {
-		return Ok(());
+		return Ok(false);
 	};
 	txn.commit().await?;
 	let runtime = &state.support_runtime;
@@ -172,7 +185,7 @@ async fn give_back(state: &ApiState, id: Uuid) -> SupportResult<()> {
 	if wakes {
 		runtime.agent_events().wake(&ticket, WAKE);
 	}
-	Ok(())
+	Ok(wakes)
 }
 
 async fn take_back(
@@ -287,14 +300,16 @@ mod tests {
 			mode: AgentMode::Send,
 			..Default::default()
 		};
-		let breaker = r#"('release', '{"reason": "circuit_breaker"}')"#;
-		let switched_off = r#"('release', '{"reason": "mode_off"}')"#;
-		let by_staff = "('release', '{}')";
-		let claim = "('claim', '{}')";
-		let note = "('tag', '{}')";
+		let breaker = ("release", "circuit_breaker", 2);
+		let switched_off = ("release", "mode_off", 2);
+		let category_off = ("release", "mode_off", 4);
+		let by_staff = ("release", "", 2);
+		let claim = ("claim", "", 2);
+		let note = ("tag", "", 2);
 		for (name, hours_ago, status, events, asks, expected) in [
 			("breaker", 5, "open", vec![breaker], true, Some(true)),
 			("switch", 5, "open", vec![switched_off], true, Some(true)),
+			("category switch", 5, "open", vec![category_off], true, None),
 			("quiet", 5, "pending", vec![breaker], false, Some(false)),
 			("resolved", 5, "resolved", vec![breaker, note], false, Some(false)),
 			("closed", 5, "closed", vec![breaker], true, None),
@@ -311,11 +326,11 @@ mod tests {
 				 created_at) VALUES ('{id}', '{id}', 'discord', '{status}', now() - \
 				 interval '{hours_ago} hours');"
 			);
-			for event in events {
-				let event = event.trim_matches(['(', ')']);
+			for (kind, reason, hours_ago) in events {
 				sql.push_str(&format!(
-					"INSERT INTO support_events (ticket_id, kind, data) VALUES ('{id}', \
-					 {event});"
+					"INSERT INTO support_events (ticket_id, kind, data, created_at) \
+					 VALUES ('{id}', '{kind}', '{{\"reason\": \"{reason}\"}}', now() - \
+					 interval '{hours_ago} hours');"
 				));
 			}
 			if asks {
