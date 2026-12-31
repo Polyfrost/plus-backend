@@ -27,7 +27,7 @@ use crate::{
 		support::{
 			SupportResult,
 			agent::{
-				assign::{self, PAUSE_EVENT},
+				assign::{self, PAUSE_EVENT, SWITCHED_ON_VIA},
 				fanout::{self, BREAKER_REASON, ENABLED_KEY},
 				pacing,
 				triage,
@@ -49,7 +49,6 @@ const HISTORY_ROWS: u64 = 10;
 const PER_SWEEP: usize = 100;
 /// The watchdog hands a ticket to a person when the agent doesn't get to it in time.
 const WAKES_PER_SWEEP: usize = 10;
-const SWITCHED_ON_VIA: &str = "switched_on";
 const WAKE: &str = "hand_back";
 
 /// Open tickets nobody has owned since the agent was released from them while it
@@ -145,7 +144,10 @@ pub(in crate::api) async fn sweep(state: &ApiState) -> SupportResult<()> {
 	pacing::settle(state, alerts::AGENT_KILL_SWITCH).await?;
 	let settings = state.settings.get();
 	let agent = &settings.support_agent;
-	if pacing::new_ticket_pause(db, agent, None).await?.is_some() {
+	if pacing::new_ticket_pause(db, agent, None).await?.is_some()
+		|| pacing::turns_last_hour(db, Utc::now()).await?
+			>= agent.caps.linked_first_turns()
+	{
 		return Ok(());
 	}
 	let rows = lost(db, None).await?;
@@ -234,6 +236,7 @@ mod tests {
 	use sea_orm::Database;
 
 	use super::*;
+	use crate::api::support::agent::turns::asks_for_person;
 
 	fn row(
 		minutes_ago: i64,
@@ -321,6 +324,7 @@ mod tests {
 		for (name, hours_ago, status, events, asks, expected) in [
 			("breaker", 5, "open", vec![breaker], true, Some(true)),
 			("switch", 5, "open", vec![switched_off], true, Some(true)),
+			("asks for a person", 5, "open", vec![breaker], true, Some(true)),
 			("category switch", 5, "open", vec![category_off], true, None),
 			("quiet", 5, "open", vec![breaker, note], false, Some(false)),
 			("pending", 5, "pending", vec![breaker], true, None),
@@ -361,7 +365,11 @@ mod tests {
 				));
 			}
 			if asks {
-				let text = cipher.encrypt("it crashes when I join");
+				let text = cipher.encrypt(if name == "asks for a person" {
+					&agent.human_keywords[0]
+				} else {
+					"it crashes when I join"
+				});
 				sql.push_str(&format!(
 					"INSERT INTO support_messages (ticket_id, channel, author_kind, \
 					 content) VALUES ('{id}', 'discord', 'contact', '{text}');"
@@ -374,6 +382,10 @@ mod tests {
 			assert_eq!(taken.as_ref().map(|(_, wakes)| *wakes), expected, "{name}");
 			if let Some((ticket, _)) = taken {
 				assert_eq!(ticket.assignment, Some(SupportAssignment::Agent), "{name}");
+				let person = asks_for_person(&txn, &cipher, &agent, &ticket)
+					.await
+					.expect("test step");
+				assert_eq!(person.is_some(), name == "asks for a person", "{name}");
 				let again = take_back(&txn, &cipher, &agent, id)
 					.await
 					.expect("test step");

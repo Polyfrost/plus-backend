@@ -28,6 +28,7 @@ use crate::api::support::{
 pub(in crate::api) const PAUSE_EVENT: &str = "agent_pause";
 pub(super) const INTAKE_VIA: &str = "intake";
 pub(super) const CATEGORY_PICK_VIA: &str = "category_pick";
+pub(super) const SWITCHED_ON_VIA: &str = "switched_on";
 
 const NO_RETAKE: [&str; 4] = ["handoff", "release", "assign", PAUSE_EVENT];
 

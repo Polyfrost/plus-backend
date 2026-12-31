@@ -60,7 +60,7 @@ use crate::{
 				AgentCaller,
 				AgentTicketPath,
 				TurnPath,
-				assign::{CATEGORY_PICK_VIA, INTAKE_VIA},
+				assign::{CATEGORY_PICK_VIA, INTAKE_VIA, SWITCHED_ON_VIA},
 				canary,
 				fanout,
 				handoff::{self, Handoff, Outcome, hand_off},
@@ -344,7 +344,9 @@ async fn ticket_usage(
 
 struct AgentStint {
 	since: DateTime<FixedOffset>,
-	intake: bool
+	intake: bool,
+	/// Nobody read the earlier messages before the agent got the ticket.
+	unread: bool
 }
 
 async fn agent_stint(
@@ -359,17 +361,19 @@ async fn agent_stint(
 		.one(db)
 		.await?;
 	Ok(match given {
-		Some(event) => AgentStint {
-			since: event.created_at,
-			intake: event.kind == "assign"
-				&& matches!(
-					action_via(&event.data),
-					Some(INTAKE_VIA | CATEGORY_PICK_VIA)
-				)
-		},
+		Some(event) => {
+			let via = action_via(&event.data).filter(|_| event.kind == "assign");
+			let intake = matches!(via, Some(INTAKE_VIA | CATEGORY_PICK_VIA));
+			AgentStint {
+				since: event.created_at,
+				intake,
+				unread: intake || via == Some(SWITCHED_ON_VIA)
+			}
+		}
 		None => AgentStint {
 			since: ticket.created_at,
-			intake: true
+			intake: true,
+			unread: true
 		}
 	})
 }
@@ -463,7 +467,7 @@ async fn uncovered_contact_texts(
 		select = select.filter(support_messages::Column::CreatedAt.gt(since));
 	}
 	let stint = agent_stint(db, ticket).await?;
-	if !stint.intake {
+	if !stint.unread {
 		select = select.filter(support_messages::Column::CreatedAt.gt(stint.since));
 	}
 	let mut texts = Vec::new();
@@ -1159,8 +1163,9 @@ pub(super) async fn start(
 	}
 	let hourly = pacing::turns_last_hour(&txn, now).await?;
 	let cap = u64::from(agent.caps.turns_per_hour);
-	let linked_first = cap * u64::from(agent.caps.linked_first_percent) / 100;
-	if hourly >= cap || (contact.user_id.is_none() && hourly >= linked_first) {
+	if hourly >= cap
+		|| (contact.user_id.is_none() && hourly >= agent.caps.linked_first_turns())
+	{
 		txn.commit().await?;
 		return Err(hourly_refused());
 	}

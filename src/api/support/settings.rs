@@ -476,6 +476,13 @@ pub(crate) struct AgentCaps {
 	pub(crate) linked_first_percent: u32
 }
 
+impl AgentCaps {
+	/// Turns in an hour after which Discord-only players are refused.
+	pub(crate) fn linked_first_turns(&self) -> u64 {
+		u64::from(self.turns_per_hour) * u64::from(self.linked_first_percent) / 100
+	}
+}
+
 impl Default for AgentCaps {
 	fn default() -> Self {
 		Self {
