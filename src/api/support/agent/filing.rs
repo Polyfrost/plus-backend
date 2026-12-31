@@ -63,6 +63,11 @@ const HANDED_BEFORE: &str = "(SELECT h.created_at FROM support_events h WHERE \
                              h.ticket_id = support_tickets.id AND h.kind = 'handoff' \
                              AND h.data->>'filing' = 'true' ORDER BY h.id DESC LIMIT 1) \
                              < $1";
+const DRAFTED: &str = "EXISTS (SELECT 1 FROM support_ticket_issues l JOIN \
+                       support_issues i ON i.id = l.issue_id JOIN support_agent_turns a \
+                       ON a.ticket_id = l.ticket_id WHERE l.ticket_id = \
+                       support_tickets.id AND i.id = $1 AND a.filing AND i.created_at \
+                       BETWEEN a.started_at AND COALESCE(a.ended_at, now()))";
 const NEVER_ALERTED: &str = "NOT EXISTS (SELECT 1 FROM support_alerts n WHERE n.kind = \
                              $1 AND n.data->>'ticket_id' = support_tickets.id::text)";
 
@@ -89,6 +94,22 @@ pub(super) async fn has_issue(
 		.inner_join(SupportIssues)
 		.filter(support_ticket_issues::Column::TicketId.eq(ticket_id))
 		.filter(support_issues::Column::GoneAt.is_null())
+		.count(db)
+		.await?
+		> 0)
+}
+
+/// Whether a filing turn left this draft on a ticket that staff still have.
+pub(in crate::api::support) async fn drafted(
+	db: &impl ConnectionTrait,
+	issue_id: Uuid
+) -> Result<bool, DbErr> {
+	Ok(SupportTickets::find()
+		.filter(
+			support_tickets::Column::Status
+				.is_not_in([SupportTicketStatus::Resolved, SupportTicketStatus::Closed])
+		)
+		.filter(Expr::cust_with_values(DRAFTED, [issue_id]))
 		.count(db)
 		.await?
 		> 0)
@@ -478,6 +499,40 @@ mod tests {
 		.expect("test step");
 		assert_eq!(back.filing_since, None);
 		assert_eq!(codes().await, stale);
+	}
+
+	#[tokio::test]
+	async fn only_a_draft_from_a_filing_turn_is_filed_for_staff() {
+		for (filing, close, expected) in [
+			(true, false, true),
+			(false, false, false),
+			(true, true, false)
+		] {
+			let Some((db, ticket)) = ticket_of("bug").await else {
+				return;
+			};
+			let id = ticket.id;
+			let turn = begin_turn(&db, &ticket, filing).await;
+			link_issue(&db, id, "draft").await;
+			finish_turn(&db, &turn, true).await;
+			let ticket = hand(&db, ticket, HUMAN).await;
+			if close {
+				tickets::close(&db, ticket, None, None, "staff")
+					.await
+					.expect("test step");
+			}
+			let issue = SupportTicketIssues::find()
+				.filter(support_ticket_issues::Column::TicketId.eq(id))
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step");
+			assert_eq!(
+				drafted(&db, issue.issue_id).await.expect("test step"),
+				expected,
+				"{filing} {close}"
+			);
+		}
 	}
 
 	#[tokio::test]

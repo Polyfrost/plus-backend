@@ -83,6 +83,7 @@ use crate::api::{
 		SupportError,
 		SupportResult,
 		agent::{
+			filing,
 			issues::{CAP_REASON, MODE_REASON, check_polydium_repo, filed_today},
 			ticket_mode,
 			tracked
@@ -1146,7 +1147,9 @@ pub(in crate::api::support) async fn retry_filings(
 			continue;
 		}
 		let agent_draft = issue.created_by.is_none();
-		if !tickets.iter().any(|ticket| may_retry(ticket, agent_draft)) {
+		if !tickets.iter().any(|ticket| may_retry(ticket, agent_draft))
+			&& !filing::drafted(db, issue.id).await?
+		{
 			continue;
 		}
 		let settings = state.settings.get();

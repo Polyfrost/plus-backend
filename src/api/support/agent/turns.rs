@@ -652,6 +652,19 @@ async fn person_ask(
 	}))
 }
 
+/// Whether the player wrote something since the agent's last turn that keeps the
+/// agent off the ticket, even for filing its bug.
+pub(super) async fn keeps_agent_off(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> SupportResult<bool> {
+	Ok(asks_for_person(db, cipher, agent, ticket)
+		.await?
+		.is_some_and(|reason| reason != HUMAN))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
 	/// Nothing was sent to the player yet, so the agent may answer this one.
@@ -1357,7 +1370,10 @@ pub(super) async fn start(
 		let cut_off = contact
 			.agent_cutoff_until
 			.is_some_and(|until| until > now.fixed_offset());
-		if cut_off || filing::has_issue(&txn, ticket.id).await? {
+		if cut_off
+			|| filing::has_issue(&txn, ticket.id).await?
+			|| keeps_agent_off(&txn, cipher, agent, &ticket).await?
+		{
 			ticket = filing::cancel(&txn, ticket).await?;
 		}
 		if !filing::offered(&ticket) {
@@ -1369,21 +1385,16 @@ pub(super) async fn start(
 	if filing {
 		hourly += filing::turns_last_hour(&txn, now).await?;
 	}
-	let cap = u64::from(agent.caps.turns_per_hour);
-	if hourly >= cap
+	let capped = hourly >= u64::from(agent.caps.turns_per_hour)
 		|| ((filing || contact.user_id.is_none())
-			&& hourly >= agent.caps.linked_first_turns())
-	{
-		txn.commit().await?;
-		return Err(hourly_refused());
-	}
+			&& hourly >= agent.caps.linked_first_turns());
 	let pick = pacing::pick(&txn, agent, Some(&ticket), now).await?;
 	let (person, first_request) = person_stop(&txn, cipher, agent, &ticket).await?;
 	let mut stop = stop_for(&txn, agent, &ticket, &contact, &pick, person, now).await?;
 	if stop.is_none() && !filing && expired && failed_twice(&txn, &ticket).await? {
 		stop = Some(Stop::HandOff("agent_error"));
 	}
-	if stop.is_none() && first_request && caught_up.pending > 0 {
+	if stop.is_none() && first_request && (capped || caught_up.pending > 0) {
 		stop = Some(Stop::HandOff(HUMAN));
 	}
 	if let Some(stop) = stop {
@@ -1409,6 +1420,11 @@ pub(super) async fn start(
 			}
 			_ => handed_off(stop.reason())
 		});
+	}
+	// After the stops, so a full hour never keeps a player from a person.
+	if capped {
+		txn.commit().await?;
+		return Err(hourly_refused());
 	}
 	if caught_up.pending > 0 {
 		txn.commit().await?;
@@ -2089,6 +2105,30 @@ pub(super) mod tests {
 				.await
 				.expect("test step");
 			assert_eq!(stop, (Some(expected), false), "{texts:?}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_safety_message_to_staff_keeps_the_agent_from_filing() {
+		let (cipher, agent) = (test_cipher(), sending());
+		let crisis = agent.self_harm_keywords[0].clone();
+		for (text, expected) in [
+			("human", false),
+			("it crashes again", false),
+			(crisis.as_str(), true),
+			("I want a refund", true)
+		] {
+			let Some((db, ticket)) = scratch_ticket().await else {
+				return;
+			};
+			let turn = begin_turn(&db, &ticket, false).await;
+			finish_turn(&db, &turn, false).await;
+			begin_turn(&db, &ticket, true).await;
+			say(&db, &ticket, SupportAuthorKind::Contact, text).await;
+			let kept = keeps_agent_off(&db, &cipher, &agent, &ticket)
+				.await
+				.expect("test step");
+			assert_eq!(kept, expected, "{text}");
 		}
 	}
 

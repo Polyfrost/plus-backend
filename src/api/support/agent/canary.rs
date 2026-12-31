@@ -138,7 +138,7 @@ const COHORTS: &str = "WITH turns AS (
 				OR a.main_model = $3::text
 				OR ($4 AND $3::text = ANY(string_to_array(a.main_model, '-')))) AS counted
 		FROM support_agent_turns a
-		WHERE a.started_at >= $1
+		WHERE a.started_at >= $1 AND NOT a.filing
 	), resolved AS (
 		SELECT r.ticket_id, w.canary, r.rating, r.resolved_at
 		FROM (
@@ -203,7 +203,7 @@ const QUEUE_REVIEWS: &str = "INSERT INTO support_reviews (id, ticket_id, source,
 		FROM (
 			SELECT ticket_id, min(started_at) AS since
 			FROM support_agent_turns
-			WHERE canary_id IS NOT NULL AND started_at >= now() - interval '30 days'
+			WHERE canary_id IS NOT NULL AND NOT filing AND started_at >= now() - interval '30 days'
 			GROUP BY ticket_id, canary_id
 		) a
 		WHERE EXISTS (SELECT 1 FROM support_events e WHERE e.ticket_id = a.ticket_id

@@ -51,7 +51,7 @@ use crate::api::{
 			require_category,
 			require_on,
 			tracked,
-			turns::{Held, hold_filing}
+			turns::{Held, hold_filing, keeps_agent_off, stale}
 		},
 		alerts,
 		count_comment,
@@ -581,7 +581,7 @@ pub(super) async fn file(
 	Path(path): Path<AgentTicketPath>,
 	Json(body): Json<AgentFileIssue>
 ) -> Result<(StatusCode, Json<AgentIssueResult>), IssueError> {
-	state.support_runtime.cipher()?;
+	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
@@ -601,6 +601,11 @@ pub(super) async fn file(
 	let ticket = held.ticket;
 	let mode = require_on(&settings, &ticket)?;
 	require_category(&settings, &ticket, mode)?;
+	if filing
+		&& keeps_agent_off(&txn, cipher, &settings.support_agent, &ticket).await?
+	{
+		return Err(stale().into());
+	}
 	let act = if filing {
 		Act::Now
 	} else {
