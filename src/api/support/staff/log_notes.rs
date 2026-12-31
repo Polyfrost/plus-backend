@@ -45,12 +45,12 @@ const LINES_BEFORE: usize = 2;
 const LINES_AFTER: usize = 12;
 const MAX_FOCUS_CHARS: usize = 300;
 const MIN_FOCUS_WORD_CHARS: usize = 4;
-const MAX_FOCUS_LINES: usize = 100;
 const MAX_PAUSES: usize = 5;
 const MIN_PAUSE_MS: u32 = 2_000;
 const DAY_MS: u32 = 24 * 60 * 60 * 1_000;
 const MAX_LATE_MS: u32 = 60 * 1_000;
-const MAX_START_LINES: usize = 100;
+const FRAME_CHARS: usize = 25_000;
+const SHARE_CHARS: usize = 10_000;
 const GAME_LOADED: &str = "Sound engine started";
 
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
@@ -140,14 +140,30 @@ fn is_error(line: &str) -> bool {
 	.any(|word| line.contains(word))
 }
 
-fn clock_ms(line: &str) -> Option<u32> {
-	let start: String = line.chars().take(40).collect();
-	let time = CLOCK.captures(&start)?;
-	let part = |index| {
-		time.get(index)
-			.map_or(Some(0), |digits| digits.as_str().parse::<u32>().ok())
-	};
-	Some(((part(1)? * 60 + part(2)?) * 60 + part(3)?) * 1_000 + part(4)?)
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+	ms: u32,
+	/// `10:00:00Z` lines are in UTC, the game's own are in the player's time.
+	utc: bool
+}
+
+impl Clock {
+	fn of(line: &str) -> Option<Self> {
+		let start: String = line.chars().take(40).collect();
+		let time = CLOCK.captures(&start)?;
+		let part = |index| {
+			time.get(index)
+				.map_or(Some(0), |digits| digits.as_str().parse::<u32>().ok())
+		};
+		Some(Self {
+			ms: ((part(1)? * 60 + part(2)?) * 60 + part(3)?) * 1_000 + part(4)?,
+			utc: time[0].starts_with('T')
+		})
+	}
+
+	fn since(self, before: Self) -> Option<u32> {
+		(self.utc == before.utc).then(|| (self.ms + DAY_MS - before.ms) % DAY_MS)
+	}
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -163,8 +179,8 @@ struct Timing {
 
 fn timing(log: &str) -> Timing {
 	let mut found = Vec::new();
-	let mut first: Option<(usize, u32)> = None;
-	let mut previous: Option<(usize, u32)> = None;
+	let mut first: Option<(usize, Clock)> = None;
+	let mut previous: Option<(usize, Clock)> = None;
 	let mut start = None;
 	let mut loaded = None;
 	for (index, line) in log.split('\n').enumerate() {
@@ -172,20 +188,23 @@ fn timing(log: &str) -> Timing {
 		if just_loaded {
 			loaded = Some(index);
 		}
-		let Some(at) = clock_ms(line) else {
+		let Some(at) = Clock::of(line) else {
 			continue;
 		};
 		let (from, began) = *first.get_or_insert((index, at));
 		if just_loaded {
-			start = Some(Pause {
-				from,
-				to: index,
-				ms: (at + DAY_MS - began) % DAY_MS
-			})
-			.filter(|start| start.ms < DAY_MS / 2);
+			start = at
+				.since(began)
+				.filter(|ms| *ms < DAY_MS / 2)
+				.map(|ms| Pause {
+					from,
+					to: index,
+					ms
+				});
 		}
-		if let Some((from, before)) = previous {
-			let ms = (at + DAY_MS - before) % DAY_MS;
+		if let Some((from, before)) = previous
+			&& let Some(ms) = at.since(before)
+		{
 			// Threads can log slightly out of order, which looks like almost a day.
 			if ms >= DAY_MS - MAX_LATE_MS {
 				continue;
@@ -236,57 +255,86 @@ fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
 		})
 		.collect();
 	let last = lines.keys().next_back().copied().unwrap_or(0);
-	let mut wanted: Vec<usize> = Vec::new();
+	let context =
+		|index: &usize| index.saturating_sub(LINES_BEFORE)..=index + LINES_AFTER;
+	// The most important lines first, each group with the most it may take, so that
+	// long lines in one can't push out the next.
+	let mut groups: Vec<(Vec<usize>, usize)> = Vec::new();
 	if lines.values().map(String::len).sum::<usize>() <= MAX_LOG_CHARS {
-		wanted.extend(lines.keys());
+		groups.push((lines.keys().copied().collect(), MAX_LOG_CHARS));
 	} else {
-		wanted.extend(0..HEAD_LINES);
-		wanted.extend(last.saturating_sub(TAIL_LINES)..=last);
+		let loaded = timing.loaded.unwrap_or(last);
+		let mut frame = vec![loaded];
 		for pause in &timing.pauses {
-			wanted.extend(pause.from.saturating_sub(LINES_BEFORE)..=pause.from);
-			wanted.extend(pause.to..=pause.to + LINES_BEFORE);
+			frame.extend(pause.from.saturating_sub(LINES_BEFORE)..=pause.from);
+			frame.extend(pause.to..=pause.to + LINES_BEFORE);
 		}
-		let words = focus.map(focus_words).unwrap_or_default();
-		wanted.extend(
+		frame.extend(0..HEAD_LINES);
+		frame.extend((last.saturating_sub(TAIL_LINES)..=last).rev());
+		groups.push((frame, FRAME_CHARS));
+
+		let mut seen = HashSet::new();
+		let mut distinct = |test: fn(&str) -> bool| -> Vec<usize> {
 			lines
 				.iter()
 				.filter(|(_, line)| {
-					let line = line.to_lowercase();
-					words.iter().any(|word| line.contains(word))
+					let shape = || {
+						line.chars()
+							.filter(|character| !character.is_ascii_digit())
+							.collect::<String>()
+					};
+					test(line) && seen.insert(shape())
 				})
 				.map(|(index, _)| *index)
-				.take(MAX_FOCUS_LINES)
-		);
-		// Startup can be slow without a long pause or an error to show for it.
-		let loaded = timing.loaded.unwrap_or(last);
-		wanted.push(loaded);
-		wanted.extend((0..loaded).step_by(loaded / MAX_START_LINES + 1));
-		let mut seen = HashSet::new();
-		for test in [is_error as fn(&str) -> bool, |line| line.contains("WARN")] {
-			for (index, line) in &lines {
-				let shape: String = line
-					.chars()
-					.filter(|character| !character.is_ascii_digit())
-					.collect();
-				if test(line) && seen.insert(shape) {
-					wanted
-						.extend(index.saturating_sub(LINES_BEFORE)..=index + LINES_AFTER);
-				}
-			}
-		}
-		wanted.extend(0..loaded);
+				.collect()
+		};
+		let errors = distinct(is_error);
+		let warnings = distinct(|line| line.contains("WARN"));
+		groups.push((errors.clone(), SHARE_CHARS));
+
+		let words = focus.map(focus_words).unwrap_or_default();
+		let mut matches: Vec<(usize, usize)> = lines
+			.iter()
+			.map(|(index, line)| {
+				let line = line.to_lowercase();
+				let hits = words.iter().filter(|word| line.contains(*word)).count();
+				(hits, *index)
+			})
+			.filter(|(hits, _)| *hits > 0)
+			.collect();
+		matches.sort_by_key(|(hits, _)| Reverse(*hits));
+		groups.push((
+			matches.into_iter().map(|(_, index)| index).collect(),
+			SHARE_CHARS
+		));
+
+		// Startup can be slow without a long pause or an error to show for it, so
+		// lines are taken evenly from all of it.
+		let startup: usize = lines.range(..loaded).map(|(_, line)| line.len()).sum();
+		groups.push((
+			(0..loaded).step_by(startup / SHARE_CHARS + 1).collect(),
+			MAX_LOG_CHARS
+		));
+
+		let around = errors.iter().chain(&warnings).flat_map(context).collect();
+		groups.push((around, MAX_LOG_CHARS));
+		groups.push(((0..loaded).collect(), MAX_LOG_CHARS));
 	}
 	let mut size = 0;
 	let mut chosen = BTreeSet::new();
-	for index in wanted {
-		let Some(line) = lines.get(&index).filter(|_| !chosen.contains(&index)) else {
-			continue;
-		};
-		if size + line.len() > MAX_LOG_CHARS {
-			break;
+	for (wanted, share) in groups {
+		let most = MAX_LOG_CHARS.min(size + share);
+		for index in wanted {
+			let Some(line) = lines.get(&index).filter(|_| !chosen.contains(&index))
+			else {
+				continue;
+			};
+			if size + line.len() > most {
+				break;
+			}
+			size += line.len();
+			chosen.insert(index);
 		}
-		size += line.len();
-		chosen.insert(index);
 	}
 	Excerpt {
 		text: chosen.iter().map(|index| lines[index].as_str()).collect(),
@@ -680,6 +728,39 @@ mod tests {
 				"nothing from line {from} on"
 			);
 		}
+	}
+
+	#[test]
+	fn long_lines_and_a_common_focus_leave_room_for_errors() {
+		let long = "x".repeat(200);
+		let mut lines: Vec<String> = (0..6_000)
+			.map(|_| format!("[12:00:00] [main/DEBUG]: when the game does {long}"))
+			.collect();
+		for (index, kind) in [(2_500, "Broken"), (3_500, "Missing")] {
+			lines[index] = format!("java.lang.{kind}Exception: {long}");
+		}
+		lines[5_000] = format!("[12:00:20] [main/DEBUG]: joining {long}");
+		let excerpt = excerpt(
+			&lines.join("\n"),
+			Some("when does the game crash while joining")
+		);
+		for line in [2_501, 3_501, 5_001, 6_000] {
+			assert!(excerpt.lines.contains(&line), "line {line} is missing");
+		}
+		let mut kept: Vec<usize> = excerpt.lines.iter().copied().collect();
+		kept.sort_unstable();
+		assert!(kept.windows(2).all(|pair| pair[1] - pair[0] < 200));
+	}
+
+	#[test]
+	fn utc_and_local_times_are_not_compared() {
+		let log = "[20:00:00] [main/INFO]: Stopping!\n2026-12-09T00:00:01Z  WARN \
+		           Ignoring log event\n2026-12-09T00:00:04Z  INFO closed";
+		assert_eq!(timing(log).pauses, [Pause {
+			from: 1,
+			to: 2,
+			ms: 3_000
+		}]);
 	}
 
 	#[test]
