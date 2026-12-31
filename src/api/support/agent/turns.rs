@@ -791,7 +791,7 @@ async fn repeat_contact(
 	let Some(category) = ticket.category.clone() else {
 		return Ok(None);
 	};
-	if !stint.intake {
+	if !stint.unread {
 		return Ok(None);
 	}
 	let project = ticket
