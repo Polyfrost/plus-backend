@@ -293,6 +293,12 @@ pub(in crate::api) enum ServiceEvent {
 		roles: Vec<ServerRole>,
 		#[serde(default)]
 		guild_id: Option<String>
+	},
+	/// Whether a player is in the Polyfrost server. No join date means they
+	/// aren't.
+	Member {
+		discord_user_id: String,
+		guild_joined_at: Option<DateTime<Utc>>
 	}
 }
 
@@ -592,6 +598,16 @@ async fn handle_text(
 					at: Utc::now()
 				});
 			}
+			ServiceEvent::Member {
+				discord_user_id,
+				guild_joined_at
+			} =>
+				contacts::record_membership(
+					&state.database,
+					&discord_user_id,
+					guild_joined_at
+				)
+				.await?,
 		}
 		return Ok(());
 	}

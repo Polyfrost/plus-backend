@@ -315,8 +315,8 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					 attachments?}`. `error` is a short code: `rate_limited`, \
 					 `transient`, `bot_unavailable` and `unknown_message` are retried, \
 					 and anything else, such as `forbidden`, is final. It also sends \
-					 `SupportBridgeEvent` items, `BotStatus` and `ServerInfo`, which \
-					 carry a `type`. Needs an API token with the `support_bridge` scope \
+					 `SupportBridgeEvent` items, `BotStatus`, `ServerInfo` and \
+					 `Member`, which carry a `type`. Needs an API token with the `support_bridge` scope \
 					 in `X-Api-Token`."
 				)(TransformOperation::new(&mut operation))
 				.response_with::<{ StatusCode::SWITCHING_PROTOCOLS.as_u16() }, (), _>(
