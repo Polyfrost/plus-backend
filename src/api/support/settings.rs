@@ -438,7 +438,33 @@ pub(crate) struct SupportAgentSettings {
 	pub(crate) overflow: bool,
 	pub(crate) live_prompt_version: Option<String>,
 	pub(crate) live_model: Option<String>,
-	pub(crate) canary: Option<AgentCanary>
+	pub(crate) canary: Option<AgentCanary>,
+	pub(crate) friction: AgentFriction
+}
+
+/// When a pattern that annoys players is common enough to file a bug issue for.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub(crate) struct AgentFriction {
+	pub(crate) enabled: bool,
+	pub(crate) repo: String,
+	pub(crate) min_tickets: u32,
+	pub(crate) min_share_percent: u32,
+	pub(crate) issues_per_day: u32,
+	pub(crate) refile_after_days: u32
+}
+
+impl Default for AgentFriction {
+	fn default() -> Self {
+		Self {
+			enabled: true,
+			repo: "Polyfrost/support-agent".to_owned(),
+			min_tickets: 5,
+			min_share_percent: 1,
+			issues_per_day: 2,
+			refile_after_days: 14
+		}
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -693,7 +719,8 @@ impl Default for SupportAgentSettings {
 			overflow: false,
 			live_prompt_version: None,
 			live_model: None,
-			canary: None
+			canary: None,
+			friction: AgentFriction::default()
 		}
 	}
 }
@@ -924,6 +951,16 @@ impl SupportAgentSettings {
 					),
 				"support_agent.canary needs a prompt_version, a share from 1 to 50, and \
 				 labels of up to 100 characters"
+			),
+			(
+				valid_repo(&self.friction.repo)
+					&& self.friction.min_tickets > 0
+					&& (1..=100).contains(&self.friction.min_share_percent)
+					&& (1..=10).contains(&self.friction.issues_per_day)
+					&& (1..=365).contains(&self.friction.refile_after_days),
+				"support_agent.friction needs a repo like owner/repo, a positive \
+				 min_tickets, a min_share_percent from 1 to 100, issues_per_day from 1 \
+				 to 10 and refile_after_days from 1 to 365"
 			)
 		];
 		match rules.into_iter().find(|(valid, _)| !valid) {
@@ -1234,6 +1271,7 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::{
+		AgentFriction,
 		AgentKey,
 		AgentMode,
 		SupportAgentSettings,
@@ -1420,6 +1458,25 @@ mod tests {
 		assert!(agent.validate().is_err());
 		agent.key_pool = vec![key("one", Some(32))];
 		assert!(agent.validate().is_err());
+	}
+
+	#[test]
+	fn friction_is_on_and_its_limits_are_checked() {
+		let agent = SupportAgentSettings::default();
+		assert!(agent.friction.enabled);
+		assert_eq!(agent.friction.repo, "Polyfrost/support-agent");
+		let broken: [fn(&mut AgentFriction); 5] = [
+			|friction| friction.repo.clear(),
+			|friction| friction.min_tickets = 0,
+			|friction| friction.min_share_percent = 101,
+			|friction| friction.issues_per_day = 11,
+			|friction| friction.refile_after_days = 0
+		];
+		for change in broken {
+			let mut agent = SupportAgentSettings::default();
+			change(&mut agent.friction);
+			assert!(agent.validate().is_err());
+		}
 	}
 
 	#[test]

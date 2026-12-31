@@ -149,6 +149,7 @@ pub mod support_dismissed_link_sites;
 pub mod support_dm_choices;
 pub mod support_events;
 pub mod support_feed;
+pub mod support_friction_issues;
 pub mod support_incidents;
 pub mod support_issue_edits;
 pub mod support_issues;

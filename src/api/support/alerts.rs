@@ -63,6 +63,7 @@ pub(in crate::api) const OVERFLOW_RECONFIRM: &str = "incident_overflow_reconfirm
 pub(in crate::api) const RELEASE_CHECKS_FAILING: &str = "release_checks_failing";
 pub(in crate::api) const FIXED_VERSION_UNANSWERED: &str = "fixed_version_unanswered";
 pub(in crate::api) const AUDIT_RUNS_FAILING: &str = "audit_runs_failing";
+pub(in crate::api) const STAFF_REPLIES_SLOW: &str = "staff_replies_slow";
 pub(in crate::api) const SAFETY_THREAT: &str = "safety_threat";
 pub(in crate::api) const GITHUB_FAILING: &str = "github_failing";
 pub(in crate::api) const ISSUE_NOT_FILED: &str = "issue_not_filed";
@@ -356,6 +357,15 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 		(FIXED_VERSION_UNANSWERED, ..) =>
 			"A \"Fixed in which version?\" question has waited 14 days.".to_owned(),
 		(AUDIT_RUNS_FAILING, ..) => "Two audit runs in a row failed.".to_owned(),
+		(STAFF_REPLIES_SLOW, ..) => format!(
+			"{} tickets waited over 6 hours for staff after a handoff in the last 7 \
+			 days.",
+			alert
+				.data
+				.get("tickets")
+				.and_then(Value::as_i64)
+				.unwrap_or_default()
+		),
 		(SAFETY_THREAT, Some(number), _) => format!(
 			"Ticket #{number} mentions self-harm or a threat. It went to the team with \
 			 high priority."

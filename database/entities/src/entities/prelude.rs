@@ -146,6 +146,7 @@ pub use super::support_dismissed_link_sites::Entity as SupportDismissedLinkSites
 pub use super::support_dm_choices::Entity as SupportDmChoices;
 pub use super::support_events::Entity as SupportEvents;
 pub use super::support_feed::Entity as SupportFeed;
+pub use super::support_friction_issues::Entity as SupportFrictionIssues;
 pub use super::support_incidents::Entity as SupportIncidents;
 pub use super::support_issue_edits::Entity as SupportIssueEdits;
 pub use super::support_issues::Entity as SupportIssues;

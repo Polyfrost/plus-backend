@@ -58,6 +58,7 @@ use crate::{
 				audit,
 				canary,
 				filing,
+				friction,
 				org_usage,
 				pacing,
 				recovery,
@@ -153,6 +154,7 @@ pub(in crate::api) fn spawn_support_sweepers(state: ApiState) {
 	);
 	turns::spawn_self_harm_worker(state.clone());
 	audit::spawn_audit(state.clone());
+	friction::spawn_friction_watch(state.clone());
 	org_usage::spawn_usage_pull(state.clone());
 	canary::spawn_canary_check(state.clone());
 	let clocks = state.clone();
