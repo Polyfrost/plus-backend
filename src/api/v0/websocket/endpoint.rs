@@ -1220,17 +1220,13 @@ pub(super) async fn unwatch_on_failure<T, E>(
 	result
 }
 
-pub(super) fn snapshot_players(
-	requester: Uuid,
-	requested_self: bool,
-	newly_subscribed: &[Uuid],
-	rejected: &[Uuid],
-) -> Vec<Uuid> {
-	let mut players = newly_subscribed.to_vec();
-	if requested_self && !players.contains(&requester) && !rejected.contains(&requester) {
-		players.push(requester);
-	}
-	players
+fn snapshot_players(requested: &[Uuid], rejected: &[Uuid]) -> Vec<Uuid> {
+	let mut seen = HashSet::new();
+	requested
+		.iter()
+		.copied()
+		.filter(|player| !rejected.contains(player) && seen.insert(*player))
+		.collect()
 }
 
 pub(super) fn sends_saved_colors(requester: Uuid, snapshot_players: &[Uuid]) -> bool {
@@ -1247,7 +1243,7 @@ async fn subscribe(
 ) -> Result<ClientBoundPacket, WebsocketError> {
 	let requested_self = players.contains(&requester.minecraft_uuid);
 	let Some((newly_subscribed, rejected)) =
-		watch_players(&state.realtime, connection_id, players).await
+		watch_players(&state.realtime, connection_id, players.clone()).await
 	else {
 		return Ok(empty_snapshot(Vec::new(), request_id, received_at));
 	};
@@ -1259,12 +1255,7 @@ async fn subscribe(
 		);
 	}
 
-	let players = snapshot_players(
-		requester.minecraft_uuid,
-		requested_self,
-		&newly_subscribed,
-		&rejected,
-	);
+	let players = snapshot_players(&players, &rejected);
 	if players.is_empty() {
 		return Ok(empty_snapshot(rejected, request_id, received_at));
 	}
@@ -3944,17 +3935,17 @@ mod tests {
 		assert!(!last_game_connection_closed(&rt, &connection_of(player, ClientKind::Other)).await);
 	}
 
-	#[test]
-	fn subscribing_to_yourself_always_snapshots_your_account() {
-		let owner = Uuid::new_v4();
-		let other = Uuid::new_v4();
+	#[tokio::test]
+	async fn resubscribing_snapshots_players_already_watched() {
+		let rt = RealtimeState::default();
+		let (watched, other, fake) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::nil());
+		let (connection_id, _rx) = connect(&rt, Uuid::new_v4()).await;
+		watch_players(&rt, connection_id, vec![watched]).await;
 
-		assert_eq!(snapshot_players(owner, true, &[], &[]), vec![owner]);
-		assert_eq!(snapshot_players(owner, true, &[other], &[]), vec![other, owner]);
-		assert_eq!(snapshot_players(owner, true, &[owner, other], &[]), vec![owner, other]);
-		assert_eq!(snapshot_players(owner, true, &[], &[owner]), Vec::<Uuid>::new());
-		assert_eq!(snapshot_players(owner, false, &[other], &[]), vec![other]);
-		assert_eq!(snapshot_players(owner, false, &[], &[]), Vec::<Uuid>::new());
+		let requested = vec![watched, other, watched, fake];
+		let (newly, rejected) = watch_players(&rt, connection_id, requested.clone()).await.unwrap();
+		assert_eq!((newly, &rejected), (vec![other], &vec![fake]));
+		assert_eq!(snapshot_players(&requested, &rejected), vec![watched, other]);
 	}
 
 	#[tokio::test]
