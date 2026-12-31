@@ -11,6 +11,7 @@ use entities::{
 	support_tickets
 };
 use sea_orm::{
+	ActiveEnum,
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
@@ -180,7 +181,7 @@ async fn undo(
 	SupportIssues::update_many()
 		.col_expr(
 			support_issues::Column::State,
-			Expr::value(SupportIssueState::Open)
+			SupportIssueState::Open.as_enum()
 		)
 		.col_expr(
 			support_issues::Column::ClosedAt,
