@@ -29,6 +29,7 @@ use crate::api::{
 		agent::{
 			handoff::{self, Handoff, hand_off, stop_gathering},
 			pacing,
+			recovery,
 			turns::{asks_for_person, lock_ticket}
 		},
 		alerts,
@@ -41,7 +42,8 @@ use crate::api::{
 	}
 };
 
-const ENABLED_KEY: &str = "support_agent.enabled";
+pub(super) const ENABLED_KEY: &str = "support_agent.enabled";
+pub(super) const BREAKER_REASON: &str = "circuit_breaker";
 const RELEASE_BATCH: u64 = 500;
 
 pub(super) async fn failed_twice(
@@ -115,7 +117,7 @@ async fn breaker(state: &ApiState) -> SupportResult<()> {
 	history::system_change(
 		state,
 		json!({ "support_agent": { "enabled": false } }),
-		"circuit_breaker",
+		BREAKER_REASON,
 		Map::new()
 	)
 	.await?;
@@ -126,10 +128,10 @@ async fn breaker(state: &ApiState) -> SupportResult<()> {
 	pacing::raise(
 		state,
 		alerts::AGENT_CIRCUIT_BREAKER,
-		json!({ "failed_turns": trip })
+		json!({ "failed_turns": trip, "retry_at": recovery::next_retry(db).await? })
 	)
 	.await?;
-	release_all(state, "circuit_breaker").await;
+	release_all(state, BREAKER_REASON).await;
 	Ok(())
 }
 

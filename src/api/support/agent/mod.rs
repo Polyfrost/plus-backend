@@ -19,6 +19,7 @@ pub(in crate::api) mod org_usage;
 pub(in crate::api) mod pacing;
 mod progress;
 pub(in crate::api) mod quality;
+pub(in crate::api) mod recovery;
 pub(in crate::api) mod regression;
 mod releases;
 mod reply;

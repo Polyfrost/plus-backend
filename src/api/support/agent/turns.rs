@@ -1340,7 +1340,9 @@ pub(super) fn end_doc(op: TransformOperation) -> TransformOperation {
 			 failed turn and is saved as `error`: the second failed turn in a row on a \
 			 ticket hands it to a person with reason `agent_error`, and \
 			 `support_agent.error_trip` failed \
-			 turns in a row across all tickets turn the agent off. Set \
+			 turns in a row across all tickets turn the agent off. It turns back on by \
+			 itself after 15 minutes, then 1 hour, then 4 hours if it trips again \
+			 within a day, and takes back the tickets it lost. Set \
 			 `screening_error` when the turn failed because screening couldn't answer: \
 			 it still counts for the ticket but not toward the circuit breaker. Set \
 			 `skip_breaker` when the turn failed for a reason outside the agent, such \

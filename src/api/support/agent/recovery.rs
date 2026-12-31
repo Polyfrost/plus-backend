@@ -1,0 +1,343 @@
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
+use entities::{
+	prelude::*,
+	sea_orm_active_enums::SupportAssignment,
+	support_settings_history,
+	support_tickets
+};
+use sea_orm::{
+	ColumnTrait,
+	ConnectionTrait,
+	DbBackend,
+	DbErr,
+	EntityTrait,
+	FromQueryResult,
+	QueryFilter,
+	QueryOrder,
+	QuerySelect,
+	Statement,
+	TransactionTrait
+};
+use serde_json::{Map, json};
+use uuid::Uuid;
+
+use crate::{
+	api::{
+		ApiState,
+		support::{
+			SupportResult,
+			agent::{
+				assign::{self, PAUSE_EVENT},
+				fanout::{BREAKER_REASON, ENABLED_KEY},
+				pacing,
+				triage,
+				turns::{OWNERSHIP_EVENTS, lock_ticket}
+			},
+			alerts,
+			history,
+			settings::{AgentMode, SupportAgentSettings}
+		}
+	},
+	utils::encryption::MessageCipher
+};
+
+/// How long each trip in a row keeps the agent off. After the last one it stays
+/// off until a person turns it on.
+const RETRY_MINUTES: [i64; 3] = [15, 60, 240];
+const TRIP_WINDOW: TimeDelta = TimeDelta::hours(24);
+const HISTORY_ROWS: u64 = 10;
+const PER_SWEEP: usize = 100;
+const SWITCHED_ON_VIA: &str = "switched_on";
+const WAKE: &str = "hand_back";
+
+/// Tickets nobody has owned since the agent was released from them for being
+/// off, and tickets that came in while it was off.
+const LOST_SQL: &str =
+	"SELECT t.id, t.category, t.project_ids, l.kind IS NOT NULL AS released FROM \
+	 support_tickets t LEFT JOIN LATERAL (SELECT e.kind, e.data->>'reason' AS reason \
+	 FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($1) ORDER BY e.id \
+	 DESC LIMIT 1) l ON true WHERE t.assignment IS NULL AND t.status <> 'closed' AND \
+	 t.info_gathering_since IS NULL AND ($2::uuid IS NULL OR t.id = $2) AND ((l.kind = \
+	 'release' AND l.reason IN ('circuit_breaker', 'mode_off')) OR (l.kind IS NULL AND \
+	 (SELECT h.after FROM support_settings_history h WHERE h.key = \
+	 'support_agent.enabled' AND h.created_at <= t.created_at ORDER BY h.id DESC LIMIT \
+	 1) = 'false'::jsonb)) ORDER BY t.status = 'open' DESC, t.updated_at DESC";
+
+#[derive(Debug, FromQueryResult)]
+struct Lost {
+	id: Uuid,
+	category: Option<String>,
+	project_ids: Vec<Uuid>,
+	released: bool
+}
+
+async fn lost(db: &impl ConnectionTrait, id: Option<Uuid>) -> Result<Vec<Lost>, DbErr> {
+	let kinds: Vec<String> = OWNERSHIP_EVENTS
+		.into_iter()
+		.chain([PAUSE_EVENT])
+		.map(str::to_owned)
+		.collect();
+	Lost::find_by_statement(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		LOST_SQL,
+		[kinds.into(), id.into()]
+	))
+	.all(db)
+	.await
+}
+
+fn retry_after(rows: &[support_settings_history::Model]) -> Option<DateTime<FixedOffset>> {
+	let switched_off =
+		|row: &support_settings_history::Model| row.after == Some(json!(false));
+	let last = rows.first()?;
+	let tripped = switched_off(last)
+		&& last.actor_user_id.is_none()
+		&& last
+			.data
+			.as_ref()
+			.is_some_and(|data| data["reason"] == BREAKER_REASON);
+	if !tripped {
+		return None;
+	}
+	let earlier = rows[1..]
+		.iter()
+		.take_while(|row| {
+			row.actor_user_id.is_none() && row.created_at > last.created_at - TRIP_WINDOW
+		})
+		.filter(|row| switched_off(row))
+		.count();
+	let minutes = RETRY_MINUTES.get(earlier)?;
+	Some(last.created_at + TimeDelta::minutes(*minutes))
+}
+
+pub(super) async fn next_retry(
+	db: &impl ConnectionTrait
+) -> Result<Option<DateTime<FixedOffset>>, DbErr> {
+	let rows = SupportSettingsHistory::find()
+		.filter(support_settings_history::Column::Key.eq(ENABLED_KEY))
+		.order_by_desc(support_settings_history::Column::Id)
+		.limit(HISTORY_ROWS)
+		.all(db)
+		.await?;
+	Ok(retry_after(&rows))
+}
+
+pub(in crate::api) async fn sweep(state: &ApiState) -> SupportResult<()> {
+	let db = &state.database;
+	if !state.settings.get().support_agent.enabled {
+		if next_retry(db).await?.is_none_or(|at| at > Utc::now()) {
+			return Ok(());
+		}
+		tracing::info!("Turning the support agent back on after the circuit breaker");
+		history::system_change(
+			state,
+			json!({ "support_agent": { "enabled": true } }),
+			"circuit_breaker_retry",
+			Map::new()
+		)
+		.await?;
+	}
+	pacing::settle(state, alerts::AGENT_CIRCUIT_BREAKER).await?;
+	pacing::settle(state, alerts::AGENT_KILL_SWITCH).await?;
+	let settings = state.settings.get();
+	let agent = &settings.support_agent;
+	let rows = lost(db, None).await?;
+	let back = rows
+		.into_iter()
+		.filter(|row| {
+			agent.effective_mode(row.category.as_deref(), &row.project_ids)
+				!= AgentMode::Off
+		})
+		.take(PER_SWEEP);
+	for row in back {
+		if let Err(error) = give_back(state, row.id).await {
+			tracing::warn!(id = %row.id, %error, "couldn't give a ticket back to the agent");
+		}
+	}
+	Ok(())
+}
+
+async fn give_back(state: &ApiState, id: Uuid) -> SupportResult<()> {
+	let cipher = state.support_runtime.cipher()?;
+	let txn = state.database.begin().await?;
+	let settings = state.settings.get();
+	let Some((ticket, wakes)) =
+		take_back(&txn, cipher, &settings.support_agent, id).await?
+	else {
+		return Ok(());
+	};
+	txn.commit().await?;
+	let runtime = &state.support_runtime;
+	runtime.staff_events().ticket_updated(&ticket);
+	if wakes {
+		runtime.agent_events().wake(&ticket, WAKE);
+	}
+	Ok(())
+}
+
+async fn take_back(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	id: Uuid
+) -> SupportResult<Option<(support_tickets::Model, bool)>> {
+	let ticket = lock_ticket(db, id).await?;
+	let Some(row) = lost(db, Some(id)).await?.pop() else {
+		return Ok(None);
+	};
+	if agent.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+		== AgentMode::Off
+	{
+		return Ok(None);
+	}
+	let wakes = triage::waiting(db, cipher, id, true).await?.needs_turn;
+	// Without the wake, the watchdog counts the time the agent was off as its own
+	// and hands the ticket to a person.
+	let wake = wakes.then_some(WAKE);
+	let ticket = if row.released {
+		assign::assign_agent(db, ticket, SWITCHED_ON_VIA, wake).await?
+	} else {
+		assign::take(db, agent, ticket, SWITCHED_ON_VIA, wake).await?
+	};
+	let wakes = wakes && ticket.assignment == Some(SupportAssignment::Agent);
+	Ok(Some((ticket, wakes)))
+}
+
+#[cfg(test)]
+mod tests {
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::Database;
+
+	use super::*;
+
+	fn row(
+		minutes_ago: i64,
+		after: bool,
+		actor_user_id: Option<i32>,
+		reason: &str
+	) -> support_settings_history::Model {
+		support_settings_history::Model {
+			id: 0,
+			key: ENABLED_KEY.to_owned(),
+			before: Some(json!(!after)),
+			after: Some(json!(after)),
+			actor_user_id,
+			data: Some(json!({ "reason": reason })),
+			created_at: DateTime::UNIX_EPOCH.fixed_offset()
+				- TimeDelta::minutes(minutes_ago)
+		}
+	}
+
+	#[test]
+	fn only_the_breaker_turns_itself_back_on_and_it_waits_longer_each_time() {
+		let wait = |rows: &[support_settings_history::Model]| {
+			retry_after(rows).map(|at| (at - rows[0].created_at).num_minutes())
+		};
+		let trip = |ago| row(ago, false, None, BREAKER_REASON);
+		let retried = |ago| row(ago, true, None, "circuit_breaker_retry");
+		let person = |ago, on| row(ago, on, Some(1), "why");
+		assert_eq!(wait(&[]), None);
+		assert_eq!(wait(&[person(0, false)]), None);
+		assert_eq!(wait(&[person(0, false), trip(5)]), None);
+		assert_eq!(wait(&[trip(0)]), Some(15));
+		assert_eq!(wait(&[trip(0), retried(5), trip(20)]), Some(60));
+		assert_eq!(
+			wait(&[trip(0), retried(5), trip(65), retried(70), trip(85)]),
+			Some(240)
+		);
+		assert_eq!(
+			wait(&[
+				trip(0),
+				retried(5),
+				trip(245),
+				retried(250),
+				trip(310),
+				retried(315),
+				trip(330)
+			]),
+			None
+		);
+		assert_eq!(wait(&[trip(0), person(5, true), trip(20)]), Some(15));
+		assert_eq!(wait(&[trip(0), retried(1500), trip(1515)]), Some(15));
+	}
+
+	#[tokio::test]
+	async fn the_agent_takes_back_only_what_it_lost_by_being_off() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		// Rolled back at the end: the settings history is shared with other tests.
+		let txn = db.begin().await.expect("test step");
+		txn.execute_unprepared(
+			"INSERT INTO support_settings_history (key, before, after, created_at) VALUES \
+			 ('support_agent.enabled', 'true', 'false', now() - interval '3 hours'), \
+			 ('support_agent.enabled', 'false', 'true', now() - interval '1 hour')"
+		)
+		.await
+		.expect("test step");
+		let cipher = MessageCipher::from_config(
+			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"a"
+		)
+		.expect("test step")
+		.expect("test step");
+		let agent = SupportAgentSettings {
+			mode: AgentMode::Send,
+			..Default::default()
+		};
+		let breaker = r#"('release', '{"reason": "circuit_breaker"}')"#;
+		let switched_off = r#"('release', '{"reason": "mode_off"}')"#;
+		let by_staff = "('release', '{}')";
+		let claim = "('claim', '{}')";
+		let note = "('tag', '{}')";
+		for (name, hours_ago, status, events, asks, expected) in [
+			("breaker", 5, "open", vec![breaker], true, Some(true)),
+			("switch", 5, "open", vec![switched_off], true, Some(true)),
+			("quiet", 5, "pending", vec![breaker], false, Some(false)),
+			("resolved", 5, "resolved", vec![breaker, note], false, Some(false)),
+			("closed", 5, "closed", vec![breaker], true, None),
+			("claimed since", 5, "open", vec![breaker, claim, by_staff], true, None),
+			("staff let go", 5, "open", vec![by_staff], true, None),
+			("came in while off", 2, "open", vec![], true, Some(true)),
+			("came in before", 5, "open", vec![], true, None),
+			("came in after", 0, "open", vec![], true, None)
+		] {
+			let id = Uuid::new_v4();
+			let mut sql = format!(
+				"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+				 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+				 created_at) VALUES ('{id}', '{id}', 'discord', '{status}', now() - \
+				 interval '{hours_ago} hours');"
+			);
+			for event in events {
+				let event = event.trim_matches(['(', ')']);
+				sql.push_str(&format!(
+					"INSERT INTO support_events (ticket_id, kind, data) VALUES ('{id}', \
+					 {event});"
+				));
+			}
+			if asks {
+				let text = cipher.encrypt("it crashes when I join");
+				sql.push_str(&format!(
+					"INSERT INTO support_messages (ticket_id, channel, author_kind, \
+					 content) VALUES ('{id}', 'discord', 'contact', '{text}');"
+				));
+			}
+			txn.execute_unprepared(&sql).await.expect("test step");
+			let taken = take_back(&txn, &cipher, &agent, id)
+				.await
+				.expect("test step");
+			assert_eq!(taken.as_ref().map(|(_, wakes)| *wakes), expected, "{name}");
+			if let Some((ticket, _)) = taken {
+				assert_eq!(ticket.assignment, Some(SupportAssignment::Agent), "{name}");
+				let again = take_back(&txn, &cipher, &agent, id)
+					.await
+					.expect("test step");
+				assert!(again.is_none(), "{name}");
+			}
+		}
+		txn.rollback().await.expect("test step");
+	}
+}

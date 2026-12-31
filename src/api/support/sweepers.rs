@@ -59,6 +59,7 @@ use crate::{
 				canary,
 				org_usage,
 				pacing,
+				recovery,
 				regression,
 				tracked,
 				triage::{Triage, attachment_counts, triage},
@@ -189,6 +190,7 @@ async fn run_clocks(state: &ApiState) -> bool {
 	enqueued |= logged("solved ticket closes", sweep_closes(state).await);
 	enqueued |= logged("claim releases", ownership::sweep(state).await);
 	enqueued |= logged("agent pauses", pause::sweep(state).await);
+	logged("agent recovery", recovery::sweep(state).await.map(|()| false));
 	enqueued |= logged("agent watchdog", watchdog::sweep(state, *BOOTED).await);
 	enqueued |= logged("link approvals", approvals::expire(state).await);
 	logged("agent pacing", pacing::refresh(state).await.map(|()| false));

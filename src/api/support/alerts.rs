@@ -324,7 +324,13 @@ pub(super) fn describe(alert: &support_alerts::Model) -> String {
 		(AGENT_CAP_PAUSED, ..) => "The agent paused after reaching a cap.".to_owned(),
 		(AGENT_KILL_SWITCH, ..) => "The agent kill switch is on.".to_owned(),
 		(AGENT_WATCHDOG, ..) => "The agent watchdog handed off a ticket.".to_owned(),
-		(AGENT_CIRCUIT_BREAKER, ..) => "The agent circuit breaker tripped.".to_owned(),
+		(AGENT_CIRCUIT_BREAKER, ..)
+			if alert.data.get("retry_at").is_some_and(|at| !at.is_null()) =>
+			"The agent circuit breaker tripped. The agent turns back on by itself later."
+				.to_owned(),
+		(AGENT_CIRCUIT_BREAKER, ..) => "The agent circuit breaker tripped. The agent \
+		                                stays off until someone turns it back on."
+			.to_owned(),
 		(AGENT_AUTO_DOWNGRADE, ..) =>
 			"A category was moved to draft mode after a quality drop.".to_owned(),
 		(AGENT_CANARY_ROLLBACK, ..) => canary_line(
