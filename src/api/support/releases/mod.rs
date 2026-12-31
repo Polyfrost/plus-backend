@@ -1324,17 +1324,22 @@ async fn fire_locked(
 	};
 	let waiting = watch.source == SupportWatchSource::Issue
 		&& fix_wait::is_waiting(db, ticket).await?;
-	let mut delivered = if skipped.is_some() {
-		waiting.then(|| Delivered {
-			ticket: ticket.clone(),
-			message: None,
-			user: None,
-			discord: false
-		})
+	let over = waiting
+		&& fix_wait::awaited(db, ticket.id, watch.issue_id)
+			.await?
+			.is_none();
+	let mut delivered = if over {
+		// a skipped message still leaves the question to ask
+		let text = match skipped {
+			Some(_) => copy::FIX_SHIPPED_ASK.to_owned(),
+			None => format!("{text}\n\n{}", copy::FIX_SHIPPED_ASK)
+		};
+		Some(deliver_any_age(db, cipher, ticket.clone(), &text).await?)
+	} else if skipped.is_some() {
+		None
 	} else if waiting {
 		// the player was promised to hear about this fix, however long it took
-		let text = format!("{text}\n\n{}", copy::FIX_SHIPPED_ASK);
-		Some(deliver_any_age(db, cipher, ticket.clone(), &text).await?)
+		Some(deliver_any_age(db, cipher, ticket.clone(), text).await?)
 	} else {
 		// late messages are held back so that nobody gets one about a forgotten
 		// ticket out of the blue, but linking it is a deliberate choice
@@ -1361,9 +1366,8 @@ async fn fire_locked(
 	let mut active: support_release_watches::ActiveModel = watch.clone().into();
 	active.fired_at = Set(Some(now));
 	active.update(db).await?;
-	if waiting && let Some(delivered) = &mut delivered {
-		delivered.ticket =
-			fix_wait::shipped(db, delivered.ticket.clone(), watch.issue_id).await?;
+	if over && let Some(delivered) = &mut delivered {
+		delivered.ticket = fix_wait::shipped(db, delivered.ticket.clone()).await?;
 	}
 	events::write(
 		db,
@@ -1377,7 +1381,8 @@ async fn fire_locked(
 			"mod_id": watch.mod_id,
 			"version": watch.version,
 			"source": watch.source,
-			"delivered": delivered.as_ref().is_some_and(|delivered| delivered.message.is_some()),
+			"delivered": skipped.is_none()
+				&& delivered.as_ref().is_some_and(|delivered| delivered.message.is_some()),
 			"skipped": skipped,
 			"by_link": by_link,
 		})
@@ -1952,6 +1957,7 @@ mod tests {
 	use entities::{
 		sea_orm_active_enums::SupportTicketStatus,
 		support_issues,
+		support_messages,
 		support_release_watches,
 		support_tickets
 	};
@@ -1964,6 +1970,7 @@ mod tests {
 		DbBackend,
 		EntityTrait,
 		QueryFilter,
+		QueryOrder,
 		Statement
 	};
 	use serde_json::{from_value, json};
@@ -1972,6 +1979,7 @@ mod tests {
 	use super::{
 		Availability,
 		SupportIssues,
+		SupportMessages,
 		SupportReleaseWatches,
 		SupportSettings,
 		SupportTickets,
@@ -1985,7 +1993,7 @@ mod tests {
 		told_same_fix
 	};
 	use crate::{
-		api::support::{issue_sync, tickets},
+		api::support::{copy, issue_sync, tickets},
 		utils::encryption::MessageCipher
 	};
 
@@ -2319,36 +2327,63 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_shipped_fix_ends_the_wait_and_asks_the_player() {
+	async fn the_last_shipped_fix_ends_the_wait_and_asks_the_player() {
 		let Some(scratch) = Scratch::open().await else {
 			return;
 		};
 		let db = &scratch.db;
-		let issue = scratch.issue("closed_completed").await;
+		let first = scratch.issue("closed_completed").await;
+		let last = scratch.issue("open").await;
 		let ticket = scratch.ticket(scratch.contact().await, 90, None).await;
 		scratch
 			.run(format!(
 				"UPDATE support_tickets SET status = 'on_hold' WHERE id = '{0}'; INSERT \
 				 INTO support_events (ticket_id, kind, data) VALUES ('{0}', 'status', \
 				 '{{\"to\": \"on_hold\", \"reason\": \"waiting_fix\"}}'); INSERT INTO \
-				 support_ticket_issues (ticket_id, issue_id) VALUES ('{0}', '{1}')",
-				ticket.id, issue.id
+				 support_ticket_issues (ticket_id, issue_id) VALUES ('{0}', '{1}'), \
+				 ('{0}', '{2}')",
+				ticket.id, first.id, last.id
 			))
 			.await;
-		let load = async || {
-			tickets::by_id(db, ticket.id)
+		// the second fix is in the same release, so only its question goes out
+		for (issue, said, status) in [
+			(&first, "Fixed", SupportTicketStatus::OnHold),
+			(&last, copy::FIX_SHIPPED_ASK, SupportTicketStatus::Pending)
+		] {
+			scratch
+				.run(format!(
+					"UPDATE support_issues SET state = 'closed_completed' WHERE id = \
+					 '{}'",
+					issue.id
+				))
+				.await;
+			let held = tickets::by_id(db, ticket.id)
 				.await
 				.expect("test step")
+				.expect("test step");
+			issue_sync::add_watches(db, issue, slice::from_ref(&held), None, false)
+				.await
+				.expect("test step");
+			assert_eq!(scratch.fire(&held).await, vec![true]);
+			let sent = SupportMessages::find()
+				.filter(support_messages::Column::TicketId.eq(ticket.id))
+				.order_by_desc(support_messages::Column::Id)
+				.one(db)
+				.await
 				.expect("test step")
-		};
-		let held = load().await;
-		issue_sync::add_watches(db, &issue, std::slice::from_ref(&held), None, false)
-			.await
-			.expect("test step");
-		assert_eq!(scratch.fire(&held).await, vec![true]);
-		let asked = load().await;
-		assert_eq!(asked.status, SupportTicketStatus::Pending);
-		assert!(asked.pending_since.is_some() && asked.last_reply_at.is_some());
+				.expect("test step");
+			let text = scratch.cipher.decrypt(&sent.content).expect("test step");
+			assert_eq!(text, said);
+			let after = tickets::by_id(db, ticket.id)
+				.await
+				.expect("test step")
+				.expect("test step");
+			assert_eq!(after.status, status);
+			assert_eq!(
+				after.pending_since.is_some(),
+				status == SupportTicketStatus::Pending
+			);
+		}
 	}
 
 	struct Scratch {

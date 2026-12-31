@@ -16,8 +16,8 @@ pub(crate) const WAITING_FOR_FIX: &str = "Bug filed. This ticket stays open unti
                                           if anything changes.";
 pub(crate) const FIX_SHIPPED_ASK: &str = "Is it fixed for you now? Let us know here.";
 pub(crate) const FIX_WAIT_OVER: &str =
-	"The bug this ticket waited for was unlinked, deleted or merged into a closed issue, \
-	 so no fix message will come. Check its issues, then answer the player or resolve it.";
+	"This ticket was on hold for a bug that is now closed or no longer linked, and no fix \
+	 message went out for it. Check if it's fixed, then tell the player or resolve this.";
 pub(crate) const PLAYER_UNANSWERED: &str =
 	"The player wrote last and got no answer they can see. Answer them.";
 pub(crate) const PENDING_REMINDER: &str = "Still need help? Reply here.";

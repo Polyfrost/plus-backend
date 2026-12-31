@@ -61,7 +61,7 @@ use crate::{
 				pacing,
 				regression,
 				tracked,
-				triage::{attachment_counts, small_talk},
+				triage::{Triage, attachment_counts, triage},
 				turns,
 				watchdog
 			},
@@ -376,7 +376,6 @@ fn cause_line(
 async fn unanswered(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	agent: &SupportAgentSettings,
 	ticket_id: Uuid
 ) -> SupportResult<bool> {
 	let visible = || {
@@ -405,9 +404,10 @@ async fn unanswered(
 	let files = attachment_counts(db, since.iter().map(|row| row.id).collect()).await?;
 	Ok(since.iter().any(|row| {
 		let files = files.get(&row.id).copied().unwrap_or_default();
-		cipher
-			.decrypt(&row.content)
-			.map_or(true, |text| !small_talk(&text, files, agent))
+		cipher.decrypt(&row.content).map_or(true, |text| {
+			triage(&text, files) != Triage::Ack
+				&& !messages::is_acknowledgement(&text, files)
+		})
 	}))
 }
 
@@ -435,7 +435,7 @@ async fn reopen_unanswered(
 	let lines = if ticket.assignment == Some(SupportAssignment::Agent)
 		&& !tracked::reply_waits(db, ticket.id).await?
 	{
-		vec![fix_wait::note(db, cipher, ticket.id, copy::PLAYER_UNANSWERED).await?]
+		vec![fix_wait::note(db, cipher, &ticket, copy::PLAYER_UNANSWERED).await?]
 	} else {
 		Vec::new()
 	};
@@ -477,16 +477,19 @@ async fn hold_for_fix(
 	}))
 }
 
-/// Moves a `pending` ticket that waits on us rather than on the player to where
-/// it belongs, and gives back the ones that do wait on the player.
+/// Moves a `pending` ticket whose bug isn't fixed yet to where it belongs: open
+/// when the player wrote last, otherwise on hold. Gives back every other
+/// ticket.
 async fn waits_on_us(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	agent: &SupportAgentSettings,
 	contact: &support_contacts::Model,
 	ticket: support_tickets::Model
 ) -> SupportResult<Result<Swept, support_tickets::Model>> {
-	if unanswered(db, cipher, agent, ticket.id).await? {
+	if fix_wait::awaited(db, ticket.id, None).await?.is_none() {
+		return Ok(Err(ticket));
+	}
+	if unanswered(db, cipher, ticket.id).await? {
 		return Ok(Ok(reopen_unanswered(db, cipher, ticket).await?));
 	}
 	// An unfinished tracked issue means the player was asked for something.
@@ -759,8 +762,7 @@ async fn pending_one(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		};
 		return Ok(swept.announce(state, &who).await);
 	}
-	let agent = &settings.support_agent;
-	let ticket = match waits_on_us(&txn, cipher, agent, &who.contact, ticket).await? {
+	let ticket = match waits_on_us(&txn, cipher, &who.contact, ticket).await? {
 		Ok(swept) => {
 			txn.commit().await?;
 			return Ok(swept.announce(state, &who).await);
@@ -1365,7 +1367,7 @@ mod tests {
 	use super::{PendingStep, SolveStep, before, pending_step, solve_step, waits_on_us};
 	use crate::api::support::{
 		fix_wait::tests::Scratch,
-		settings::{SupportAgentSettings, SupportClockSettings},
+		settings::SupportClockSettings,
 		solve_check::{By, Check, Choice}
 	};
 
@@ -1386,18 +1388,17 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_quiet_ticket_that_waits_on_us_is_never_closed() {
+	async fn a_quiet_ticket_with_an_unfixed_bug_is_never_closed() {
 		let Some(scratch) = Scratch::open().await else {
 			return;
 		};
-		let agent = SupportAgentSettings::default();
 		let open = Some(SupportTicketStatus::Open);
 		let on_hold = Some(SupportTicketStatus::OnHold);
 		for (issue, last, moved, noted) in [
 			(None, None, None, 0),
-			(None, Some("ok thanks"), None, 0),
-			(None, Some("it still crashes when I join"), open, 1),
+			(None, Some("it still crashes when I join"), None, 0),
 			(Some("open"), None, on_hold, 1),
+			(Some("open"), Some("ok thanks"), on_hold, 1),
 			(Some("open"), Some("it still crashes when I join"), open, 1),
 			(Some("draft"), None, on_hold, 0),
 			(Some("closed_completed"), None, None, 0)
@@ -1418,11 +1419,10 @@ mod tests {
 					.says(&ticket, SupportAuthorKind::Contact, last)
 					.await;
 			}
-			let swept =
-				waits_on_us(&scratch.db, &scratch.cipher, &agent, &contact, ticket)
-					.await
-					.expect("test step")
-					.ok();
+			let swept = waits_on_us(&scratch.db, &scratch.cipher, &contact, ticket)
+				.await
+				.expect("test step")
+				.ok();
 			let lines = swept.as_ref().map_or(0, |swept| swept.lines.len());
 			let status = swept.map(|swept| swept.ticket.status);
 			assert_eq!((status, lines), (moved, noted), "{issue:?} {last:?}");

@@ -54,6 +54,7 @@ use crate::{
 			deliveries::{self, PRIMARY, SECONDARY},
 			discord::{self, Say},
 			events,
+			fix_wait,
 			messages::{self, NewMessage},
 			ownership,
 			player::{SupportPlayer, announce_messages, announce_ticket},
@@ -365,8 +366,8 @@ pub(in crate::api) async fn detach(
 
 /// Takes the ticket out of its incident. `tracked::reconcile` reopens and wakes
 /// it for an `open` tracked issue; otherwise it reopens and wakes the agent
-/// unless it still waits on a snooze or a tracked release. Who owns it doesn't
-/// change.
+/// unless it still waits on a snooze, a tracked release or the fix of a filed
+/// bug. Who owns it doesn't change.
 pub(in crate::api) async fn leave(
 	db: &impl ConnectionTrait,
 	ticket: support_tickets::Model,
@@ -393,7 +394,15 @@ pub(in crate::api) async fn leave(
 		json!({ "action": DETACH, "incident_id": incident_id, "by": by })
 	)
 	.await?;
-	let left = tracked::reconcile(db, ticket, actor, Some(tracked::WAKE_OPEN)).await?;
+	let mut left =
+		tracked::reconcile(db, ticket, actor, Some(tracked::WAKE_OPEN)).await?;
+	if left.ticket.status == SupportTicketStatus::OnHold
+		&& !snooze::still_waiting(db, &left.ticket).await?
+		&& fix_wait::awaited(db, left.ticket.id, None).await? == Some(true)
+	{
+		left.ticket = fix_wait::hold(db, left.ticket, actor).await?;
+		return Ok(left);
+	}
 	Ok(snooze::end_hold(db, left, actor, "incident_detach").await?)
 }
 

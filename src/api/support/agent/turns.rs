@@ -96,7 +96,7 @@ use crate::{
 
 const MAX_LABEL: usize = 100;
 const DATA_LOSS: &str = "data_loss";
-const REOPEN_LIMIT: usize = 2;
+const REOPEN_LIMIT: i64 = 2;
 const REPEAT_LIMIT: i64 = 3;
 const REPEAT_DAYS: i64 = 7;
 const HOURLY_RETRY: Duration = Duration::from_secs(60);
@@ -714,7 +714,7 @@ async fn stop_for(
 		if replied_after_not_support(db, ticket).await? {
 			return Ok(Some(Stop::HandOff(HUMAN_ONLY)));
 		}
-		if let Some(reason) = repeat_contact(db, cipher, agent, ticket).await? {
+		if let Some(reason) = repeat_contact(db, ticket).await? {
 			return Ok(Some(Stop::HandOff(reason)));
 		}
 		if data_loss_answered(db, ticket.id).await? {
@@ -730,8 +730,7 @@ struct Count {
 }
 
 const REOPENS_SQL: &str =
-	"SELECT e.data->>'reason' AS reason, e.created_at FROM support_events e WHERE \
-	 e.ticket_id = $1 AND e.kind = \
+	"SELECT count(*) AS count FROM support_events e WHERE e.ticket_id = $1 AND e.kind = \
 	 'status' AND e.data->>'from' = 'resolved' AND e.data->>'to' = 'open' AND \
 	 e.created_at > $2 AND (SELECT r.data->>'reason' FROM support_events r WHERE \
 	 r.ticket_id = e.ticket_id AND r.kind = 'status' AND r.data->>'to' = 'resolved' AND \
@@ -775,69 +774,14 @@ async fn replied_after_not_support(
 	.await? > 0)
 }
 
-#[derive(Debug, FromQueryResult)]
-struct Reopen {
-	reason: Option<String>,
-	created_at: DateTime<FixedOffset>
-}
-
-/// How often the player came back after the agent resolved the ticket. A
-/// thank-you or a greeting that reopened it doesn't count.
-async fn reopens(
-	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
-	agent: &SupportAgentSettings,
-	ticket_id: Uuid,
-	since: DateTime<FixedOffset>
-) -> SupportResult<usize> {
-	let rows = Reopen::find_by_statement(Statement::from_sql_and_values(
-		DbBackend::Postgres,
-		REOPENS_SQL,
-		[ticket_id.into(), since.into()]
-	))
-	.all(db)
-	.await?;
-	let mut reopens = 0;
-	for row in rows {
-		let message = if row.reason.as_deref() == Some("contact_reply") {
-			SupportMessages::find()
-				.filter(support_messages::Column::TicketId.eq(ticket_id))
-				.filter(
-					support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact)
-				)
-				.filter(support_messages::Column::Internal.eq(false))
-				.filter(support_messages::Column::CreatedAt.lte(row.created_at))
-				.order_by_desc(support_messages::Column::CreatedAt)
-				.one(db)
-				.await?
-		} else {
-			None
-		};
-		let polite = match message {
-			Some(message) => {
-				let files = triage::attachment_counts(db, vec![message.id]).await?;
-				let files = files.get(&message.id).copied().unwrap_or_default();
-				cipher
-					.decrypt(&message.content)
-					.is_ok_and(|text| triage::small_talk(&text, files, agent))
-			}
-			None => false
-		};
-		if !polite {
-			reopens += 1;
-		}
-	}
-	Ok(reopens)
-}
-
 async fn repeat_contact(
 	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
-	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model
-) -> SupportResult<Option<&'static str>> {
+) -> Result<Option<&'static str>, DbErr> {
 	let stint = agent_stint(db, ticket).await?;
-	if reopens(db, cipher, agent, ticket.id, stint.since).await? >= REOPEN_LIMIT {
+	let reopens =
+		count(db, REOPENS_SQL, vec![ticket.id.into(), stint.since.into()]).await?;
+	if reopens >= REOPEN_LIMIT {
 		return Ok(Some("reopened_twice"));
 	}
 	let Some(category) = ticket.category.clone() else {
@@ -866,16 +810,15 @@ async fn repeat_contact(
 /// project changed. `first` is whether it had no category before.
 pub(in crate::api) async fn category_stop(
 	db: &impl ConnectionTrait,
-	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	first: bool
-) -> SupportResult<Option<&'static str>> {
+) -> Result<Option<&'static str>, DbErr> {
 	let category = ticket.category.as_deref();
 	if guardrails::human_only_category(category, agent) {
 		return Ok(Some(HUMAN_ONLY));
 	}
-	if let Some(reason) = repeat_contact(db, cipher, agent, ticket).await? {
+	if let Some(reason) = repeat_contact(db, ticket).await? {
 		return Ok(Some(reason));
 	}
 	if first && pacing::paces(category) && agent_stint(db, ticket).await?.intake {
@@ -1810,46 +1753,17 @@ mod tests {
 		let Some((db, ticket)) = scratch_ticket().await else {
 			return;
 		};
-		let cipher = MessageCipher::from_config(
-			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
-			"a"
-		)
-		.expect("valid config")
-		.expect("keys set");
-		let agent = SupportAgentSettings::default();
-		for (from, to, by, said, expected) in [
-			("open", "resolved", "agent", None, None),
-			("resolved", "resolved", "staff", None, None),
-			("resolved", "open", "contact_reply", Some("it crashes"), None),
-			("open", "resolved", "agent", None, None),
-			("resolved", "open", "contact_reply", Some("ok thanks"), None),
-			("open", "resolved", "agent", None, None),
-			("resolved", "open", "contact_reply", Some("hello"), None),
-			("open", "resolved", "agent", None, None),
-			(
-				"resolved",
-				"open",
-				"contact_reply",
-				Some("it crashes"),
-				Some("reopened_twice")
-			)
+		for (from, to, by, expected) in [
+			("open", "resolved", "agent", None),
+			("resolved", "resolved", "staff", None),
+			("resolved", "open", "contact_reply", None),
+			("open", "resolved", "agent", None),
+			("resolved", "open", "contact_reply", Some("reopened_twice"))
 		] {
-			if let Some(content) = said {
-				messages::insert(&db, &cipher, messages::NewMessage {
-					ticket_id: ticket.id,
-					author_kind: Some(SupportAuthorKind::Contact),
-					content,
-					..Default::default()
-				})
-				.await
-				.expect("test step");
-			}
 			db.execute_unprepared(&status(&ticket, from, to, by))
 				.await
 				.expect("test step");
-			let stop = repeat_contact(&db, &cipher, &agent, &ticket)
-				.await
-				.expect("test step");
+			let stop = repeat_contact(&db, &ticket).await.expect("test step");
 			assert_eq!(stop, expected);
 		}
 	}

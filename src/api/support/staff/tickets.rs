@@ -40,6 +40,7 @@ use sea_orm::{
 	ColumnTrait,
 	Condition,
 	ConnectionTrait,
+	DbErr,
 	EntityTrait,
 	Order,
 	PaginatorTrait,
@@ -76,6 +77,8 @@ use crate::{
 			discord,
 			escalation,
 			events,
+			fix_wait,
+			held,
 			intake::Context,
 			language::{self, SET_BY_STAFF},
 			messages,
@@ -957,7 +960,9 @@ pub(super) fn put_doc(op: TransformOperation) -> TransformOperation {
 			 `resolution_detail` with `third_party_mod` (it's dropped for other \
 			 resolutions). `duplicate` and `known_issue` come only from a merge or an \
 			 incident fix. `bug_filed`, also as `suggested_resolution`, needs a filed \
-			 issue linked to the ticket (`422 no_issue`). `suggested_resolution` is \
+			 issue linked to the ticket (`422 no_issue`). While that issue isn't fixed, \
+			 resolving as `bug_filed` puts an unsolved ticket `on_hold` until the fix \
+			 ships instead. `suggested_resolution` is \
 			 what the player's \"It's fixed\" resolves with; it can't be `duplicate`, \
 			 `known_issue`, `no_reply` or `spam`, and `third_party_mod` needs \
 			 `resolution_detail` in the same request. Resolving tells the player on \
@@ -1149,6 +1154,33 @@ pub(super) fn solved_lines(
 		),
 		_ => (copy::MARKED_SOLVED.to_owned(), copy::MARKED_SOLVED, true)
 	}
+}
+
+/// Resolves the ticket, or puts it on hold when it's picked as `bug_filed`
+/// while the bug isn't fixed yet.
+async fn resolve_or_wait(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	contact: &support_contacts::Model,
+	ticket: support_tickets::Model,
+	(resolution, detail): (SupportResolution, Option<String>),
+	me: i32,
+	name: &str
+) -> Result<(support_tickets::Model, Option<support_messages::Model>), DbErr> {
+	if resolution == SupportResolution::BugFiled
+		&& !is_solved(ticket.status)
+		&& fix_wait::awaited(db, ticket.id, None).await? == Some(true)
+	{
+		held::drop_held(db, ticket.id, "resolved").await?;
+		tracked::finish_all(db, ticket.id, resolution, None, Some(me), "staff").await?;
+		return fix_wait::wait(db, cipher, contact, ticket, Some(me), true).await;
+	}
+	let ticket =
+		tickets::resolve(db, ticket, resolution, detail, Some(me), "staff").await?;
+	let (in_game, on_discord, rating) = solved_lines(resolution, name);
+	let line = messages::system_line(db, cipher, ticket.id, &in_game).await?;
+	discord::solved_line(db, cipher, contact, &ticket, on_discord, rating).await?;
+	Ok((ticket, Some(line)))
 }
 
 pub(super) async fn put(
@@ -1462,19 +1494,19 @@ pub(super) async fn put(
 			let resolution = body.resolution.ok_or_else(|| {
 				SupportError::invalid("resolution is required to resolve a ticket")
 			})?;
-			ticket = tickets::resolve(
+			let detail = detail_for(resolution, resolution_detail.clone());
+			let (solved, line) = resolve_or_wait(
 				&txn,
+				cipher,
+				&contact,
 				ticket,
-				resolution,
-				detail_for(resolution, resolution_detail.clone()),
-				Some(me),
-				"staff"
+				(resolution, detail),
+				me,
+				&name
 			)
 			.await?;
-			let (in_game, on_discord, rating) = solved_lines(resolution, &name);
-			lines.push(messages::system_line(&txn, cipher, ticket.id, &in_game).await?);
-			discord::solved_line(&txn, cipher, &contact, &ticket, on_discord, rating)
-				.await?;
+			ticket = solved;
+			lines.extend(line);
 		}
 		Some(SupportTicketStatus::Closed) => {
 			let resolution = body.resolution.or(ticket.resolution).ok_or_else(|| {
@@ -1580,7 +1612,7 @@ pub(super) async fn put(
 mod tests {
 	use entities::{
 		prelude::*,
-		sea_orm_active_enums::SupportResolution,
+		sea_orm_active_enums::{SupportResolution, SupportTicketStatus},
 		support_tickets
 	};
 	use migrations::{Migrator, MigratorTrait};
@@ -1593,9 +1625,39 @@ mod tests {
 		like_pattern,
 		parse_statuses,
 		parse_wait_cursor,
+		resolve_or_wait,
 		validate_resolution,
 		without_tags
 	};
+	use crate::api::support::fix_wait::tests::Scratch;
+
+	#[tokio::test]
+	async fn staff_picking_bug_filed_waits_for_an_open_bug() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		for (state, status) in [
+			("open", SupportTicketStatus::OnHold),
+			("closed_not_planned", SupportTicketStatus::Resolved)
+		] {
+			let ticket = scratch.ticket("'claimed'").await;
+			let contact = scratch.contact(&ticket).await;
+			scratch.issue(&ticket, state).await;
+			let (ticket, line) = resolve_or_wait(
+				&scratch.db,
+				&scratch.cipher,
+				&contact,
+				ticket,
+				(SupportResolution::BugFiled, None),
+				scratch.staff().await,
+				"Staff"
+			)
+			.await
+			.expect("test step");
+			assert_eq!(ticket.status, status);
+			assert!(line.is_some());
+		}
+	}
 
 	#[tokio::test]
 	async fn excluded_tags_leave_out_every_ticket_that_has_one() {

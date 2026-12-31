@@ -62,16 +62,19 @@ const WAITING_SQL: &str = "(support_tickets.status = 'on_hold' AND (SELECT \
                            LIMIT 1) IS NOT DISTINCT FROM 'waiting_fix')";
 
 // Marking a fix as shipped settles the question before it adds the watches, so
-// a question answered a moment ago still counts.
+// a question answered a moment ago still counts. A question or a watch never
+// expires by itself (the project can be archived, or the version never come
+// out), so a closed bug stops counting after 30 days.
 const AWAITED_SQL: &str =
 	"SELECT bool_or(i.state <> 'draft') AS filed FROM support_ticket_issues l JOIN \
 	 support_issues i ON i.id = l.issue_id WHERE l.ticket_id = $1 AND i.id IS DISTINCT \
 	 FROM $2 AND i.gone_at IS NULL AND (i.state IN ('draft', 'open') OR (i.state IN \
-	 ('closed_completed', 'closed_duplicate') AND (EXISTS (SELECT 1 FROM \
-	 support_needs_you n WHERE n.issue_id = i.id AND n.kind IN ('fixed_version', \
-	 'duplicate_of') AND (n.done_at IS NULL OR n.done_at > now() - interval '5 \
-	 minutes')) OR EXISTS (SELECT 1 FROM support_release_watches w WHERE w.ticket_id = \
-	 l.ticket_id AND w.issue_id = i.id AND w.fired_at IS NULL))))";
+	 ('closed_completed', 'closed_duplicate') AND GREATEST(i.closed_at, l.created_at) > \
+	 now() - interval '30 days' AND (EXISTS (SELECT 1 FROM support_needs_you n WHERE \
+	 n.issue_id = i.id AND n.kind IN ('fixed_version', 'duplicate_of') AND (n.done_at \
+	 IS NULL OR n.done_at > now() - interval '5 minutes')) OR EXISTS (SELECT 1 FROM \
+	 support_release_watches w WHERE w.ticket_id = l.ticket_id AND w.issue_id = i.id \
+	 AND w.fired_at IS NULL))))";
 
 pub(super) fn waiting_filter() -> SimpleExpr { Expr::cust(WAITING_SQL) }
 
@@ -128,6 +131,25 @@ pub(super) async fn wait(
 		.count(db)
 		.await?
 		> 0;
+	let held = hold(db, ticket, actor).await?;
+	if told {
+		return Ok((held, None));
+	}
+	let text = copy::WAITING_FOR_FIX;
+	let line = messages::system_line(db, cipher, held.id, text).await?;
+	discord::line(db, cipher, contact, &held, text, json!([])).await?;
+	Ok((held, Some(line)))
+}
+
+/// [`wait`] without telling the player.
+pub(super) async fn hold(
+	db: &impl ConnectionTrait,
+	ticket: support_tickets::Model,
+	actor: Option<i32>
+) -> Result<support_tickets::Model, DbErr> {
+	if is_waiting(db, &ticket).await? {
+		return Ok(ticket);
+	}
 	let from = ticket.status;
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	active.status = Set(SupportTicketStatus::OnHold);
@@ -148,25 +170,14 @@ pub(super) async fn wait(
 		json!({ "from": from, "to": SupportTicketStatus::OnHold, "reason": WAITING_FIX })
 	)
 	.await?;
-	if told {
-		return Ok((held, None));
-	}
-	let text = copy::WAITING_FOR_FIX;
-	let line = messages::system_line(db, cipher, held.id, text).await?;
-	discord::line(db, cipher, contact, &held, text, json!([])).await?;
-	Ok((held, Some(line)))
+	Ok(held)
 }
 
-/// Asks the player whether the shipped fix worked, unless another bug still
-/// keeps the ticket on hold.
+/// Ends the hold of a ticket whose player was just asked whether the fix works.
 pub(super) async fn shipped(
 	db: &impl ConnectionTrait,
-	ticket: support_tickets::Model,
-	issue_id: Option<Uuid>
+	ticket: support_tickets::Model
 ) -> Result<support_tickets::Model, DbErr> {
-	if awaited(db, ticket.id, issue_id).await?.is_some() {
-		return Ok(ticket);
-	}
 	let now = Utc::now().fixed_offset();
 	let mut active: support_tickets::ActiveModel = ticket.into();
 	active.status = Set(SupportTicketStatus::Pending);
@@ -242,8 +253,8 @@ pub(super) async fn not_planned(
 	Ok(told)
 }
 
-/// Reopens the tickets whose bug was unlinked, deleted or merged into one that
-/// is already closed, since no fix message will end their hold.
+/// Reopens the tickets whose bug was unlinked, deleted, merged into a closed
+/// one or closed without a fix message, since nothing else ends their hold.
 pub(super) async fn sweep(state: &ApiState) -> SupportResult<()> {
 	let ids: Vec<Uuid> = SupportTickets::find()
 		.select_only()
@@ -279,17 +290,11 @@ async fn sweep_one(state: &ApiState, id: Uuid) -> SupportResult<()> {
 		return Ok(());
 	};
 	let ticket = &ended.ticket;
-	let note = if ticket.assignment == Some(SupportAssignment::Agent) {
-		Some(note(&txn, cipher, id, copy::FIX_WAIT_OVER).await?)
-	} else {
-		None
-	};
+	let note = note(&txn, cipher, ticket, copy::FIX_WAIT_OVER).await?;
 	txn.commit().await?;
 	let staff_events = state.support_runtime.staff_events();
 	staff_events.ticket_updated(ticket);
-	if let Some(note) = &note {
-		staff_events.message(ticket, note);
-	}
+	staff_events.message(ticket, &note);
 	snooze::wake_after(state, ticket, ended.wake, true).await;
 	Ok(())
 }
@@ -297,15 +302,15 @@ async fn sweep_one(state: &ApiState, id: Uuid) -> SupportResult<()> {
 pub(super) async fn note(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
-	ticket_id: Uuid,
+	ticket: &support_tickets::Model,
 	text: &str
 ) -> Result<support_messages::Model, DbErr> {
 	messages::insert(db, cipher, NewMessage {
-		ticket_id,
+		ticket_id: ticket.id,
 		author_kind: Some(SupportAuthorKind::System),
 		content: text,
 		internal: true,
-		to_agent: true,
+		to_agent: ticket.assignment == Some(SupportAssignment::Agent),
 		..Default::default()
 	})
 	.await
@@ -318,7 +323,7 @@ pub(super) mod tests {
 	use tokio::sync::OnceCell;
 
 	use super::*;
-	use crate::api::support::{contacts, staff::issues::resolve_filed};
+	use crate::api::support::{contacts, incidents, staff::issues::resolve_filed};
 
 	pub(in crate::api::support) struct Scratch {
 		pub(in crate::api::support) db: DatabaseConnection,
@@ -361,6 +366,23 @@ pub(super) mod tests {
 			))
 			.await;
 			self.load(id).await
+		}
+
+		pub(in crate::api::support) async fn staff(&self) -> i32 {
+			self.db
+				.query_one(Statement::from_string(
+					DbBackend::Postgres,
+					format!(
+						"INSERT INTO \"user\" (minecraft_uuid) VALUES ('{}') RETURNING \
+						 id",
+						Uuid::new_v4()
+					)
+				))
+				.await
+				.expect("test step")
+				.expect("test step")
+				.try_get_by_index(0)
+				.expect("test step")
 		}
 
 		pub(in crate::api::support) async fn load(
@@ -506,7 +528,7 @@ pub(super) mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_closed_bug_is_awaited_until_its_fix_message_went_out() {
+	async fn a_closed_bug_is_awaited_until_its_fix_message_went_out_or_is_overdue() {
 		let Some(scratch) = Scratch::open().await else {
 			return;
 		};
@@ -523,10 +545,58 @@ pub(super) mod tests {
 		assert_eq!(found().await, Some(true));
 		scratch
 			.run(format!(
+				"UPDATE support_issues SET closed_at = now() - interval '31 days' WHERE \
+				 id = '{issue}'"
+			))
+			.await;
+		assert_eq!(found().await, Some(true));
+		let age_link = async |days: u32| {
+			scratch
+				.run(format!(
+					"UPDATE support_ticket_issues SET created_at = now() - interval \
+					 '{days} days' WHERE issue_id = '{issue}'"
+				))
+				.await;
+		};
+		age_link(31).await;
+		assert_eq!(found().await, None);
+		age_link(0).await;
+		scratch
+			.run(format!(
 				"UPDATE support_needs_you SET done_at = now() - interval '1 hour' WHERE \
 				 id = '{issue}'"
 			))
 			.await;
 		assert_eq!(found().await, None);
+	}
+
+	#[tokio::test]
+	async fn leaving_an_incident_keeps_the_wait_for_a_filed_bug() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let db = &scratch.db;
+		for (state, status) in [
+			("open", SupportTicketStatus::OnHold),
+			("closed_not_planned", SupportTicketStatus::Open)
+		] {
+			let ticket = scratch.ticket("'agent'").await;
+			scratch.issue(&ticket, state).await;
+			scratch
+				.run(format!(
+					"INSERT INTO support_incidents (id, title, status, public_message) \
+					 VALUES ('{0}', 'Crash', 'fixed', 'Crash'); UPDATE support_tickets \
+					 SET status = 'on_hold', incident_id = '{0}' WHERE id = '{0}'",
+					ticket.id
+				))
+				.await;
+			let left = incidents::leave(db, scratch.load(ticket.id).await, None, "staff")
+				.await
+				.expect("test step");
+			assert_eq!(left.ticket.status, status);
+			let waiting = is_waiting(db, &left.ticket).await.expect("test step");
+			assert_eq!(waiting, status == SupportTicketStatus::OnHold);
+			assert_eq!(left.wake.is_none(), waiting);
+		}
 	}
 }
