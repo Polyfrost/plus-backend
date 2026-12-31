@@ -227,6 +227,32 @@ pub(super) async fn record_discord_facts(
 	Ok(())
 }
 
+/// Unlike [`record_discord_facts`], this covers linked contacts and clears the
+/// date of a player who left.
+pub(super) async fn record_membership(
+	db: &impl ConnectionTrait,
+	discord_user_id: &str,
+	guild_joined_at: Option<DateTime<Utc>>
+) -> Result<(), DbErr> {
+	let stored = support_contacts::Column::GuildJoinedAt;
+	// An unchanged date must not wait for the row lock: this runs in the stream
+	// loop.
+	let changed = match guild_joined_at {
+		Some(joined) => stored.is_null().or(stored.ne(joined.fixed_offset())),
+		None => stored.is_not_null()
+	};
+	SupportContacts::update_many()
+		.col_expr(
+			stored,
+			Expr::value(guild_joined_at.map(|joined| joined.fixed_offset()))
+		)
+		.filter(support_contacts::Column::DiscordUserId.eq(discord_user_id))
+		.filter(changed)
+		.exec(db)
+		.await?;
+	Ok(())
+}
+
 pub(super) async fn record_dm_channel(
 	db: &impl ConnectionTrait,
 	contact: &support_contacts::Model,
@@ -281,4 +307,77 @@ pub(super) fn block_of(
 			Block::Until(until)
 		}
 	)
+}
+
+#[cfg(test)]
+mod tests {
+	use chrono::{DateTime, Utc};
+	use entities::{prelude::*, support_contacts, user};
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{
+		ActiveModelTrait,
+		ColumnTrait,
+		ConnectionTrait,
+		Database,
+		EntityTrait,
+		QueryFilter,
+		Set
+	};
+	use uuid::Uuid;
+
+	use super::record_membership;
+
+	#[tokio::test]
+	async fn leaving_the_server_clears_the_join_date_of_a_linked_player() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let (uuid, left, stayed) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		let joined = DateTime::<Utc>::from_timestamp(1_700_000_000, 0);
+		db.execute_unprepared(&format!(
+			"INSERT INTO \"user\" (minecraft_uuid) VALUES ('{uuid}')"
+		))
+		.await
+		.expect("test step");
+		let player = User::find()
+			.filter(user::Column::MinecraftUuid.eq(uuid))
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		for (id, user_id) in [(left, Some(player.id)), (stayed, None)] {
+			support_contacts::ActiveModel {
+				id: Set(id),
+				user_id: Set(user_id),
+				discord_user_id: Set(Some(id.to_string())),
+				display_name: Set(String::new()),
+				created_at: Set(Utc::now().fixed_offset()),
+				..Default::default()
+			}
+			.insert(&db)
+			.await
+			.expect("test step");
+			record_membership(&db, &id.to_string(), joined)
+				.await
+				.expect("test step");
+		}
+		let stored = async |id: Uuid| {
+			SupportContacts::find_by_id(id)
+				.one(&db)
+				.await
+				.expect("test step")
+				.expect("test step")
+				.guild_joined_at
+				.map(|at| at.with_timezone(&Utc))
+		};
+		assert_eq!(stored(left).await, joined);
+
+		record_membership(&db, &left.to_string(), None)
+			.await
+			.expect("test step");
+		assert_eq!(stored(left).await, None);
+		assert_eq!(stored(stayed).await, joined);
+	}
 }
