@@ -10,6 +10,7 @@ pub(in crate::api) mod events;
 pub(in crate::api) mod fanout;
 mod files;
 pub(in crate::api) mod findings;
+pub(in crate::api) mod friction;
 mod gaps;
 pub(in crate::api) mod handoff;
 pub(in crate::api::support) mod issues;
