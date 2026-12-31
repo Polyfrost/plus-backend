@@ -304,8 +304,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					"A websocket for the Discord bot service. Only the newest \
 					 connection is served. The server sends JSON items with a `type`: \
 					 `DeliverMessage`, `EditMessage`, `DeleteMessage`, \
-					 `RefreshAttachment` and `PostPanel` carry a `delivery_id`, and \
-					 each needs an ack. `DeliverMessage` and `EditMessage` carry \
+					 `ReactMessage`, `RefreshAttachment` and `PostPanel` carry a \
+					 `delivery_id`, and each needs an ack. `ReactMessage` takes \
+					 the emoji in `remove` off, then puts the one in `add` on. \
+					 `DeliverMessage` and `EditMessage` carry \
 					 `content` and button rows in `components`, or a whole \
 					 Components V2 card in `components` when the text is over \
 					 2,000 characters; `flags` tells which. `Typing`, \
