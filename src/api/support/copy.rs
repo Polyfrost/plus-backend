@@ -670,6 +670,12 @@ pub(crate) fn release_github(version: &str) -> String {
 
 pub(crate) const RELEASE_SELF: &str = "It's fixed on our side. Nothing to update.";
 pub(crate) const RELEASE_NONE: &str = "It's fixed. Reply here if you still see it.";
+pub(crate) const ISSUE_CLOSED_FIXED: &str =
+	"Closed because support marked every ticket linked to this issue as fixed. Reopen it \
+	 if the bug is still there.";
+pub(crate) const ISSUE_CLOSED_NOT_A_BUG: &str =
+	"Closed because the support tickets linked to this issue turned out not to be a bug \
+	 here. Reopen it if there is one.";
 pub(crate) const ISSUE_NOT_PLANNED: &str = "The developers decided not to change this. \
                                             Reply here if it's still a problem for you.";
 pub(crate) const RELEASE_TEST_BUILD: &str =

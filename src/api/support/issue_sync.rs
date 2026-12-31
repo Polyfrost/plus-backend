@@ -71,6 +71,7 @@ use crate::api::{
 		github::{Followed, GitHubError, IssueLookup, RemoteIssue},
 		history,
 		incidents,
+		issue_close,
 		issue_edits,
 		messages::{self, NewMessage},
 		player::announce_ticket,
@@ -444,7 +445,7 @@ pub(super) fn repo_not_allowed() -> SupportError {
 
 pub(super) fn tracker_attach(repo: &str, number: Option<i32>) { attach_later(repo, number); }
 
-fn attach_row(row: &support_issues::Model) { tracker_attach(&row.repo, row.number); }
+pub(super) fn attach_row(row: &support_issues::Model) { tracker_attach(&row.repo, row.number); }
 
 pub(super) async fn find_row(
 	db: &impl ConnectionTrait,
@@ -927,7 +928,7 @@ fn issue_name(row: &support_issues::Model) -> String {
 	}
 }
 
-async fn state_events(
+pub(super) async fn state_events(
 	db: &impl ConnectionTrait,
 	row: &support_issues::Model,
 	tickets: &[support_tickets::Model],
@@ -2093,6 +2094,9 @@ async fn sweep_questions(state: &ApiState) -> SupportResult<()> {
 async fn hourly(state: &ApiState) {
 	if let Err(error) = reconcile(state).await {
 		tracing::warn!(%error, "the GitHub issue reconciliation failed");
+	}
+	if let Err(error) = issue_close::sweep(state).await {
+		tracing::warn!(%error, "closing the issues of resolved tickets failed");
 	}
 	if let Err(error) = sweep_questions(state).await {
 		tracing::warn!(%error, "the Needs you sweep failed");

@@ -25,6 +25,7 @@ mod held;
 pub(in crate::api) mod history;
 mod incidents;
 mod intake;
+mod issue_close;
 mod issue_edits;
 mod issue_sync;
 mod kb;

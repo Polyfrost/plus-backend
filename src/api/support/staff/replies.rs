@@ -414,12 +414,13 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 			 marks a public reply that offers a fix (the panel's \"Send and ask if \
 			 fixed\"): on Discord it carries the It's fixed and I fixed it myself \
 			 buttons, and the buttons leave older fix offers on the ticket. Ignored on \
-			 notes and whispers. `image_ids` takes up to 4 images uploaded to this \
+			 notes and whispers. `image_ids` takes up to 10 images uploaded to this \
 			 ticket through `POST /admin/support/tickets/{id}/images`; `content` may \
 			 be empty when there are images. A reply's images go to the player in \
 			 game and on Discord; a note's or whisper's stay with the team. \
 			 `attachments` lists the images now on the message. `422 \
-			 too_many_images` over 4, `422 image_missing` when an image expired, was \
+			 too_many_images` over 10, `422 images_too_big` when a public reply's \
+			 images are over 24 MB together, `422 image_missing` when an image expired, was \
 			 already used or belongs to another ticket. `reply_to_id` is the message on \
 			 this ticket the new one answers; a public reply shows as a reply to it on \
 			 Discord. `422 reply_target` when it isn't on this ticket, or when a public \

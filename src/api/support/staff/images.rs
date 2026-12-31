@@ -44,7 +44,9 @@ use crate::api::{
 };
 
 pub(super) const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-pub(super) const MAX_IMAGES: usize = 4;
+// Discord takes at most 10 files and 25 MiB in one message.
+pub(super) const MAX_IMAGES: usize = 10;
+const MAX_REPLY_BYTES: i64 = 24 * 1024 * 1024;
 pub(super) const BODY_LIMIT: usize = MAX_IMAGE_BYTES + 256 * 1024;
 const UPLOAD_TTL: Duration = Duration::from_secs(60 * 60);
 
@@ -233,6 +235,10 @@ pub(super) fn check_ids(ids: &[Uuid]) -> SupportResult<Vec<Uuid>> {
 	Ok(unique)
 }
 
+fn fits_a_reply(sizes: impl Iterator<Item = i64>) -> bool {
+	sizes.sum::<i64>() <= MAX_REPLY_BYTES
+}
+
 pub(super) async fn attach(
 	db: &impl ConnectionTrait,
 	bucket: &Bucket,
@@ -254,6 +260,12 @@ pub(super) async fn attach(
 			.await?
 			.ok_or_else(image_missing)?;
 		uploads.push(upload);
+	}
+	if !message.internal && !fits_a_reply(uploads.iter().map(|upload| upload.size_bytes)) {
+		return Err(SupportError::unprocessable(
+			"images_too_big",
+			"The images in one reply can be at most 24 MB together"
+		));
 	}
 	let mut written = Vec::new();
 	let mut rows = Vec::new();
@@ -323,4 +335,25 @@ pub(super) fn card_files(rows: &[support_attachments::Model]) -> Vec<CardFile> {
 			name: format!("image-{}.{}", index + 1, extension_for(&row.content_type))
 		})
 		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use uuid::Uuid;
+
+	use super::{MAX_IMAGE_BYTES, check_ids, fits_a_reply};
+
+	#[test]
+	fn a_message_takes_as_many_images_as_discord() {
+		let ids: Vec<Uuid> = (0..11).map(|_| Uuid::new_v4()).collect();
+		assert_eq!(check_ids(&ids[..10]).expect("10 fit"), ids[..10]);
+		assert!(check_ids(&ids).is_err());
+	}
+
+	#[test]
+	fn a_reply_stays_under_what_discord_takes() {
+		let largest = MAX_IMAGE_BYTES as i64;
+		assert!(fits_a_reply([largest; 3].into_iter()));
+		assert!(!fits_a_reply([largest, largest, largest, 1].into_iter()));
+	}
 }
