@@ -273,6 +273,8 @@ pub(super) async fn releases_at_many(
 	tickets: &[support_tickets::Model],
 	settings: &SupportSettings
 ) -> Result<HashMap<Uuid, DateTime<FixedOffset>>, DbErr> {
+	type Moment = Option<DateTime<FixedOffset>>;
+
 	let now = Utc::now().fixed_offset();
 	let ids: Vec<Uuid> = tickets
 		.iter()
@@ -284,17 +286,31 @@ pub(super) async fn releases_at_many(
 	if ids.is_empty() {
 		return Ok(HashMap::new());
 	}
-	let clocks: Vec<(Uuid, Option<DateTime<FixedOffset>>)> = SupportTickets::find()
+	let clocks: Vec<(Uuid, Moment, Moment)> = SupportTickets::find()
 		.select_only()
 		.column(support_tickets::Column::Id)
 		.column_as(Expr::cust(CLOCK_SQL), "clock")
+		.column_as(
+			Expr::cust(format!(
+				"(SELECT max(w.created_at) FROM support_events w WHERE w.ticket_id = \
+				 support_tickets.id AND w.kind = '{RELEASE_WARNING}')"
+			)),
+			"warned_at"
+		)
 		.filter(support_tickets::Column::Id.is_in(ids))
 		.into_tuple()
 		.all(db)
 		.await?;
 	Ok(clocks
 		.into_iter()
-		.filter_map(|(id, clock)| Some((id, after(clock?, settings.claim_timeout_secs)?)))
+		.filter_map(|(id, clock, warned_at)| {
+			let clock = clock?;
+			// a claim that wasn't warned yet can be warned now at the earliest
+			let warned_at = warned_at.filter(|at| *at >= clock).unwrap_or(now);
+			let release = after(clock, settings.claim_timeout_secs)?
+				.max(after(warned_at, settings.release_warning_secs)?);
+			Some((id, release))
+		})
 		.collect())
 }
 
@@ -317,14 +333,9 @@ pub(super) async fn releases_at(
 	ticket: &support_tickets::Model,
 	settings: &SupportSettings
 ) -> Result<Option<DateTime<FixedOffset>>, DbErr> {
-	if ownership_of(ticket) != Ownership::Claimed
-		|| !waits_on_owner(ticket, Utc::now().fixed_offset())
-	{
-		return Ok(None);
-	}
-	Ok(clock_of(db, ticket.id)
+	Ok(releases_at_many(db, std::slice::from_ref(ticket), settings)
 		.await?
-		.and_then(|clock| after(clock, settings.claim_timeout_secs)))
+		.remove(&ticket.id))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,7 +673,14 @@ mod tests {
 		};
 		use uuid::Uuid;
 
-		use super::{claim_running, clock_of, late_assignments, support_tickets};
+		use super::{
+			SupportSettings,
+			claim_running,
+			clock_of,
+			late_assignments,
+			releases_at,
+			support_tickets
+		};
 
 		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
 			return;
@@ -740,6 +758,31 @@ mod tests {
 			.expect("test step")
 			.expect("test step");
 		assert_eq!((now - clock.to_utc()).num_hours(), 30);
+
+		let settings = SupportSettings {
+			claim_timeout_secs: 24 * HOUR,
+			..SupportSettings::default()
+		};
+		let ticket = SupportTickets::find_by_id(claimed)
+			.one(&txn)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let left = async || {
+			let at = releases_at(&txn, &ticket, &settings)
+				.await
+				.expect("test step")
+				.expect("test step");
+			(at.to_utc() - now + TimeDelta::minutes(5)).num_hours()
+		};
+		assert_eq!(left().await, 6);
+		txn.execute_unprepared(&format!(
+			"INSERT INTO support_events (ticket_id, kind, data, created_at) VALUES \
+			 ('{claimed}', 'release_warning', '{{}}', now() - interval '2 hours')"
+		))
+		.await
+		.expect("test step");
+		assert_eq!(left().await, 4);
 
 		let late = async || -> Vec<Uuid> {
 			late_assignments(&txn, now, 24 * HOUR)

@@ -157,14 +157,21 @@ const KNOWN_SQL: &str =
 	 now() - interval '90 days')) AND g.gone_at IS NULL AND lower(r.full_name) = \
 	 lower($1)";
 // Discarding a reply clears its actions, so the run is what still ties it to
-// the draft.
+// the draft. A reply staff deleted or answered themselves blocks for good; one
+// that only a newer turn replaced stops once the agent's next reply went out.
 const UNSENT_REPLY_SQL: &str =
 	"SELECT 1 FROM support_issues i JOIN support_messages m ON m.ticket_id = \
 	 i.body_ticket_id OR m.ticket_id IN (SELECT l.ticket_id FROM support_ticket_issues \
-	 l WHERE l.issue_id = i.id) WHERE i.id = $1 AND ((m.agent_run_id = i.agent_run_id \
-	 AND (m.draft_state <> 'sent' OR m.delivery IN ('held', 'dropped'))) OR \
-	 (m.draft_state = 'pending' AND m.draft_actions->'actions' @> \
-	 jsonb_build_array(jsonb_build_object('issue_id', $1::text)))) LIMIT 1";
+	 l WHERE l.issue_id = i.id) WHERE i.id = $1 AND (m.agent_run_id = i.agent_run_id OR \
+	 m.draft_actions->'actions' @> jsonb_build_array(jsonb_build_object('issue_id', \
+	 $1::text))) AND (m.draft_state <> 'sent' OR m.delivery IN ('held', 'dropped')) AND \
+	 (m.deleted_at IS NOT NULL OR m.delivery = 'held' OR (m.draft_state = 'pending' AND \
+	 m.delivery <> 'dropped') OR NOT EXISTS (SELECT 1 FROM support_messages a WHERE \
+	 a.ticket_id = m.ticket_id AND a.author_kind = 'agent' AND NOT a.internal AND \
+	 a.delivery = 'sent' AND a.deleted_at IS NULL AND a.created_at > m.created_at AND \
+	 NOT EXISTS (SELECT 1 FROM support_messages s WHERE s.ticket_id = m.ticket_id AND \
+	 s.author_kind = 'staff' AND NOT s.internal AND s.created_at BETWEEN m.created_at \
+	 AND a.created_at))) LIMIT 1";
 const LATER: TimeDelta = TimeDelta::hours(1);
 const SIMILAR_AT: f64 = 0.3;
 const DUPLICATE_AT: f64 = 0.6;
@@ -1253,8 +1260,8 @@ fn needs_no_issue(ticket: &support_tickets::Model) -> bool {
 		)
 }
 
-/// Whether staff still decide on a reply this draft came with, or discarded or
-/// replaced it.
+/// Whether a reply this draft came with was never sent, nor followed by one
+/// that was.
 async fn in_unsent_reply(
 	db: &impl ConnectionTrait,
 	issue_id: Uuid
@@ -2040,17 +2047,43 @@ mod tests {
 			.await
 			.expect("test step")
 			.expect("test step");
-		held::discard(&txn, &ticket, &reply, None)
+		held::supersede_drafts(&txn, moded)
 			.await
 			.expect("test step");
 		assert_eq!(next(&settings).await, None);
+		let say = async |author: &str, minutes: u32| {
+			run(format!(
+				"INSERT INTO support_messages (ticket_id, author_kind, channel, \
+				 content, created_at) VALUES ('{moded}', '{author}', 'discord', 'x', \
+				 now() + interval '{minutes} minutes')"
+			))
+			.await;
+		};
+		say("agent", 2).await;
+		assert_eq!(next(&settings).await, Some(moded));
+		say("staff", 1).await;
+		assert_eq!(next(&settings).await, None);
+		run(format!(
+			"DELETE FROM support_messages WHERE ticket_id = '{moded}' AND author_kind = \
+			 'staff'; UPDATE support_messages SET draft_state = 'pending' WHERE id = {}",
+			reply.id
+		))
+		.await;
+		assert_eq!(next(&settings).await, None);
+		held::discard(&txn, &ticket, &reply, None)
+			.await
+			.expect("test step");
+		run(format!(
+			"UPDATE support_messages SET deleted_at = now() WHERE id = {}",
+			reply.id
+		))
+		.await;
 		held::supersede_drafts(&txn, moded)
 			.await
 			.expect("test step");
 		assert_eq!(next(&settings).await, None);
 		run(format!(
-			"UPDATE support_messages SET draft_state = 'sent' WHERE ticket_id = \
-			 '{moded}'"
+			"DELETE FROM support_messages WHERE ticket_id = '{moded}'"
 		))
 		.await;
 		assert_eq!(next(&settings).await, Some(moded));
