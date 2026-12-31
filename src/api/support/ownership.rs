@@ -33,23 +33,29 @@ use crate::api::{
 		away,
 		events,
 		held,
-		push::{self, PushKind},
+		push::{self, Audience, PushKind},
 		settings::SupportSettings,
 		staff::access::{Ownership, owner_of, ownership_of}
 	}
 };
 
 const BATCH: u64 = 100;
+/// Keeps a backlog, such as after a shorter timeout, from being pushed or
+/// released all at once.
+const PER_SWEEP: u64 = 1;
 
 pub(super) const RELEASE_WARNING: &str = "release_warning";
 pub(super) const RELEASE_TIMEOUT: &str = "timeout";
 pub(super) const RELEASE_PERMISSION: &str = "permission";
 
+/// The oldest message the owner hasn't answered counts, so a player who writes
+/// again doesn't push the release back.
 const CLOCK_SQL: &str = concat!(
 	"GREATEST(support_tickets.owned_at, support_tickets.owner_last_reply_at, ",
-	"(SELECT max(m.created_at) FROM support_messages m ",
+	"(SELECT min(m.created_at) FROM support_messages m ",
 	"WHERE m.ticket_id = support_tickets.id AND m.author_kind = 'contact' ",
-	"AND NOT m.awaiting_choice), ",
+	"AND NOT m.awaiting_choice AND m.created_at > GREATEST(support_tickets.owned_at, ",
+	"support_tickets.owner_last_reply_at)), ",
 	"(SELECT max(e.created_at) FROM support_events e ",
 	"WHERE e.ticket_id = support_tickets.id ",
 	"AND e.kind IN ('status', 'escalate', 'snooze')))"
@@ -184,6 +190,11 @@ fn waits_on_owner(ticket: &support_tickets::Model, now: DateTime<FixedOffset>) -
 pub(super) fn claim_running(now: DateTime<FixedOffset>) -> Condition {
 	waiting_on_owner(now)
 		.add(support_tickets::Column::Assignment.eq(SupportAssignment::Claimed))
+}
+
+fn assignment_running(now: DateTime<FixedOffset>) -> Condition {
+	waiting_on_owner(now)
+		.add(support_tickets::Column::Assignment.eq(SupportAssignment::Assigned))
 }
 
 pub(super) fn counts_as_claim(ticket: &support_tickets::Model) -> bool {
@@ -327,16 +338,16 @@ pub(super) fn release_step(
 	clock: DateTime<Utc>,
 	timeout_secs: u64,
 	warning_secs: u64,
-	warned: bool
+	warned_at: Option<DateTime<Utc>>
 ) -> Option<ReleaseStep> {
-	let waited =
-		u64::try_from(now.signed_duration_since(clock).num_seconds()).unwrap_or(0);
-	if waited >= timeout_secs {
-		Some(ReleaseStep::Release)
-	} else if !warned && waited >= timeout_secs.saturating_sub(warning_secs) {
-		Some(ReleaseStep::Warn)
-	} else {
-		None
+	let since = |at: DateTime<Utc>| {
+		u64::try_from(now.signed_duration_since(at).num_seconds()).unwrap_or(0)
+	};
+	match warned_at {
+		None => (since(clock) >= timeout_secs.saturating_sub(warning_secs))
+			.then_some(ReleaseStep::Warn),
+		Some(at) => (since(clock) >= timeout_secs && since(at) >= warning_secs)
+			.then_some(ReleaseStep::Release)
 	}
 }
 
@@ -354,8 +365,9 @@ pub(super) async fn can_own(
 
 pub(super) async fn sweep(state: &ApiState) -> SupportResult<bool> {
 	let timeouts = sweep_timeouts(state).await;
+	let assigned = remind_assigned(state).await;
 	let lost = sweep_lost_owners(state).await;
-	timeouts.and(lost).map(|()| false)
+	timeouts.and(assigned).and(lost).map(|()| false)
 }
 
 async fn sweep_timeouts(state: &ApiState) -> SupportResult<()> {
@@ -378,19 +390,108 @@ async fn sweep_timeouts(state: &ApiState) -> SupportResult<()> {
 		.into_tuple()
 		.all(&state.database)
 		.await?;
+	let mut acted = 0;
 	for id in ids {
-		if let Err(error) = timeout_one(state, support, id).await {
-			tracing::warn!(%id, error = %error, "a claim release check failed");
+		match timeout_one(state, support, id).await {
+			Ok(true) => acted += 1,
+			Ok(false) => {}
+			Err(error) =>
+				tracing::warn!(%id, error = %error, "a claim release check failed"),
+		}
+		if acted == PER_SWEEP {
+			break;
 		}
 	}
 	Ok(())
 }
 
+async fn warned_at(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	clock: DateTime<FixedOffset>
+) -> Result<Option<DateTime<Utc>>, DbErr> {
+	Ok(SupportEvents::find()
+		.filter(support_events::Column::TicketId.eq(ticket_id))
+		.filter(support_events::Column::Kind.eq(RELEASE_WARNING))
+		.filter(support_events::Column::CreatedAt.gte(clock))
+		.order_by_desc(support_events::Column::Id)
+		.one(db)
+		.await?
+		.map(|event| event.created_at.to_utc()))
+}
+
+/// Someone chose the owner of an assigned ticket, so it is never released. The
+/// owner is told once per wait.
+async fn remind_assigned(state: &ApiState) -> SupportResult<()> {
+	let timeout = state.settings.get().support.claim_timeout_secs;
+	let txn = state.database.begin().await?;
+	let late = late_assignments(&txn, Utc::now(), timeout).await?;
+	txn.commit().await?;
+	for (owner, ticket) in late {
+		tell_owner(
+			state,
+			owner,
+			&ticket,
+			"The player is still waiting for your reply."
+		);
+	}
+	Ok(())
+}
+
+async fn late_assignments(
+	db: &impl ConnectionTrait,
+	now: DateTime<Utc>,
+	timeout_secs: u64
+) -> SupportResult<Vec<(i32, support_tickets::Model)>> {
+	let found = SupportTickets::find()
+		.filter(assignment_running(now.fixed_offset()))
+		.filter(Expr::cust_with_values(format!("{CLOCK_SQL} <= $1"), [ago(
+			now,
+			timeout_secs
+		)]))
+		.filter(Expr::cust(format!(
+			"NOT EXISTS (SELECT 1 FROM support_events w WHERE w.ticket_id = \
+			 support_tickets.id AND w.kind = '{RELEASE_WARNING}' AND w.created_at >= \
+			 {CLOCK_SQL})"
+		)))
+		.order_by_asc(support_tickets::Column::OwnedAt)
+		.limit(PER_SWEEP)
+		.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+		.all(db)
+		.await?;
+	let mut late = Vec::with_capacity(found.len());
+	for ticket in found {
+		let Some(owner) = ticket.assignee_id else {
+			continue;
+		};
+		events::write(
+			db,
+			ticket.id,
+			None,
+			RELEASE_WARNING,
+			json!({ "owner": owner, "assigned": true })
+		)
+		.await?;
+		late.push((owner, ticket));
+	}
+	Ok(late)
+}
+
+fn tell_owner(state: &ApiState, owner: i32, ticket: &support_tickets::Model, text: &str) {
+	state.support_runtime.push().ticket(
+		Audience::User(owner),
+		PushKind::ReleaseWarning,
+		ticket,
+		Some(text.to_owned())
+	);
+}
+
+/// Whether the claim was released or its owner warned.
 async fn timeout_one(
 	state: &ApiState,
 	settings: &SupportSettings,
 	id: Uuid
-) -> SupportResult<()> {
+) -> SupportResult<bool> {
 	let now = Utc::now();
 	let txn = state.database.begin().await?;
 	let Some(ticket) = SupportTickets::find_by_id(id)
@@ -399,18 +500,12 @@ async fn timeout_one(
 		.one(&txn)
 		.await?
 	else {
-		return Ok(());
+		return Ok(false);
 	};
 	let Some(clock) = clock_of(&txn, ticket.id).await? else {
-		return Ok(());
+		return Ok(false);
 	};
-	let warned = SupportEvents::find()
-		.filter(support_events::Column::TicketId.eq(ticket.id))
-		.filter(support_events::Column::Kind.eq(RELEASE_WARNING))
-		.filter(support_events::Column::CreatedAt.gte(clock))
-		.count(&txn)
-		.await?
-		> 0;
+	let warned = warned_at(&txn, ticket.id, clock).await?;
 	let step = release_step(
 		now,
 		clock.with_timezone(&Utc),
@@ -420,6 +515,7 @@ async fn timeout_one(
 	);
 	match step {
 		Some(ReleaseStep::Release) => {
+			let owner = ticket.assignee_id;
 			let released =
 				release(&txn, ticket, None, "auto_release", Some(RELEASE_TIMEOUT))
 					.await?;
@@ -428,6 +524,15 @@ async fn timeout_one(
 				.support_runtime
 				.staff_events()
 				.ticket_updated(&released);
+			if let Some(owner) = owner {
+				tell_owner(
+					state,
+					owner,
+					&released,
+					"Your claim ran out while the player waited. It's up for grabs \
+					 again."
+				);
+			}
 		}
 		Some(ReleaseStep::Warn) => {
 			events::write(
@@ -437,7 +542,8 @@ async fn timeout_one(
 				RELEASE_WARNING,
 				json!({
 					"owner": ticket.assignee_id,
-					"releases_at": after(clock, settings.claim_timeout_secs),
+					"releases_at": after(clock, settings.claim_timeout_secs)
+						.max(after(now.fixed_offset(), settings.release_warning_secs)),
 				})
 			)
 			.await?;
@@ -446,9 +552,9 @@ async fn timeout_one(
 				push::notify(state, owner, PushKind::ReleaseWarning, &ticket);
 			}
 		}
-		None => {}
+		None => return Ok(false)
 	}
-	Ok(())
+	Ok(true)
 }
 
 fn owned_open() -> Condition {
@@ -525,14 +631,134 @@ mod tests {
 	fn claims_warn_six_hours_ahead_then_release() {
 		let now = Utc::now();
 		let at = |hours: i64| now - TimeDelta::hours(hours);
-		let step = |hours: i64, warned: bool| {
-			release_step(now, at(hours), 36 * HOUR, 6 * HOUR, warned)
+		let step = |hours: i64, warned: Option<i64>| {
+			release_step(now, at(hours), 36 * HOUR, 6 * HOUR, warned.map(at))
 		};
-		assert_eq!(step(29, false), None);
-		assert_eq!(step(30, false), Some(ReleaseStep::Warn));
-		assert_eq!(step(31, true), None);
-		assert_eq!(step(36, true), Some(ReleaseStep::Release));
-		assert_eq!(step(40, false), Some(ReleaseStep::Release));
-		assert_eq!(step(-1, false), None);
+		assert_eq!(step(29, None), None);
+		assert_eq!(step(30, None), Some(ReleaseStep::Warn));
+		assert_eq!(step(31, Some(1)), None);
+		assert_eq!(step(36, Some(6)), Some(ReleaseStep::Release));
+		assert_eq!(step(90, None), Some(ReleaseStep::Warn));
+		assert_eq!(step(95, Some(5)), None);
+		assert_eq!(step(96, Some(6)), Some(ReleaseStep::Release));
+		assert_eq!(step(-1, None), None);
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn an_overdue_assignment_is_reported_once_and_kept() {
+		use entities::{
+			prelude::SupportTickets,
+			sea_orm_active_enums::SupportAssignment
+		};
+		use migrations::{Migrator, MigratorTrait};
+		use sea_orm::{
+			ColumnTrait,
+			ConnectionTrait,
+			Database,
+			EntityTrait,
+			QueryFilter,
+			TransactionTrait
+		};
+		use uuid::Uuid;
+
+		use super::{claim_running, clock_of, late_assignments, support_tickets};
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let txn = db.begin().await.expect("test step");
+		let [assigned, claimed, assigned_held, claimed_held] =
+			[(); 4].map(|()| Uuid::new_v4());
+		let user: i32 = txn
+			.query_one(sea_orm::Statement::from_string(
+				sea_orm::DbBackend::Postgres,
+				format!(
+					"INSERT INTO \"user\" (minecraft_uuid) VALUES ('{assigned}') \
+					 RETURNING id"
+				)
+			))
+			.await
+			.expect("test step")
+			.expect("test step")
+			.try_get("", "id")
+			.expect("test step");
+		for (id, assignment, status) in [
+			(assigned, "assigned", "open"),
+			(claimed, "claimed", "open"),
+			(assigned_held, "assigned", "on_hold"),
+			(claimed_held, "claimed", "on_hold")
+		] {
+			txn.execute_unprepared(&format!(
+				"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+				 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+				 assignment, assignee_id, assigned_by_id, owned_at) VALUES ('{id}', \
+				 '{id}', 'discord', '{status}', '{assignment}', {user}, {by}, now() - \
+				 interval '1000 days')",
+				by = if assignment == "assigned" {
+					user.to_string()
+				} else {
+					"NULL".to_owned()
+				}
+			))
+			.await
+			.expect("test step");
+			for hours in [30, 2] {
+				txn.execute_unprepared(&format!(
+					"INSERT INTO support_messages (ticket_id, author_kind, channel, \
+					 content, created_at) VALUES ('{id}', 'contact', 'discord', 'x', \
+					 now() - interval '{hours} hours')"
+				))
+				.await
+				.expect("test step");
+			}
+		}
+		for id in [assigned_held, claimed_held] {
+			txn.execute_unprepared(&format!(
+				"INSERT INTO support_events (ticket_id, kind, data, created_at) VALUES \
+				 ('{id}', 'status', '{{\"to\": \"on_hold\", \"reason\": \
+				 \"waiting_fix\"}}', now() - interval '29 hours')"
+			))
+			.await
+			.expect("test step");
+		}
+		let now = Utc::now();
+		let claims: Vec<Uuid> = SupportTickets::find()
+			.filter(claim_running(now.fixed_offset()))
+			.filter(support_tickets::Column::AssigneeId.eq(user))
+			.all(&txn)
+			.await
+			.expect("test step")
+			.into_iter()
+			.map(|ticket| ticket.id)
+			.collect();
+		assert_eq!(claims, vec![claimed]);
+		let clock = clock_of(&txn, claimed)
+			.await
+			.expect("test step")
+			.expect("test step");
+		assert_eq!((now - clock.to_utc()).num_hours(), 30);
+
+		let late = async || -> Vec<Uuid> {
+			late_assignments(&txn, now, 24 * HOUR)
+				.await
+				.expect("test step")
+				.into_iter()
+				.map(|(_, ticket)| ticket.id)
+				.filter(|id| {
+					[assigned, claimed, assigned_held, claimed_held].contains(id)
+				})
+				.collect()
+		};
+		assert_eq!(late().await, vec![assigned]);
+		assert_eq!(late().await, Vec::<Uuid>::new());
+		let kept = SupportTickets::find_by_id(assigned)
+			.one(&txn)
+			.await
+			.expect("test step")
+			.expect("test step");
+		assert_eq!(kept.assignment, Some(SupportAssignment::Assigned));
 	}
 }
