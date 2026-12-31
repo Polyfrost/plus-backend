@@ -771,8 +771,8 @@ mod tests {
 	fn an_error_in_game_is_kept_after_many_while_starting() {
 		let mut lines = vec!["[12:00:00] [main/INFO]: tick".to_owned(); 6_000];
 		for index in 0..100 {
-			let name = "abcdefghij"[index / 10..=index / 10].repeat(100)
-				+ &"klmnopqrst"[index % 10..=index % 10].repeat(100);
+			let name = "abcdefghij"[index / 10..=index / 10].repeat(130)
+				+ &"klmnopqrst"[index % 10..=index % 10].repeat(130);
 			lines[index * 10] = format!("[12:00:00] [main/WARN]: Error: {name}");
 		}
 		lines[1_500] = "[12:00:00] [main/INFO]: Sound engine started".to_owned();
