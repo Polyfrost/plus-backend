@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use sea_orm::{EntityTrait, Set, TryInsertResult, sea_query::OnConflict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_str, from_value, json};
+use tokio::task::spawn_blocking;
 
 use super::attachments::{self, AttachmentPath};
 use crate::api::{
@@ -25,6 +26,7 @@ use crate::api::{
 	support::{
 		SupportError,
 		SupportResult,
+		agent::pacing,
 		redaction,
 		screening::classifier::{self, Reply, Unscreened, without_ai_note},
 		staff::access::{ReadGate, StaffGate}
@@ -47,10 +49,12 @@ const MAX_FOCUS_LINES: usize = 100;
 const MAX_PAUSES: usize = 5;
 const MIN_PAUSE_MS: u32 = 2_000;
 const DAY_MS: u32 = 24 * 60 * 60 * 1_000;
+const MAX_LATE_MS: u32 = 60 * 1_000;
+const MAX_START_LINES: usize = 100;
 const GAME_LOADED: &str = "Sound engine started";
 
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"\b([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:[.,](\d{3}))?\b")
+	Regex::new(r"(?:\b|T)([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:[.,](\d{3}))?\b")
 		.expect("static regex")
 });
 
@@ -63,9 +67,10 @@ const PROMPT: &str =
 	 or versions that explain it. Leave out noise that every modded game logs. For \
 	 each, give the line number and one short, plain sentence on why it matters. Say so \
 	 when you are unsure. Give at most 20 lines, and an empty list when nothing stands \
-	 out.\n\nThe longest pauses between lines are listed before the log. A long pause \
-	 while the game starts means a slow start: point at the line before it and say what \
-	 was loading and how long it took. A pause after that is often just the player \
+	 out.\n\nHow long the game took to start and the longest pauses between lines are \
+	 listed before the log when they are known. When the start is slow, say what took \
+	 the time: point at the line before a long pause, or at the steps the time went to \
+	 when there is no long pause. A pause after the start is often just the player \
 	 waiting.\n\nWhen there is a <focus>, support staff wrote it to say what to look \
 	 for. List the lines that help with that, even when they are not errors, and leave \
 	 out problems that have nothing to do with it. Give an empty list when the log \
@@ -81,7 +86,7 @@ pub(super) struct LogNote {
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct LogNotes {
 	notes: Vec<LogNote>,
-	/// The log was too long, so only its start, end and errors were read.
+	/// The log was too long, so only the parts most likely to matter were read.
 	partial: bool,
 	created_at: DateTime<FixedOffset>
 }
@@ -116,7 +121,7 @@ struct Pause {
 
 struct Excerpt {
 	text: String,
-	pauses: Vec<Pause>,
+	timing: Timing,
 	lines: HashSet<usize>,
 	partial: bool
 }
@@ -145,21 +150,46 @@ fn clock_ms(line: &str) -> Option<u32> {
 	Some(((part(1)? * 60 + part(2)?) * 60 + part(3)?) * 1_000 + part(4)?)
 }
 
-/// The longest pauses while the game starts and in the whole log, in log order.
-fn pauses(log: &str) -> Vec<Pause> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Timing {
+	/// From the first timestamp to the line that says the game has loaded.
+	start: Option<Pause>,
+	/// The line that says the game has loaded.
+	loaded: Option<usize>,
+	/// The longest pauses while the game starts and in the whole log, in log
+	/// order.
+	pauses: Vec<Pause>
+}
+
+fn timing(log: &str) -> Timing {
 	let mut found = Vec::new();
+	let mut first: Option<(usize, u32)> = None;
 	let mut previous: Option<(usize, u32)> = None;
+	let mut start = None;
 	let mut loaded = None;
 	for (index, line) in log.split('\n').enumerate() {
-		if loaded.is_none() && line.contains(GAME_LOADED) {
+		let just_loaded = loaded.is_none() && line.contains(GAME_LOADED);
+		if just_loaded {
 			loaded = Some(index);
 		}
 		let Some(at) = clock_ms(line) else {
 			continue;
 		};
+		let (from, began) = *first.get_or_insert((index, at));
+		if just_loaded {
+			start = Some(Pause {
+				from,
+				to: index,
+				ms: (at + DAY_MS - began) % DAY_MS
+			})
+			.filter(|start| start.ms < DAY_MS / 2);
+		}
 		if let Some((from, before)) = previous {
 			let ms = (at + DAY_MS - before) % DAY_MS;
 			// Threads can log slightly out of order, which looks like almost a day.
+			if ms >= DAY_MS - MAX_LATE_MS {
+				continue;
+			}
 			if (MIN_PAUSE_MS..DAY_MS / 2).contains(&ms) {
 				found.push(Pause {
 					from,
@@ -179,7 +209,11 @@ fn pauses(log: &str) -> Vec<Pause> {
 		.chain(found.iter().take(MAX_PAUSES))
 		.map(|pause| (pause.from, *pause))
 		.collect();
-	longest.into_values().collect()
+	Timing {
+		start,
+		loaded,
+		pauses: longest.into_values().collect()
+	}
 }
 
 fn focus_words(focus: &str) -> Vec<String> {
@@ -191,7 +225,7 @@ fn focus_words(focus: &str) -> Vec<String> {
 }
 
 fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
-	let pauses = pauses(log);
+	let timing = timing(log);
 	let lines: BTreeMap<usize, String> = log
 		.split('\n')
 		.enumerate()
@@ -208,7 +242,7 @@ fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
 	} else {
 		wanted.extend(0..HEAD_LINES);
 		wanted.extend(last.saturating_sub(TAIL_LINES)..=last);
-		for pause in &pauses {
+		for pause in &timing.pauses {
 			wanted.extend(pause.from.saturating_sub(LINES_BEFORE)..=pause.from);
 			wanted.extend(pause.to..=pause.to + LINES_BEFORE);
 		}
@@ -223,6 +257,10 @@ fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
 				.map(|(index, _)| *index)
 				.take(MAX_FOCUS_LINES)
 		);
+		// Startup can be slow without a long pause or an error to show for it.
+		let loaded = timing.loaded.unwrap_or(last);
+		wanted.push(loaded);
+		wanted.extend((0..loaded).step_by(loaded / MAX_START_LINES + 1));
 		let mut seen = HashSet::new();
 		for test in [is_error as fn(&str) -> bool, |line| line.contains("WARN")] {
 			for (index, line) in &lines {
@@ -236,14 +274,7 @@ fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
 				}
 			}
 		}
-		// The rest of the startup, since it can be slow without one long pause.
-		if let Some(loaded) = lines
-			.iter()
-			.find_map(|(index, line)| line.contains(GAME_LOADED).then_some(*index))
-		{
-			wanted.push(loaded);
-			wanted.extend(0..loaded);
-		}
+		wanted.extend(0..loaded);
 	}
 	let mut size = 0;
 	let mut chosen = BTreeSet::new();
@@ -259,7 +290,7 @@ fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
 	}
 	Excerpt {
 		text: chosen.iter().map(|index| lines[index].as_str()).collect(),
-		pauses,
+		timing,
 		partial: chosen.len() < lines.len(),
 		lines: chosen.into_iter().map(|index| index + 1).collect()
 	}
@@ -270,9 +301,17 @@ fn question(excerpt: &Excerpt, focus: Option<&str>) -> String {
 	if let Some(focus) = focus {
 		question.push_str(&format!("<focus>{}</focus>\n\n", escape(focus)));
 	}
-	if !excerpt.pauses.is_empty() {
+	if let Some(start) = &excerpt.timing.start {
+		question.push_str(&format!(
+			"The game started from line {} to {}: {:.1} s\n\n",
+			start.from + 1,
+			start.to + 1,
+			f64::from(start.ms) / 1_000.0
+		));
+	}
+	if !excerpt.timing.pauses.is_empty() {
 		question.push_str("Longest pauses:\n");
-		for pause in &excerpt.pauses {
+		for pause in &excerpt.timing.pauses {
 			question.push_str(&format!(
 				"line {} to {}: {:.1} s\n",
 				pause.from + 1,
@@ -369,8 +408,8 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `focus` the model is always asked about that, and nothing is stored. `422 \
 			 focus_too_long` when it is over 300 characters, `422 not_a_log` for \
 			 images, videos and other binary files, `409 ai_paused` when the agent \
-			 budget is used up, `409 ai_off` when no key or model is set. Requires the \
-			 same access as the file itself."
+			 budget is used up, or running low with a `focus`, `409 ai_off` when no key \
+			 or model is set. Requires the same access as the file itself."
 		)
 		.tag("support")
 }
@@ -395,6 +434,11 @@ pub(super) async fn create(
 	{
 		return Ok(Json(row.try_into()?));
 	}
+	// These aren't stored, so they stop before the budget players depend on is
+	// gone.
+	if focus.is_some() && pacing::step() >= 2 {
+		return Err(failure(Unscreened::Paused));
+	}
 	let model = state
 		.support_runtime
 		.screener()
@@ -411,14 +455,21 @@ pub(super) async fn create(
 	}
 	let log =
 		redaction::redact_file(String::from_utf8_lossy(&bytes).into_owned()).await?;
-	let excerpt = excerpt(&log, focus.as_deref());
+	let focused = focus.is_some();
+	let (excerpt, question) = spawn_blocking(move || {
+		let excerpt = excerpt(&log, focus.as_deref());
+		let question = question(&excerpt, focus.as_deref());
+		(excerpt, question)
+	})
+	.await
+	.map_err(|error| SupportError::internal(error.to_string()))?;
 	let notes = if excerpt.lines.is_empty() {
 		Vec::new()
 	} else {
 		let reply = classifier::ask(
 			&state,
 			&model,
-			&self::body(&model, &question(&excerpt, focus.as_deref())),
+			&self::body(&model, &question),
 			TIMEOUT,
 			"log_notes"
 		)
@@ -427,7 +478,7 @@ pub(super) async fn create(
 		notes_in(&reply, &excerpt.lines).ok_or_else(|| failure(Unscreened::Failed))?
 	};
 	let created_at = Utc::now().fixed_offset();
-	if focus.is_some() {
+	if focused {
 		return Ok(Json(LogNotes {
 			notes,
 			partial: excerpt.partial,
@@ -491,8 +542,8 @@ mod tests {
 		checked_focus,
 		excerpt,
 		notes_in,
-		pauses,
-		question
+		question,
+		timing
 	};
 
 	#[test]
@@ -536,10 +587,28 @@ mod tests {
 		           some.Stack.trace\n[01Jan2027 00:00:20.750] [main/INFO]: Sound engine \
 		           started\n[00:00:19] [Worker/INFO]: late line\n[00:00:20] \
 		           [main/INFO]: done";
-		assert_eq!(pauses(log), [Pause {
+		assert_eq!(timing(log).pauses, [Pause {
 			from: 0,
 			to: 2,
 			ms: 30_250
+		}]);
+	}
+
+	#[test]
+	fn a_late_line_from_another_thread_is_not_a_pause() {
+		let log = "[12:00:10] [main/INFO]: a\n[12:00:05] [Worker/INFO]: \
+		           late\n[12:00:10] [main/INFO]: b";
+		assert_eq!(timing(log).pauses, []);
+	}
+
+	#[test]
+	fn pauses_are_found_in_launcher_logs() {
+		let log = "2026-12-09T10:00:00Z  INFO oneclient_core::game: \
+		           launching\n2026-12-09T10:00:12Z  INFO oneclient_core::game: started";
+		assert_eq!(timing(log).pauses, [Pause {
+			from: 0,
+			to: 1,
+			ms: 12_000
 		}]);
 	}
 
@@ -571,25 +640,69 @@ mod tests {
 		assert!(question(&excerpt, None).contains("line 5000 to 5001: 9.0 s\n"));
 	}
 
+	fn noisy_start(lines: usize, loaded: Option<usize>) -> String {
+		(0..lines)
+			.map(|index| {
+				let second = index / 100;
+				let level = if index % 3 == 0 { "WARN" } else { "INFO" };
+				let word: String = (0..8)
+					.map(|bit| if index >> bit & 1 == 1 { 'x' } else { 'y' })
+					.collect();
+				let message = if loaded == Some(index) {
+					"Sound engine started".to_owned()
+				} else {
+					format!(
+						"Loading {word} from a mod with quite a long name in its line"
+					)
+				};
+				format!(
+					"[12:{:02}:{:02}] [main/{level}]: {message}\n",
+					second / 60,
+					second % 60
+				)
+			})
+			.collect()
+	}
+
 	#[test]
-	fn a_long_log_keeps_a_start_that_is_slow_without_a_pause() {
-		let mut lines = vec!["[12:00:00] [main/INFO]: tick"; 20_000];
-		lines[500] = "[12:01:00] [main/INFO]: Sound engine started";
-		let excerpt = excerpt(&lines.join("\n"), None);
-		assert!(excerpt.lines.contains(&300));
-		assert!(excerpt.lines.contains(&501));
-		assert!(!excerpt.lines.contains(&5_000));
+	fn a_start_that_is_slow_without_a_pause_is_seen_between_warnings() {
+		let excerpt = excerpt(&noisy_start(6_000, Some(4_000)), None);
+		assert!(excerpt.partial);
+		assert_eq!(excerpt.timing.pauses, []);
+		assert!(
+			question(&excerpt, None)
+				.starts_with("The game started from line 1 to 4001: 40.0 s\n\n")
+		);
+		assert!(excerpt.lines.contains(&4_001));
+		for from in (0..4_000).step_by(100) {
+			assert!(
+				(from..from + 100).any(|line| excerpt.lines.contains(&(line + 1))),
+				"nothing from line {from} on"
+			);
+		}
+	}
+
+	#[test]
+	fn a_start_that_never_finishes_is_read_to_the_end() {
+		let excerpt = excerpt(&noisy_start(6_000, None), None);
+		assert_eq!(excerpt.timing.start, None);
+		for from in (0..6_000).step_by(100) {
+			assert!(
+				(from..from + 100).any(|line| excerpt.lines.contains(&(line + 1))),
+				"nothing from line {from} on"
+			);
+		}
 	}
 
 	#[test]
 	fn a_focus_is_sent_and_picks_its_lines_from_a_long_log() {
 		let mut lines = vec!["[main/INFO]: tick"; 20_000];
-		lines[12_000] = "[main/INFO]: Skipped the Sodium config";
+		lines[12_005] = "[main/INFO]: Skipped the Sodium config";
 		let log = lines.join("\n");
-		assert!(!excerpt(&log, None).lines.contains(&12_001));
+		assert!(!excerpt(&log, None).lines.contains(&12_006));
 		let focus = "is <sodium> on?";
 		let excerpt = excerpt(&log, Some(focus));
-		assert!(excerpt.lines.contains(&12_001));
+		assert!(excerpt.lines.contains(&12_006));
 		assert!(
 			question(&excerpt, Some(focus))
 				.starts_with("<focus>is &lt;sodium&gt; on?</focus>\n\n<untrusted")
