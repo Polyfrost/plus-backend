@@ -54,7 +54,7 @@ const SHARE_CHARS: usize = 10_000;
 const GAME_LOADED: &str = "Sound engine started";
 
 static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"(?:\b|T)([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:[.,](\d{3}))?\b")
+	Regex::new(r"(?:\b|T)([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:[.,](\d{3})\d*)?(?:\b|Z)")
 		.expect("static regex")
 });
 
@@ -652,11 +652,12 @@ mod tests {
 	#[test]
 	fn pauses_are_found_in_launcher_logs() {
 		let log = "2026-12-09T10:00:00Z  INFO oneclient_core::game: \
-		           launching\n2026-12-09T10:00:12Z  INFO oneclient_core::game: started";
+		           launching\n2026-12-09T10:00:12.250123Z  INFO oneclient_core::game: \
+		           started";
 		assert_eq!(timing(log).pauses, [Pause {
 			from: 0,
 			to: 1,
-			ms: 12_000
+			ms: 12_250
 		}]);
 	}
 
