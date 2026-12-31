@@ -18,7 +18,7 @@ use super::{
 };
 use crate::api::{ApiState, v1::discounts::enabled_by_default};
 
-const SLOT: &str = "Lucky drop";
+const SLOT: &str = "Loot Token";
 const SWEEP_EVERY: StdDuration = StdDuration::from_secs(60);
 
 const ROLL: &str = "INSERT INTO event_roll (event_id, user_id, day, chance, won) \
