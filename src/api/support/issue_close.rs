@@ -4,7 +4,12 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use entities::{prelude::*, sea_orm_active_enums::SupportIssueState, support_issues, support_tickets};
+use entities::{
+	prelude::*,
+	sea_orm_active_enums::SupportIssueState,
+	support_issues,
+	support_tickets
+};
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
@@ -40,6 +45,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 // The player pressing Solved also records `fixed`, often for a workaround, so
 // that alone doesn't count, and neither does a ticket tagged as one. The
 // resolution says nothing about a single bug when the ticket is about several.
+// The agent may track the bug without linking the issue to it, so its only
+// tracked problem still counts when it ended as `bug_filed`.
 // The day gives the player time to disagree, and the week keeps a GitHub outage
 // from closing issues long after the fact. An issue that was reopened once is
 // left to people.
@@ -59,9 +66,11 @@ const SETTLED_SQL: &str =
 	 now() - interval '1 day' AND (t.resolution IN ('user_error', 'player_setup') OR \
 	 (ended.by_staff AND t.resolution IN ('fixed', 'third_party_mod', 'not_support', \
 	 'spam'))) AND NOT $2 = ANY(t.tags) AND NOT EXISTS (SELECT 1 FROM \
-	 support_ticket_issues x WHERE x.ticket_id = t.id AND x.issue_id <> i.id) AND NOT \
-	 EXISTS (SELECT 1 FROM support_tracked_issues k WHERE k.ticket_id = t.id AND \
-	 k.issue_id IS DISTINCT FROM i.id) AND NOT EXISTS (SELECT 1 FROM support_events r \
+	 support_ticket_issues x WHERE x.ticket_id = t.id AND x.issue_id <> i.id) AND \
+	 (SELECT count(*) FROM support_tracked_issues k WHERE k.ticket_id = t.id) <= 1 AND \
+	 NOT EXISTS (SELECT 1 FROM support_tracked_issues k WHERE k.ticket_id = t.id AND \
+	 k.issue_id IS DISTINCT FROM i.id AND NOT (k.issue_id IS NULL AND k.resolution IS \
+	 NOT DISTINCT FROM 'bug_filed')) AND NOT EXISTS (SELECT 1 FROM support_events r \
 	 WHERE r.ticket_id = t.id AND r.kind = 'issue' AND r.data->>'action' = 'state' AND \
 	 r.data->>'issue_id' = i.id::text AND r.data->>'to' = 'open'), false)) AND \
 	 max(t.resolved_at) > now() - interval '7 days' ORDER BY max(t.resolved_at)";
@@ -148,10 +157,7 @@ struct Recorded {
 
 /// Records the close before GitHub hears about it, so the webhook it causes
 /// changes nothing and no player is told about it.
-async fn record(
-	db: &DatabaseConnection,
-	id: Uuid
-) -> SupportResult<Option<Recorded>> {
+async fn record(db: &DatabaseConnection, id: Uuid) -> SupportResult<Option<Recorded>> {
 	let txn = db.begin().await?;
 	let Some((row, tickets)) = lock_issue(&txn, id).await? else {
 		return Ok(None);
@@ -227,7 +233,9 @@ async fn close(state: &ApiState, id: Uuid) -> SupportResult<()> {
 			return Ok(());
 		}
 	}
-	state_events(db, &row, &tickets, SupportIssueState::Open).await?;
+	if let Err(error) = state_events(db, &row, &tickets, SupportIssueState::Open).await {
+		tracing::warn!(%error, repo = row.repo, number, "couldn't note a closed issue");
+	}
 	attach_row(&row);
 	let comment =
 		github.create_issue_comment(&state.client, &row.repo, number, found.comment());
@@ -331,7 +339,16 @@ mod tests {
 			"INSERT INTO support_tracked_issues (ticket_id, key, issue_id) VALUES ('$t', \
 			 'crash', '$i'), ('$t', 'settings', NULL)",
 			"INSERT INTO support_events (ticket_id, kind, data) VALUES ('$t', 'issue', \
-			 '{\"action\": \"state\", \"issue_id\": \"$i\", \"to\": \"open\"}')"
+			 '{\"action\": \"state\", \"issue_id\": \"$i\", \"to\": \"open\"}')",
+			"INSERT INTO github_repos (id, github_id, node_id, owner, name, full_name, \
+			 installation_id) VALUES ('$i', hashtextextended('$i', 0), '$i', 'test', \
+			 '$i', 'test/$i', 1); INSERT INTO github_issues (id, repo_id, github_id, \
+			 node_id, number, title, state, support_issue_id, github_created_at, \
+			 github_updated_at, last_activity_at) VALUES ('$i', '$i', \
+			 hashtextextended('$i', 0), '$i', 1, 'Crash', 'open', '$i', now(), now(), \
+			 now()); INSERT INTO github_issue_prs (issue_id, pr_github_id, pr_repo_id, \
+			 pr_number, title, state, url, pr_updated_at) VALUES ('$i', 1, '$i', 2, \
+			 'Fix', 'draft', 'https://example.com/2', now())"
 		] {
 			let (ticket, issue) = filed(&scratch).await;
 			resolved(&scratch, ticket, "fixed", "staff", "2 days").await;
@@ -341,6 +358,28 @@ mod tests {
 				.replace("$i", &issue.to_string());
 			scratch.run(sql).await;
 			assert_eq!(closes(&scratch, issue).await, None, "{more}");
+		}
+
+		for (linked, how, expected) in [
+			(true, "bug_filed", Some(true)),
+			(false, "bug_filed", Some(true)),
+			(false, "user_error", None)
+		] {
+			let (ticket, issue) = filed(&scratch).await;
+			resolved(&scratch, ticket, "fixed", "staff", "2 days").await;
+			let link = if linked {
+				format!("'{issue}'")
+			} else {
+				"NULL".to_owned()
+			};
+			scratch
+				.run(format!(
+					"INSERT INTO support_tracked_issues (ticket_id, key, issue_id, \
+					 state, resolution, done_at) VALUES ('{ticket}', 'crash', {link}, \
+					 'done', '{how}', now())"
+				))
+				.await;
+			assert_eq!(closes(&scratch, issue).await, expected, "{linked} {how}");
 		}
 
 		let (ticket, issue) = filed(&scratch).await;
