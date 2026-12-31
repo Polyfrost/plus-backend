@@ -36,7 +36,7 @@ use crate::api::{
 	eos::spawn_with_retries,
 	state::ConnectionId,
 	v0::websocket::{
-		send_to_other_connections, send_to_owner, structs::ClientBoundPacket,
+		send_to_other_connections, send_to_owner_connections, structs::ClientBoundPacket,
 	},
 };
 
@@ -414,8 +414,10 @@ pub(super) async fn broadcast(
 	let (view, pick) = party_view_and_pick(state, &party, members).await?;
 	state.party.record_pick(party.id, pick).await;
 	for member in &view.members {
-		send_to_owner(state, member.player, || ClientBoundPacket::PartyUpdated {
-			party: view.clone(),
+		send_to_owner_connections(&state.realtime, member.player, || {
+			ClientBoundPacket::PartyUpdated {
+				party: view.clone(),
+			}
 		})
 		.await;
 	}
@@ -625,7 +627,7 @@ async fn finish_removal(
 	state.party.forget_seen(user.minecraft_uuid).await;
 	join::cancel_hosted_joins_in_party(state, party.id, Some(user.minecraft_uuid)).await;
 	leave_voice_room(state, party.id, user);
-	send_to_owner(state, user.minecraft_uuid, || {
+	send_to_owner_connections(&state.realtime, user.minecraft_uuid, || {
 		ClientBoundPacket::PartyLeft {
 			party_id: party.id,
 			reason,
@@ -690,7 +692,7 @@ pub(super) async fn disband(
 	for (_, user) in members {
 		state.party.forget_seen(user.minecraft_uuid).await;
 		leave_voice_room(state, party.id, &user);
-		send_to_owner(state, user.minecraft_uuid, || {
+		send_to_owner_connections(&state.realtime, user.minecraft_uuid, || {
 			ClientBoundPacket::PartyLeft {
 				party_id: party.id,
 				reason: PartyLeftReason::Disbanded,
@@ -907,8 +909,8 @@ pub(in crate::api) async fn voice_connection_closed(
 	if !state.party.drop_voice_connection(player, connection).await {
 		return;
 	}
-	send_to_owner(state, player, || ClientBoundPacket::PartyVoiceElsewhere {
-		active: false,
+	send_to_owner_connections(&state.realtime, player, || {
+		ClientBoundPacket::PartyVoiceElsewhere { active: false }
 	})
 	.await;
 	if let Some(party) = state.party.party_of(player).await {
@@ -962,7 +964,7 @@ async fn flush_state(state: &ApiState, party: Uuid, player: Uuid) {
 	};
 
 	for other in roster.into_iter().filter(|other| *other != player) {
-		send_to_owner(state, other, || {
+		send_to_owner_connections(&state.realtime, other, || {
 			ClientBoundPacket::PartyMemberStateChanged {
 				party_id: party,
 				player,

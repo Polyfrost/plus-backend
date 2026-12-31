@@ -32,7 +32,7 @@ use crate::api::{
 		sessions::{SessionError, SessionInvite, invite_to_session, load_session},
 		social::{are_friends, is_blocked_either_way},
 		websocket::{
-			send_to_owner,
+			send_to_owner_connections,
 			structs::{ClientBoundPacket, WebsocketError},
 		},
 	},
@@ -75,7 +75,7 @@ async fn send_all(
 	mut make_packet: impl FnMut() -> ClientBoundPacket,
 ) {
 	for player in players {
-		send_to_owner(state, *player, &mut make_packet).await;
+		send_to_owner_connections(&state.realtime, *player, &mut make_packet).await;
 	}
 }
 
