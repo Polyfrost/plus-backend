@@ -89,8 +89,8 @@ use crate::api::{
 pub(super) const ACTION: &str = "issue_linked";
 const POLYDIUM: &str = "Polyfrost/Polydium";
 const POLYDIUM_LEGACY: &str = "Polyfrost/Polydium-Legacy";
-const MODE_REASON: &str = "mode";
-const CAP_REASON: &str = "cap";
+pub(in crate::api::support) const MODE_REASON: &str = "mode";
+pub(in crate::api::support) const CAP_REASON: &str = "cap";
 const MAX_RESULTS: usize = 20;
 const MAX_PULL_REQUESTS: usize = 5;
 const PULL_REQUEST_WAIT: Duration = Duration::from_secs(5);
@@ -509,7 +509,10 @@ pub(super) async fn search(
 
 /// Both builds share a mod ID, so only the Minecraft version tells the repos
 /// apart.
-fn check_polydium_repo(repo: &str, versions: &str) -> SupportResult<()> {
+pub(in crate::api::support) fn check_polydium_repo(
+	repo: &str,
+	versions: &str
+) -> SupportResult<()> {
 	let named: Vec<&str> = versions
 		.split(|character: char| !character.is_ascii_digit() && character != '.')
 		.map(|version| version.trim_matches('.'))

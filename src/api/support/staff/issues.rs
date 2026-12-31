@@ -643,7 +643,7 @@ impl Filer<'_> {
 	}
 }
 
-type Filed = (
+pub(super) type Filed = (
 	support_tickets::Model,
 	Vec<support_messages::Model>,
 	Option<&'static str>
