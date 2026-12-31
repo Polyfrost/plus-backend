@@ -28,7 +28,7 @@ use crate::{
 			SupportResult,
 			agent::{
 				assign::{self, PAUSE_EVENT},
-				fanout::{BREAKER_REASON, ENABLED_KEY},
+				fanout::{self, BREAKER_REASON, ENABLED_KEY},
 				pacing,
 				triage,
 				turns::{OWNERSHIP_EVENTS, lock_ticket}
@@ -52,19 +52,20 @@ const WAKES_PER_SWEEP: usize = 10;
 const SWITCHED_ON_VIA: &str = "switched_on";
 const WAKE: &str = "hand_back";
 
-/// Tickets nobody has owned since the agent was released from them while it was
-/// switched off, and tickets that came in during that time.
+/// Open tickets nobody has owned since the agent was released from them while it
+/// was switched off, and ones that came in during that time. Other tickets count
+/// once the player writes again and opens them.
 const LOST_SQL: &str =
 	"SELECT t.id, t.category, t.project_ids, l.kind IS NOT NULL AS released FROM \
 	 support_tickets t LEFT JOIN LATERAL (SELECT e.kind, e.data->>'reason' AS reason, \
 	 e.created_at FROM support_events e WHERE e.ticket_id = t.id AND e.kind = ANY($1) \
-	 ORDER BY e.id DESC LIMIT 1) l ON true WHERE t.assignment IS NULL AND t.status <> \
-	 'closed' AND t.info_gathering_since IS NULL AND ($2::uuid IS NULL OR t.id = $2) \
-	 AND (l.kind IS NULL OR (l.kind = 'release' AND l.reason IN ('circuit_breaker', \
-	 'mode_off'))) AND (SELECT h.after FROM support_settings_history h WHERE h.key = \
+	 ORDER BY e.id DESC LIMIT 1) l ON true WHERE t.assignment IS NULL AND t.status = \
+	 'open' AND (t.escalated_at IS NULL OR t.escalated_at < l.created_at) AND \
+	 t.info_gathering_since IS NULL AND ($2::uuid IS NULL OR t.id = $2) AND (l.kind IS \
+	 NULL OR (l.kind = 'release' AND l.reason IN ('circuit_breaker', 'mode_off'))) AND \
+	 (SELECT h.after FROM support_settings_history h WHERE h.key = \
 	 'support_agent.enabled' AND h.created_at <= COALESCE(l.created_at, t.created_at) \
-	 ORDER BY h.id DESC LIMIT 1) = 'false'::jsonb ORDER BY t.status = 'open' DESC, \
-	 t.updated_at DESC";
+	 ORDER BY h.id DESC LIMIT 1) = 'false'::jsonb ORDER BY t.updated_at DESC";
 
 #[derive(Debug, FromQueryResult)]
 struct Lost {
@@ -180,6 +181,17 @@ async fn give_back(state: &ApiState, id: Uuid) -> SupportResult<bool> {
 		return Ok(false);
 	};
 	txn.commit().await?;
+	// A switch-off during the transaction can miss this ticket when it releases the
+	// agent's tickets.
+	let settings = state.settings.get();
+	if settings
+		.support_agent
+		.effective_mode(ticket.category.as_deref(), &ticket.project_ids)
+		== AgentMode::Off
+	{
+		fanout::release_if_off(state, id).await;
+		return Ok(false);
+	}
 	let runtime = &state.support_runtime;
 	runtime.staff_events().ticket_updated(&ticket);
 	if wakes {
@@ -310,8 +322,12 @@ mod tests {
 			("breaker", 5, "open", vec![breaker], true, Some(true)),
 			("switch", 5, "open", vec![switched_off], true, Some(true)),
 			("category switch", 5, "open", vec![category_off], true, None),
-			("quiet", 5, "pending", vec![breaker], false, Some(false)),
-			("resolved", 5, "resolved", vec![breaker, note], false, Some(false)),
+			("quiet", 5, "open", vec![breaker, note], false, Some(false)),
+			("pending", 5, "pending", vec![breaker], true, None),
+			("on hold", 5, "on_hold", vec![breaker], true, None),
+			("resolved", 5, "resolved", vec![breaker], true, None),
+			("escalated before", 5, "open", vec![breaker], true, Some(true)),
+			("escalated since", 5, "open", vec![breaker], true, None),
 			("closed", 5, "closed", vec![breaker], true, None),
 			("claimed since", 5, "open", vec![breaker, claim, by_staff], true, None),
 			("staff let go", 5, "open", vec![by_staff], true, None),
@@ -326,6 +342,17 @@ mod tests {
 				 created_at) VALUES ('{id}', '{id}', 'discord', '{status}', now() - \
 				 interval '{hours_ago} hours');"
 			);
+			let escalated = match name {
+				"escalated before" => Some(3),
+				"escalated since" => Some(1),
+				_ => None
+			};
+			if let Some(hours_ago) = escalated {
+				sql.push_str(&format!(
+					"UPDATE support_tickets SET escalated_at = now() - interval \
+					 '{hours_ago} hours' WHERE id = '{id}';"
+				));
+			}
 			for (kind, reason, hours_ago) in events {
 				sql.push_str(&format!(
 					"INSERT INTO support_events (ticket_id, kind, data, created_at) \
