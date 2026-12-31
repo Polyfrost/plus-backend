@@ -99,7 +99,7 @@ const SERVER_TLDS: &[&str] = &[
 	"dev", "app", "cloud", "space", "store", "tech", "mc", "lol", "wtf", "rip", "zone",
 	"icu", "vip", "fyi", "ch", "se", "fi", "dk", "cz", "sk", "hu", "ro", "lt", "lv",
 	"ee", "nz", "jp", "kr", "cn", "tw", "hk", "sg", "ph", "vn", "mx", "cl", "ua", "su",
-	"kz", "tk", "pw", "ws", "gl"
+	"kz", "tk", "pw", "ws", "gl", "gs"
 ];
 const PACKAGE_ROOTS: &[&str] = &["com", "net", "org", "io", "dev", "me"];
 const PUBLIC_DOMAINS: &[&str] = &[
@@ -1250,6 +1250,7 @@ mod tests {
 		assert!(!server_host("org.polyfrost.oneconfig.internal"));
 		assert!(server_host("come join mc.example.space"));
 		assert!(server_host("we play on example.mc"));
+		assert!(server_host("log: https://mclo.gs/AbCd123"));
 		assert!(!server_host("net.minecraft.network"));
 		assert!(!server_host("fabric.mod.json and polyplus.mixins.json"));
 	}

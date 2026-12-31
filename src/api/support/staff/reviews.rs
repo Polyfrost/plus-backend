@@ -76,7 +76,7 @@ const FACETS_SQL: &str =
 	 support_reviews r JOIN support_tickets t ON t.id = r.ticket_id LEFT JOIN \
 	 support_messages m ON m.id = r.message_id LEFT JOIN LATERAL (SELECT a.model, \
 	 a.prompt_version FROM support_agent_turns a WHERE a.ticket_id = r.ticket_id AND \
-	 a.ended_at IS NOT NULL AND (m.id IS NULL OR (a.started_at <= m.created_at AND \
+	 a.ended_at IS NOT NULL AND NOT a.filing AND (m.id IS NULL OR (a.started_at <= m.created_at AND \
 	 (m.agent_run_id IS NULL OR a.run_id = m.agent_run_id))) ORDER BY a.started_at DESC \
 	 LIMIT 1) u ON true WHERE r.id = ANY($1)";
 const MAX_GAP_DAYS: i64 = 90;
@@ -285,7 +285,8 @@ async fn turn_for(
 ) -> Result<Option<support_agent_turns::Model>, DbErr> {
 	let mut select = SupportAgentTurns::find()
 		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
-		.filter(support_agent_turns::Column::EndedAt.is_not_null());
+		.filter(support_agent_turns::Column::EndedAt.is_not_null())
+		.filter(support_agent_turns::Column::Filing.eq(false));
 	if let Some(message) = message {
 		select =
 			select.filter(support_agent_turns::Column::StartedAt.lte(message.created_at));

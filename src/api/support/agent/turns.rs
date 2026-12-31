@@ -1727,6 +1727,7 @@ pub(super) async fn end(
 	// covered.
 	let unanswered = if ticket.status != SupportTicketStatus::Closed
 		&& owes_request(&txn, &ticket, ended.id).await?
+		&& !owner_changed_since(&txn, ticket.id, ended.started_at).await?
 	{
 		Some(
 			hand_off(&txn, cipher, &settings.support_agent, ticket, Handoff {

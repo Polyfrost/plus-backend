@@ -308,6 +308,26 @@ async fn link_row(
 	Ok(inserted > 0)
 }
 
+/// Staff can link an issue, and the player can write again, while a filing turn runs.
+async fn still_unfiled(
+	db: &impl ConnectionTrait,
+	state: &ApiState,
+	ticket: &support_tickets::Model
+) -> SupportResult<()> {
+	let cipher = state.support_runtime.cipher()?;
+	let agent = &state.settings.get().support_agent;
+	if keeps_agent_off(db, cipher, agent, ticket).await? {
+		return Err(stale());
+	}
+	if filing::has_issue(db, ticket.id).await? {
+		return Err(SupportError::conflict(
+			"already_filed",
+			"This ticket already has an issue"
+		));
+	}
+	Ok(())
+}
+
 async fn issue_event(
 	db: &impl ConnectionTrait,
 	ticket_id: Uuid,
@@ -581,7 +601,7 @@ pub(super) async fn file(
 	Path(path): Path<AgentTicketPath>,
 	Json(body): Json<AgentFileIssue>
 ) -> Result<(StatusCode, Json<AgentIssueResult>), IssueError> {
-	let cipher = state.support_runtime.cipher()?;
+	state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	let repo = issue_sync::require_repo(&state, &body.repo).await?;
 	let fields = clean(body.fields)?;
@@ -601,23 +621,14 @@ pub(super) async fn file(
 	let ticket = held.ticket;
 	let mode = require_on(&settings, &ticket)?;
 	require_category(&settings, &ticket, mode)?;
-	if filing
-		&& keeps_agent_off(&txn, cipher, &settings.support_agent, &ticket).await?
-	{
-		return Err(stale().into());
+	if filing {
+		still_unfiled(&txn, &state, &ticket).await?;
 	}
 	let act = if filing {
 		Act::Now
 	} else {
 		drafts::act(&txn, mode, &held.turn).await?
 	};
-	if filing && filing::has_issue(&txn, ticket.id).await? {
-		return Err(SupportError::conflict(
-			"already_filed",
-			"This ticket already has an issue"
-		)
-		.into());
-	}
 	if filing_in_progress(&txn, ticket.id).await? {
 		return Err(SupportError::conflict(
 			"issue_filing",
@@ -795,7 +806,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 (`409 resolved`). `409 issue_gone` when the issue is gone from GitHub, \
 			 `409 turn_stale`, `409 gathering_only`, `409 not_agent_owned`. In a filing \
 			 turn (`filing_only` on the ticket) staff keep the ticket and its status, \
-			 `key` is ignored, no reply is needed first and the player isn't messaged."
+			 `key` is ignored, no reply is needed first, the player isn't messaged, and \
+			 `409 already_filed` when the ticket already has an issue."
 		)
 		.tag("support-agent")
 }
@@ -847,6 +859,9 @@ pub(super) async fn link(
 	let ticket = held.ticket;
 	let mode = require_on(&settings, &ticket)?;
 	require_category(&settings, &ticket, mode)?;
+	if filing {
+		still_unfiled(&txn, &state, &ticket).await?;
+	}
 	let act = if filing {
 		Act::Now
 	} else {
