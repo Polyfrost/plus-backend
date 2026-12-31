@@ -577,8 +577,8 @@ async fn drop_over_daily(
 
 const MOVE_MESSAGE_EVENTS: &str = "UPDATE support_events
 	SET ticket_id = $1, data = jsonb_set(data, '{message_id}', to_jsonb($2::bigint))
-	WHERE ticket_id = $3 AND kind IN ('edit', 'delete', 'screen')
-	AND data->>'message_id' = $4";
+	WHERE ticket_id = $3 AND kind IN ('edit', 'delete', 'screen', 'reaction',
+	'reaction_failed') AND data->>'message_id' = $4";
 
 const MOVE_ATTACHMENT_EVENTS: &str = "UPDATE support_events SET ticket_id = $1
 	WHERE ticket_id = $2 AND kind = 'screen' AND data->>'attachment_id' = ANY($3)";

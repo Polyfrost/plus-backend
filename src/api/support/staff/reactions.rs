@@ -5,7 +5,13 @@ use axum::{
 };
 use entities::{
 	prelude::*,
-	sea_orm_active_enums::{SupportAuthorKind, SupportChannel, SupportDeliveryKind},
+	sea_orm_active_enums::{
+		SupportAuthorKind,
+		SupportChannel,
+		SupportDeliveryKind,
+		SupportDeliveryStatus
+	},
+	support_deliveries,
 	support_messages,
 	support_tickets
 };
@@ -16,6 +22,7 @@ use sea_orm::{
 	ConnectionTrait,
 	DbErr,
 	EntityTrait,
+	PaginatorTrait,
 	QueryFilter,
 	QuerySelect,
 	Set,
@@ -86,8 +93,9 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 so a new one replaces it. The player sees it on Discord as the bot's. It \
 			 isn't a reply: the ticket keeps its status and owner. Needs \
 			 `MANAGE_SUPPORT` or `SUPPORT_DEV` on the ticket. `422 reaction_target` on \
-			 a message that didn't come from Discord. If Discord refuses it, the \
-			 reaction is taken back and the ticket gets a `reaction_failed` event."
+			 a message that didn't come from Discord, or that waits for the player to \
+			 pick a ticket. If Discord refuses it, the reaction is taken back and the \
+			 ticket gets a `reaction_failed` event."
 		)
 		.tag("support")
 }
@@ -143,6 +151,7 @@ async fn react(
 	};
 	if message.author_kind != SupportAuthorKind::Contact
 		|| message.channel != SupportChannel::Discord
+		|| message.awaiting_choice
 	{
 		return Err(not_on_discord());
 	}
@@ -188,7 +197,7 @@ async fn react(
 }
 
 /// Puts the message back to what the player sees after Discord refused a
-/// change, unless staff picked something else since.
+/// change, unless a later change is on its way.
 pub(in crate::api::support) async fn undo(
 	db: &impl ConnectionTrait,
 	message_id: i64,
@@ -208,6 +217,15 @@ pub(in crate::api::support) async fn undo(
 	} else {
 		named("previous")
 	};
+	let newer = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::React))
+		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending))
+		.count(db)
+		.await?;
+	if newer > 0 {
+		return Ok(());
+	}
 	let Some(message) = SupportMessages::find_by_id(message_id)
 		.lock_exclusive()
 		.one(db)
@@ -228,19 +246,21 @@ pub(in crate::api::support) async fn undo(
 mod tests {
 	use entities::{
 		prelude::*,
-		sea_orm_active_enums::SupportDeliveryKind,
+		sea_orm_active_enums::{SupportDeliveryKind, SupportDeliveryStatus},
 		support_deliveries,
 		support_messages
 	};
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
+		ActiveModelTrait,
 		ColumnTrait,
 		ConnectionTrait,
 		Database,
 		DatabaseConnection,
 		EntityTrait,
 		QueryFilter,
-		QueryOrder
+		QueryOrder,
+		Set
 	};
 	use uuid::Uuid;
 
@@ -363,35 +383,29 @@ mod tests {
 			return;
 		};
 		let id = setup.messages().await[0].id;
-		let shown = async || setup.messages().await[0].staff_reaction.clone();
+		let refuse = async |index: usize| {
+			let row = setup.sent().await.swap_remove(index);
+			let payload = row.payload.clone();
+			let mut active: support_deliveries::ActiveModel = row.into();
+			active.status = Set(SupportDeliveryStatus::Failed);
+			active.update(&setup.db).await.expect("test step");
+			undo(&setup.db, id, &payload).await.expect("test step");
+			setup.messages().await[0].staff_reaction.clone()
+		};
+		let set = async |reaction| {
+			setup.set(id, reaction).await.expect("test step");
+		};
 
-		setup
-			.set(id, Some(Reaction::ThumbsUp))
-			.await
-			.expect("test step");
-		setup
-			.set(id, Some(Reaction::Heart))
-			.await
-			.expect("test step");
-		let rows = setup.sent().await;
-		undo(&setup.db, id, &rows[0].payload)
-			.await
-			.expect("test step");
-		assert_eq!(shown().await.as_deref(), Some("heart"));
-		undo(&setup.db, id, &rows[1].payload)
-			.await
-			.expect("test step");
-		assert_eq!(shown().await, None);
+		set(Some(Reaction::ThumbsUp)).await;
+		set(None).await;
+		set(Some(Reaction::ThumbsUp)).await;
+		assert_eq!(refuse(0).await.as_deref(), Some("thumbs_up"));
+		assert_eq!(refuse(1).await.as_deref(), Some("thumbs_up"));
+		assert_eq!(refuse(2).await, None);
 
-		setup
-			.set(id, Some(Reaction::Heart))
-			.await
-			.expect("test step");
-		setup.set(id, None).await.expect("test step");
-		let removal = setup.sent().await.pop().expect("test step");
-		undo(&setup.db, id, &removal.payload)
-			.await
-			.expect("test step");
-		assert_eq!(shown().await.as_deref(), Some("heart"));
+		set(Some(Reaction::Heart)).await;
+		set(None).await;
+		assert_eq!(refuse(3).await, None);
+		assert_eq!(refuse(4).await.as_deref(), Some("heart"));
 	}
 }

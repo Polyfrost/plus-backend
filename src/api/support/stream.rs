@@ -92,6 +92,8 @@ const MAX_UNANSWERED: u32 = 3;
 const FILE_LINK_SECS: u32 = 15 * 60;
 const BATCH: u64 = 100;
 const MAX_ATTEMPTS: i32 = 10;
+/// A player's replies wait behind their reactions, so those give up early.
+const MAX_REACT_ATTEMPTS: i32 = 3;
 const MAX_BACKOFF_SECS: i64 = 300;
 const RETRYABLE: &[&str] = &[
 	"rate_limited",
@@ -611,6 +613,19 @@ async fn handle_text(
 	process_ack(state, ack).await
 }
 
+fn should_retry(kind: SupportDeliveryKind, error: &str, attempts: i32) -> bool {
+	let (gone_is_final, max) = match kind {
+		SupportDeliveryKind::React => (true, MAX_REACT_ATTEMPTS),
+		SupportDeliveryKind::Refresh | SupportDeliveryKind::Panel => (true, MAX_ATTEMPTS),
+		SupportDeliveryKind::Deliver
+		| SupportDeliveryKind::Edit
+		| SupportDeliveryKind::Delete => (false, MAX_ATTEMPTS)
+	};
+	RETRYABLE.contains(&error)
+		&& !(gone_is_final && error == UNKNOWN_MESSAGE)
+		&& attempts + 1 < max
+}
+
 async fn process_ack(state: &ApiState, ack: Ack) -> SupportResult<()> {
 	let Some(peek) = SupportDeliveries::find_by_id(ack.delivery_id)
 		.one(&state.database)
@@ -664,15 +679,7 @@ async fn process_ack(state: &ApiState, ack: Ack) -> SupportResult<()> {
 		}
 		Some(error) => {
 			let id = row.id;
-			let retry = RETRYABLE.contains(&error.as_str())
-				&& !(matches!(
-					row.kind,
-					SupportDeliveryKind::Refresh
-						| SupportDeliveryKind::Panel
-						| SupportDeliveryKind::React
-				) && error == UNKNOWN_MESSAGE)
-				&& row.attempts + 1 < MAX_ATTEMPTS;
-			if retry {
+			if should_retry(row.kind, &error, row.attempts) {
 				let attempts = row.attempts + 1;
 				let backoff = (1_i64 << attempts.min(9)).min(MAX_BACKOFF_SECS);
 				let mut active: support_deliveries::ActiveModel = row.into();
@@ -1264,4 +1271,22 @@ async fn finish_intake(
 		rules::spawn(state, &message);
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use entities::sea_orm_active_enums::SupportDeliveryKind;
+
+	use super::{FORBIDDEN, UNKNOWN_MESSAGE, should_retry};
+
+	#[test]
+	fn a_reaction_gives_up_long_before_a_reply() {
+		let (react, deliver) = (SupportDeliveryKind::React, SupportDeliveryKind::Deliver);
+		assert!(should_retry(react, "transient", 1));
+		assert!(!should_retry(react, "transient", 2));
+		assert!(should_retry(deliver, "transient", 2));
+		assert!(!should_retry(react, UNKNOWN_MESSAGE, 0));
+		assert!(should_retry(deliver, UNKNOWN_MESSAGE, 0));
+		assert!(!should_retry(react, FORBIDDEN, 0));
+	}
 }
