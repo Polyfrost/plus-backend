@@ -9,6 +9,7 @@ use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
+	DatabaseConnection,
 	DbBackend,
 	DbErr,
 	EntityTrait,
@@ -129,7 +130,7 @@ pub(super) async fn sweep(state: &ApiState) -> SupportResult<()> {
 /// Records the close before GitHub hears about it, so the webhook it causes
 /// changes nothing and no player is told about it.
 async fn record(
-	db: &impl TransactionTrait<Transaction = sea_orm::DatabaseTransaction>,
+	db: &DatabaseConnection,
 	id: Uuid
 ) -> SupportResult<Option<(support_issues::Model, Settled)>> {
 	let txn = db.begin().await?;
