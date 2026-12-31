@@ -243,6 +243,17 @@ fn focus_words(focus: &str) -> Vec<String> {
 		.collect()
 }
 
+/// Modded games log dozens of harmless errors while they start, so the last
+/// ones matter as much as the first.
+fn from_both_ends(indexes: &[usize]) -> Vec<usize> {
+	(0..indexes.len())
+		.map(|turn| match turn % 2 {
+			0 => indexes[turn / 2],
+			_ => indexes[indexes.len() - 1 - turn / 2]
+		})
+		.collect()
+}
+
 fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
 	let timing = timing(log);
 	let lines: BTreeMap<usize, String> = log
@@ -290,7 +301,7 @@ fn excerpt(log: &str, focus: Option<&str>) -> Excerpt {
 		};
 		let errors = distinct(is_error);
 		let warnings = distinct(|line| line.contains("WARN"));
-		groups.push((errors.clone(), SHARE_CHARS));
+		groups.push((from_both_ends(&errors), SHARE_CHARS));
 
 		let words = focus.map(focus_words).unwrap_or_default();
 		let mut matches: Vec<(usize, usize)> = lines
@@ -482,9 +493,7 @@ pub(super) async fn create(
 	{
 		return Ok(Json(row.try_into()?));
 	}
-	// These aren't stored, so they stop before the budget players depend on is
-	// gone.
-	if focus.is_some() && pacing::step() >= 2 {
+	if paused(focus.as_deref(), pacing::step()) {
 		return Err(failure(Unscreened::Paused));
 	}
 	let model = state
@@ -560,6 +569,10 @@ pub(super) async fn create(
 	}))
 }
 
+/// Answers to a focus aren't stored, so they stop before the budget players
+/// depend on is gone.
+fn paused(focus: Option<&str>, step: u8) -> bool { focus.is_some() && step >= 2 }
+
 fn failure(reason: Unscreened) -> SupportError {
 	match reason {
 		Unscreened::Paused => SupportError::conflict(
@@ -590,6 +603,7 @@ mod tests {
 		checked_focus,
 		excerpt,
 		notes_in,
+		paused,
 		question,
 		timing
 	};
@@ -751,6 +765,30 @@ mod tests {
 		let mut kept: Vec<usize> = excerpt.lines.iter().copied().collect();
 		kept.sort_unstable();
 		assert!(kept.windows(2).all(|pair| pair[1] - pair[0] < 200));
+	}
+
+	#[test]
+	fn an_error_in_game_is_kept_after_many_while_starting() {
+		let mut lines = vec!["[12:00:00] [main/INFO]: tick".to_owned(); 6_000];
+		for index in 0..100 {
+			let name = "abcdefghij"[index / 10..=index / 10].repeat(100)
+				+ &"klmnopqrst"[index % 10..=index % 10].repeat(100);
+			lines[index * 10] = format!("[12:00:00] [main/WARN]: Error: {name}");
+		}
+		lines[1_500] = "[12:00:00] [main/INFO]: Sound engine started".to_owned();
+		lines[4_000] = "[12:00:00] [eos/ERROR]: Control channel closed".to_owned();
+		for focus in [None, Some("does it crash when joining a server")] {
+			let excerpt = excerpt(&lines.join("\n"), focus);
+			assert!(excerpt.lines.contains(&1));
+			assert!(excerpt.lines.contains(&4_001));
+		}
+	}
+
+	#[test]
+	fn only_a_focus_stops_early_when_the_budget_runs_low() {
+		assert!(!paused(Some("slow start"), 1));
+		assert!(paused(Some("slow start"), 2));
+		assert!(!paused(None, 2));
 	}
 
 	#[test]
