@@ -167,7 +167,17 @@ pub(in crate::api) struct RemoteIssue {
 	pub(in crate::api) comments: u64,
 	#[serde(default)]
 	pub(in crate::api) assignees: Vec<Value>,
+	#[serde(default)]
+	pub(in crate::api) milestone: Option<Value>,
+	#[serde(default)]
+	pub(in crate::api) reactions: Reactions,
 	pub(in crate::api) repository_url: String
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(in crate::api) struct Reactions {
+	#[serde(default)]
+	pub(in crate::api) total_count: u64
 }
 
 impl RemoteIssue {

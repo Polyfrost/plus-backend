@@ -93,7 +93,7 @@ use crate::{
 };
 
 pub(super) const ACTION: &str = "update";
-const WORKAROUND: &str = "workaround";
+pub(in crate::api::support) const WORKAROUND: &str = "workaround";
 const MAX_NOTE_LINES: usize = 40;
 const BY_AGENT: &str = "agent";
 

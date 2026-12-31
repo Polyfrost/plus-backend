@@ -28,7 +28,7 @@ mod tickets;
 pub(in crate::api) mod tracked;
 pub(in crate::api) mod triage;
 pub(in crate::api) mod turns;
-mod update;
+pub(super) mod update;
 mod usage;
 pub(in crate::api) mod watchdog;
 

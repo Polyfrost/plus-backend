@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use entities::{prelude::*, sea_orm_active_enums::SupportIssueState, support_issues};
+use entities::{prelude::*, sea_orm_active_enums::SupportIssueState, support_issues, support_tickets};
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
@@ -26,6 +26,7 @@ use crate::api::{
 	ApiState,
 	support::{
 		SupportResult,
+		agent::update::WORKAROUND,
 		copy,
 		github::{IssueLookup, RemoteIssue},
 		issue_sync::{attach_row, lock_issue, state_events}
@@ -37,8 +38,11 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 // A ticket counts as settled when staff resolved it as fixed or as something
 // that isn't our bug, or when the agent put it down to the player's own setup.
 // The player pressing Solved also records `fixed`, often for a workaround, so
-// that alone doesn't count. The day gives the player time to disagree, and the
-// week keeps a GitHub outage from closing issues long after the fact.
+// that alone doesn't count, and neither does a ticket tagged as one. The
+// resolution says nothing about a single bug when the ticket is about several.
+// The day gives the player time to disagree, and the week keeps a GitHub outage
+// from closing issues long after the fact. An issue that was reopened once is
+// left to people.
 const SETTLED_SQL: &str =
 	"SELECT i.id, bool_or(t.resolution = 'fixed') AS fixed FROM support_issues i JOIN \
 	 support_ticket_issues l ON l.issue_id = i.id JOIN support_tickets t ON t.id = \
@@ -48,12 +52,19 @@ const SETTLED_SQL: &str =
 	 o.ticket_id = t.id AND o.kind = 'status' AND o.data->>'to' NOT IN ('resolved', \
 	 'closed') AND o.id > e.id) ORDER BY e.id LIMIT 1) ended ON true WHERE i.state = \
 	 'open' AND i.agent_run_id IS NOT NULL AND i.filed_at IS NOT NULL AND i.number IS \
-	 NOT NULL AND i.gone_at IS NULL AND i.pr_url IS NULL AND ($1::uuid IS NULL OR i.id \
-	 = $1) GROUP BY i.id HAVING bool_and(COALESCE(t.status IN ('resolved', 'closed') \
-	 AND t.resolved_at <= now() - interval '1 day' AND (t.resolution IN ('user_error', \
-	 'player_setup') OR (ended.by_staff AND t.resolution IN ('fixed', \
-	 'third_party_mod', 'not_support', 'spam'))), false)) AND max(t.resolved_at) > \
-	 now() - interval '7 days' ORDER BY max(t.resolved_at)";
+	 NOT NULL AND i.gone_at IS NULL AND i.pr_url IS NULL AND NOT EXISTS (SELECT 1 FROM \
+	 github_issues g JOIN github_issue_prs p ON p.issue_id = g.id WHERE \
+	 g.support_issue_id = i.id) AND ($1::uuid IS NULL OR i.id = $1) GROUP BY i.id \
+	 HAVING bool_and(COALESCE(t.status IN ('resolved', 'closed') AND t.resolved_at <= \
+	 now() - interval '1 day' AND (t.resolution IN ('user_error', 'player_setup') OR \
+	 (ended.by_staff AND t.resolution IN ('fixed', 'third_party_mod', 'not_support', \
+	 'spam'))) AND NOT $2 = ANY(t.tags) AND NOT EXISTS (SELECT 1 FROM \
+	 support_ticket_issues x WHERE x.ticket_id = t.id AND x.issue_id <> i.id) AND NOT \
+	 EXISTS (SELECT 1 FROM support_tracked_issues k WHERE k.ticket_id = t.id AND \
+	 k.issue_id IS DISTINCT FROM i.id) AND NOT EXISTS (SELECT 1 FROM support_events r \
+	 WHERE r.ticket_id = t.id AND r.kind = 'issue' AND r.data->>'action' = 'state' AND \
+	 r.data->>'issue_id' = i.id::text AND r.data->>'to' = 'open'), false)) AND \
+	 max(t.resolved_at) > now() - interval '7 days' ORDER BY max(t.resolved_at)";
 
 struct Settled {
 	issue_id: Uuid,
@@ -93,7 +104,7 @@ async fn settled(
 	db.query_all(Statement::from_sql_and_values(
 		DbBackend::Postgres,
 		SETTLED_SQL,
-		[Value::from(only)]
+		[Value::from(only), WORKAROUND.into()]
 	))
 	.await?
 	.iter()
@@ -106,11 +117,13 @@ async fn settled(
 	.collect()
 }
 
-/// Whether only the bot has touched the issue on GitHub, which leaves at most
-/// its own comment with the ticket count.
+/// Whether nobody but the bot has commented on, reacted to, planned or taken the
+/// issue on GitHub. The bot leaves at most its comment with the ticket count.
 fn untouched(remote: &RemoteIssue, row: &support_issues::Model) -> bool {
 	remote.state == "open"
 		&& remote.assignees.is_empty()
+		&& remote.milestone.is_none()
+		&& remote.reactions.total_count == 0
 		&& remote.comments <= u64::from(row.count_comment_id.is_some())
 }
 
@@ -127,12 +140,18 @@ pub(super) async fn sweep(state: &ApiState) -> SupportResult<()> {
 	Ok(())
 }
 
+struct Recorded {
+	row: support_issues::Model,
+	tickets: Vec<support_tickets::Model>,
+	found: Settled
+}
+
 /// Records the close before GitHub hears about it, so the webhook it causes
 /// changes nothing and no player is told about it.
 async fn record(
 	db: &DatabaseConnection,
 	id: Uuid
-) -> SupportResult<Option<(support_issues::Model, Settled)>> {
+) -> SupportResult<Option<Recorded>> {
 	let txn = db.begin().await?;
 	let Some((row, tickets)) = lock_issue(&txn, id).await? else {
 		return Ok(None);
@@ -140,14 +159,12 @@ async fn record(
 	let Some(found) = settled(&txn, Some(id)).await?.pop() else {
 		return Ok(None);
 	};
-	let previous = row.state;
 	let mut active: support_issues::ActiveModel = row.into();
 	active.state = Set(found.state());
 	active.closed_at = Set(Some(Utc::now().fixed_offset()));
 	let row = active.update(&txn).await?;
-	state_events(&txn, &row, &tickets, previous).await?;
 	txn.commit().await?;
-	Ok(Some((row, found)))
+	Ok(Some(Recorded { row, tickets, found }))
 }
 
 async fn undo(
@@ -191,7 +208,7 @@ async fn close(state: &ApiState, id: Uuid) -> SupportResult<()> {
 		}
 		Err(_) => return Ok(())
 	}
-	let Some((row, found)) = record(db, id).await? else {
+	let Some(Recorded { row, tickets, found }) = record(db, id).await? else {
 		return Ok(());
 	};
 	let closing = github.close_issue(&state.client, &row.repo, number, found.reason());
@@ -205,14 +222,18 @@ async fn close(state: &ApiState, id: Uuid) -> SupportResult<()> {
 			}
 			return Ok(());
 		}
-		Err(_) => return Ok(())
+		Err(_) => {
+			tracing::warn!(repo = row.repo, number, "GitHub took too long to close an issue");
+			return Ok(());
+		}
 	}
+	state_events(db, &row, &tickets, SupportIssueState::Open).await?;
+	attach_row(&row);
 	let comment =
 		github.create_issue_comment(&state.client, &row.repo, number, found.comment());
 	if let Ok(Err(error)) = tokio::time::timeout(TIMEOUT, comment).await {
 		tracing::warn!(%error, repo = row.repo, number, "couldn't say why an issue was closed");
 	}
-	attach_row(&row);
 	Ok(())
 }
 
@@ -288,7 +309,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn an_open_ticket_a_pull_request_or_another_author_keeps_the_issue() {
+	async fn anything_unsettled_or_somebody_elses_keeps_the_issue() {
 		let Some(scratch) = Scratch::open().await else {
 			return;
 		};
@@ -304,6 +325,29 @@ mod tests {
 		assert_eq!(closes(&scratch, issue).await, None);
 		resolved(&scratch, other, "user_error", "agent", "2 days").await;
 		assert_eq!(closes(&scratch, issue).await, Some(true));
+
+		for more in [
+			"UPDATE support_tickets SET tags = '{workaround}' WHERE id = '$t'",
+			"INSERT INTO support_tracked_issues (ticket_id, key, issue_id) VALUES ('$t', \
+			 'crash', '$i'), ('$t', 'settings', NULL)",
+			"INSERT INTO support_events (ticket_id, kind, data) VALUES ('$t', 'issue', \
+			 '{\"action\": \"state\", \"issue_id\": \"$i\", \"to\": \"open\"}')"
+		] {
+			let (ticket, issue) = filed(&scratch).await;
+			resolved(&scratch, ticket, "fixed", "staff", "2 days").await;
+			assert_eq!(closes(&scratch, issue).await, Some(true));
+			let sql = more
+				.replace("$t", &ticket.to_string())
+				.replace("$i", &issue.to_string());
+			scratch.run(sql).await;
+			assert_eq!(closes(&scratch, issue).await, None, "{more}");
+		}
+
+		let (ticket, issue) = filed(&scratch).await;
+		resolved(&scratch, ticket, "user_error", "agent", "2 days").await;
+		let loaded = scratch.load(ticket).await;
+		scratch.issue(&loaded, "open").await;
+		assert_eq!(closes(&scratch, issue).await, None);
 
 		for change in [
 			"pr_url = 'https://github.com/a/b/pull/1'",
@@ -328,7 +372,7 @@ mod tests {
 		let db = &scratch.db;
 		let (ticket, issue) = filed(&scratch).await;
 		resolved(&scratch, ticket, "fixed", "staff", "2 days").await;
-		let (row, _) = record(db, issue)
+		let Recorded { row, .. } = record(db, issue)
 			.await
 			.expect("test step")
 			.expect("it is settled");
@@ -374,5 +418,11 @@ mod tests {
 		assert!(untouched(&remote(1, json!([])), &row));
 		assert!(!untouched(&remote(2, json!([])), &row));
 		assert!(!untouched(&remote(1, json!([{ "login": "dev" }])), &row));
+		let mut planned = remote(1, json!([]));
+		planned.milestone = Some(json!({ "number": 1 }));
+		assert!(!untouched(&planned, &row));
+		let mut liked = remote(1, json!([]));
+		liked.reactions.total_count = 1;
+		assert!(!untouched(&liked, &row));
 	}
 }
