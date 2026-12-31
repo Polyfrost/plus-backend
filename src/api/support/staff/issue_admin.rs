@@ -1248,7 +1248,9 @@ fn needs_no_issue(ticket: &support_tickets::Model) -> bool {
 		&& matches!(
 			ticket.resolution,
 			Some(
-				SupportResolution::UserError
+				SupportResolution::Fixed
+					| SupportResolution::KnownIssue
+					| SupportResolution::UserError
 					| SupportResolution::ThirdPartyMod
 					| SupportResolution::PlayerSetup
 					| SupportResolution::Unsupported
