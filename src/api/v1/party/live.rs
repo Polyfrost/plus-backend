@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
 	join::SharedJoinRequests,
-	models::{LocationKind, MemberState, VoiceProviderId},
+	models::{LocationKind, MemberLocation, MemberState, VoiceProviderId},
 	play::ActivePlays,
 };
 use crate::api::state::{ConnectionId, PlayerLocks};
@@ -18,6 +18,7 @@ use crate::api::state::{ConnectionId, PlayerLocks};
 pub(in crate::api) struct PartyRuntime {
 	inner: Arc<RwLock<Inner>>,
 	mutations: PlayerLocks,
+	fanouts: PlayerLocks,
 	booted_at: Instant,
 	pub(super) plays: ActivePlays,
 	pub(super) joins: SharedJoinRequests,
@@ -26,6 +27,7 @@ pub(in crate::api) struct PartyRuntime {
 #[derive(Debug, Default)]
 struct Inner {
 	states: HashMap<Uuid, MemberState>,
+	moved: HashSet<Uuid>,
 	forwarded_at: HashMap<Uuid, Instant>,
 	flush_pending: HashSet<Uuid>,
 	last_seen: HashMap<Uuid, Instant>,
@@ -79,6 +81,7 @@ pub(super) struct LiveParty {
 	pub(super) roster: Vec<Uuid>,
 	pub(super) leader: Option<Uuid>,
 	pub(super) members: LiveMembers,
+	pub(super) moved: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +107,7 @@ impl PartyRuntime {
 		Self {
 			inner: Arc::default(),
 			mutations: PlayerLocks::default(),
+			fanouts: PlayerLocks::default(),
 			booted_at: Instant::now(),
 			plays: ActivePlays::default(),
 			joins: SharedJoinRequests::default(),
@@ -119,16 +123,27 @@ impl PartyRuntime {
 		guards
 	}
 
+	pub(super) async fn fanout_lock(&self, party: Uuid) -> OwnedMutexGuard<()> {
+		self.fanouts.lock(party).await
+	}
+
 	pub(super) async fn live_members(&self, players: &[Uuid]) -> LiveMembers {
 		self.inner.read().await.live_members(players)
 	}
 
-	pub(super) async fn live_party(&self, party: Uuid) -> Option<LiveParty> {
-		let inner = self.inner.read().await;
+	/// Takes the move of `player`, so whoever calls this has to send it.
+	pub(super) async fn live_party(
+		&self,
+		party: Uuid,
+		player: Uuid,
+	) -> Option<LiveParty> {
+		let mut inner = self.inner.write().await;
 		let roster = inner.rosters.get(&party)?.clone();
 		Some(LiveParty {
 			leader: inner.leaders.get(&party).copied(),
 			members: inner.live_members(&roster),
+			moved: inner.party_of.get(&player) == Some(&party)
+				&& inner.moved.remove(&player),
 			roster,
 		})
 	}
@@ -193,6 +208,14 @@ impl PartyRuntime {
 		} else if !inner.voice_joined.contains_key(&player) {
 			inner.mark_voice_joined(player);
 		}
+		if inner
+			.states
+			.get(&player)
+			.and_then(|old| old.location.server_key())
+			!= state.location.server_key()
+		{
+			inner.moved.insert(player);
+		}
 		if inner.states.get(&player) != Some(&state) {
 			inner.states.insert(player, state);
 			inner.unsent.insert(player);
@@ -207,6 +230,16 @@ impl PartyRuntime {
 		let mut inner = self.inner.write().await;
 		if inner.states.contains_key(&player) {
 			inner.unsent.insert(player);
+		}
+	}
+
+	pub(super) async fn forget_location(&self, player: Uuid) {
+		if let Some(state) = self.inner.write().await.states.get_mut(&player) {
+			state.location = MemberLocation {
+				kind: LocationKind::Menu,
+				key: None,
+				display: None,
+			};
 		}
 	}
 
@@ -232,6 +265,7 @@ impl PartyRuntime {
 	pub(super) async fn went_offline(&self, player: Uuid, in_party: bool) {
 		let mut inner = self.inner.write().await;
 		inner.states.remove(&player);
+		inner.moved.remove(&player);
 		inner.unsent.remove(&player);
 		inner.partyless.remove(&player);
 		inner.forwarded_at.remove(&player);
@@ -396,7 +430,7 @@ mod tests {
 	use tokio::{task::yield_now, time::timeout};
 
 	use super::*;
-	use crate::api::v1::party::models::{MemberLocation, MemberVoice};
+	use crate::api::v1::party::models::MemberVoice;
 
 	#[tokio::test]
 	async fn schedule_forward_coalesces_within_the_interval() {
@@ -624,6 +658,131 @@ mod tests {
 				.pick_changed(party, &pick(VoiceProviderId::EosP2p))
 				.await
 		);
+	}
+
+	fn at(kind: LocationKind, key: Option<&str>) -> MemberState {
+		MemberState {
+			location: MemberLocation {
+				kind,
+				key: key.map(str::to_string),
+				display: None,
+			},
+			voice: MemberVoice::default(),
+			svc_connected: false,
+			scene: None,
+		}
+	}
+
+	async fn moved(runtime: &PartyRuntime, party: Uuid, player: Uuid) -> bool {
+		runtime
+			.live_party(party, player)
+			.await
+			.expect("roster is synced")
+			.moved
+	}
+
+	#[tokio::test]
+	async fn only_a_server_key_change_counts_as_a_move() {
+		let runtime = PartyRuntime::new();
+		let (party, player) = (Uuid::new_v4(), Uuid::new_v4());
+		runtime.sync_roster(party, player, vec![player]).await;
+
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Menu, None))
+			.await;
+		assert!(!moved(&runtime, party, player).await);
+
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("a")))
+			.await;
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("a")))
+			.await;
+		assert!(moved(&runtime, party, player).await);
+		assert!(!moved(&runtime, party, player).await);
+
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("a")))
+			.await;
+		assert!(!moved(&runtime, party, player).await);
+
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("b")))
+			.await;
+		assert!(moved(&runtime, party, player).await);
+
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Menu, None))
+			.await;
+		assert!(moved(&runtime, party, player).await);
+	}
+
+	#[tokio::test]
+	async fn a_live_party_only_consumes_the_move_it_shows() {
+		let runtime = PartyRuntime::new();
+		let (party, player, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		runtime
+			.sync_roster(party, player, vec![player, other])
+			.await;
+		runtime
+			.set_state(other, Uuid::nil(), at(LocationKind::Server, Some("b")))
+			.await;
+
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("a")))
+			.await;
+		let live = runtime.live_party(party, player).await.unwrap();
+		assert_eq!(live.roster, [player, other]);
+		assert!(live.moved);
+		assert_eq!(
+			live.members.states[&player].location.server_key(),
+			Some("a")
+		);
+
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("b")))
+			.await;
+		let live = runtime.live_party(party, player).await.unwrap();
+		assert!(live.moved);
+		assert_eq!(
+			live.members.states[&player].location.server_key(),
+			Some("b")
+		);
+		assert_eq!(live.members.states[&other].location.server_key(), Some("b"));
+
+		assert!(!runtime.live_party(party, player).await.unwrap().moved);
+		assert!(runtime.live_party(Uuid::new_v4(), player).await.is_none());
+	}
+
+	#[tokio::test]
+	async fn a_flush_for_the_old_party_leaves_the_move_for_the_new_one() {
+		let runtime = PartyRuntime::new();
+		let (old, new, player) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		runtime.sync_roster(old, player, vec![player]).await;
+		runtime.sync_roster(new, player, vec![player]).await;
+		runtime
+			.set_state(player, Uuid::nil(), at(LocationKind::Server, Some("a")))
+			.await;
+
+		assert!(!moved(&runtime, old, player).await);
+		assert!(moved(&runtime, new, player).await);
+	}
+
+	#[tokio::test]
+	async fn a_forgotten_location_is_a_move_once_reported_again() {
+		let runtime = PartyRuntime::new();
+		let (party, player) = (Uuid::new_v4(), Uuid::new_v4());
+		runtime.sync_roster(party, player, vec![player]).await;
+		let state = at(LocationKind::Server, Some("a"));
+		runtime.set_state(player, Uuid::nil(), state.clone()).await;
+		assert!(moved(&runtime, party, player).await);
+
+		runtime.forget_location(player).await;
+		let live = runtime.live_party(party, player).await.unwrap();
+		assert_eq!(live.members.states[&player].location.server_key(), None);
+
+		assert!(runtime.set_state(player, Uuid::nil(), state).await.unsent);
+		assert!(moved(&runtime, party, player).await);
 	}
 
 	#[tokio::test]

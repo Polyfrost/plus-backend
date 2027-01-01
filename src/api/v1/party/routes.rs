@@ -169,9 +169,12 @@ async fn get(
 	AuthenticatedPlayer(player): AuthenticatedPlayer,
 ) -> Result<Response, PartyError> {
 	match current_party(&state, player.id).await? {
-		Some((party, _)) => {
-			Ok(Json(party_view_in_sync(&state, &party).await?).into_response())
-		}
+		Some((party, _)) => Ok(Json(
+			party_view_in_sync(&state, &party)
+				.await?
+				.seen_by(player.minecraft_uuid),
+		)
+		.into_response()),
 		None => Ok(StatusCode::NO_CONTENT.into_response()),
 	}
 }
@@ -200,7 +203,10 @@ async fn create(
 	let view = broadcast(&state, party.id)
 		.await?
 		.ok_or(PartyError::NotInParty)?;
-	Ok((StatusCode::CREATED, Json(view)))
+	Ok((
+		StatusCode::CREATED,
+		Json(view.seen_by(player.minecraft_uuid)),
+	))
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -228,7 +234,7 @@ async fn settings(
 	}
 
 	let view = broadcast(&state, id).await?.ok_or(PartyError::NotInParty)?;
-	Ok(Json(view))
+	Ok(Json(view.seen_by(player.minecraft_uuid)))
 }
 
 #[tracing::instrument(level = "debug", skip(state))]
@@ -282,7 +288,7 @@ async fn transfer(
 	let view = broadcast(&state, party.id)
 		.await?
 		.ok_or(PartyError::NotInParty)?;
-	Ok(Json(view))
+	Ok(Json(view.seen_by(player.minecraft_uuid)))
 }
 
 #[tracing::instrument(level = "debug", skip(state))]

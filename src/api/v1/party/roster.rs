@@ -411,11 +411,13 @@ pub(super) async fn broadcast(
 		return Ok(None);
 	};
 
+	let _fanout = state.party.fanout_lock(party.id).await;
 	let (view, pick) = party_view_and_pick(state, &party, members).await?;
 	state.party.record_pick(party.id, pick).await;
 	for member in &view.members {
+		let seen = view.clone().seen_by(member.player);
 		send_to_owner(state, member.player, || ClientBoundPacket::PartyUpdated {
-			party: view.clone(),
+			party: seen.clone(),
 		})
 		.await;
 	}
@@ -499,6 +501,7 @@ async fn commit_join(
 	// Stays marked if the commit fails or the request is dropped during it, as
 	// the player may still have become a member.
 	state.party.start_join(player).await;
+	state.party.forget_location(player).await;
 	txn.commit().await?;
 	state.party.finish_join(player).await;
 	Ok(())
@@ -936,7 +939,20 @@ async fn schedule_flush(state: &ApiState, party: Uuid, player: Uuid) {
 	}
 }
 
+fn hidden_states_for(
+	viewer: Uuid,
+	states: &HashMap<Uuid, MemberState>,
+) -> Vec<(Uuid, MemberState)> {
+	let own = states.get(&viewer);
+	states
+		.iter()
+		.filter(|(member, state)| **member != viewer && state.location.hides_server())
+		.map(|(member, state)| (*member, state.seen_by(own)))
+		.collect()
+}
+
 async fn flush_state(state: &ApiState, party: Uuid, player: Uuid) {
+	let fanout = state.party.fanout_lock(party).await;
 	let Some(LiveParty {
 		roster,
 		leader,
@@ -944,29 +960,44 @@ async fn flush_state(state: &ApiState, party: Uuid, player: Uuid) {
 			mut states,
 			voice_order,
 		},
-	}) = state.party.live_party(party).await
+		moved,
+	}) = state.party.live_party(party, player).await
 	else {
 		return;
 	};
 
 	let pick = pick_provider(state, leader, &voice_order, &states);
 	reject_blocked_voice(state, &pick, &mut states).await;
+	if moved {
+		for (other, seen) in hidden_states_for(player, &states) {
+			send_to_owner(state, player, || {
+				ClientBoundPacket::PartyMemberStateChanged {
+					party_id: party,
+					player: other,
+					state: seen.clone(),
+				}
+			})
+			.await;
+		}
+	}
 	if state.party.pick_changed(party, &pick).await {
+		drop(fanout);
 		if !broadcast_or_log(state, party).await {
 			state.party.mark_unsent(player).await;
 		}
 		return;
 	}
-	let Some(member_state) = states.remove(&player) else {
+	let Some(member_state) = states.get(&player) else {
 		return;
 	};
 
 	for other in roster.into_iter().filter(|other| *other != player) {
+		let seen = member_state.seen_by(states.get(&other));
 		send_to_owner(state, other, || {
 			ClientBoundPacket::PartyMemberStateChanged {
 				party_id: party,
 				player,
-				state: member_state.clone(),
+				state: seen.clone(),
 			}
 		})
 		.await;
@@ -981,6 +1012,41 @@ mod tests {
 	};
 
 	use super::*;
+	use crate::api::v1::party::models::{LocationKind, MemberLocation, MemberVoice};
+
+	fn on_server(key: &str, display: Option<&str>) -> MemberState {
+		MemberState {
+			location: MemberLocation {
+				kind: LocationKind::Server,
+				key: Some(key.to_string()),
+				display: display.map(str::to_string),
+			},
+			voice: MemberVoice::default(),
+			svc_connected: false,
+			scene: None,
+		}
+	}
+
+	#[test]
+	fn a_move_only_refreshes_members_who_hide_their_server() {
+		let [mover, sharing, here, elsewhere] = std::array::from_fn(|_| Uuid::new_v4());
+		let mut states = HashMap::from([
+			(mover, on_server("a", None)),
+			(sharing, on_server("a", Some("a.example.com"))),
+		]);
+		assert!(hidden_states_for(mover, &states).is_empty());
+
+		states.insert(here, on_server("a", None));
+		states.insert(elsewhere, on_server("b", None));
+		let seen = hidden_states_for(mover, &states)
+			.into_iter()
+			.map(|(member, state)| (member, state.location.key))
+			.collect::<HashMap<_, _>>();
+		assert_eq!(
+			seen,
+			HashMap::from([(here, Some("a".to_string())), (elsewhere, None)])
+		);
+	}
 
 	#[test]
 	fn new_members_start_unmuted() {

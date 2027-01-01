@@ -535,7 +535,7 @@ async fn accept(
 	transition(&state, &others, PartyInviteStatus::Expired).await?;
 
 	match broadcast(&state, party.id).await? {
-		Some(view) => Ok(Json(view)),
+		Some(view) => Ok(Json(view.seen_by(player.minecraft_uuid))),
 		None => Err(PartyError::InviteNotFound),
 	}
 }
