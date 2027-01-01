@@ -58,7 +58,6 @@ use crate::{
 			copy,
 			events,
 			messages,
-			settings::AgentScreening,
 			staff::views::open_json
 		}
 	},
@@ -123,6 +122,11 @@ const CLEARED_PHRASES_SQL: &str =
 	 CROSS JOIN LATERAL jsonb_array_elements_text(f.data->'phrases') AS p(phrase) WHERE \
 	 c.ticket_id = $1 AND c.kind = 'screen' AND c.data->>'action' = 'cleared' AND \
 	 c.data->>'source' IN ('log_slice', 'digest') AND c.data->>'attachment_id' = $2";
+
+const ADD_PHRASES_SQL: &str =
+	"UPDATE support_events SET data = jsonb_set(data, '{phrases}', (SELECT \
+	 jsonb_agg(DISTINCT p.phrase) FROM jsonb_array_elements(COALESCE(data->'phrases', \
+	 '[]') || $2) AS p(phrase))) WHERE id = $1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::api) struct Item {
@@ -303,6 +307,20 @@ async fn local_hit(
 			.collect();
 		(found, phrases)
 	}))
+}
+
+async fn add_phrases(
+	db: &impl ConnectionTrait,
+	event_id: i64,
+	phrases: &[String]
+) -> Result<(), DbErr> {
+	db.execute(Statement::from_sql_and_values(
+		DbBackend::Postgres,
+		ADD_PHRASES_SQL,
+		[event_id.into(), json!(phrases).into()]
+	))
+	.await?;
+	Ok(())
 }
 
 fn hash(text: &str) -> String { sha256_hex(text.as_bytes()) }
@@ -714,7 +732,14 @@ async fn record_flags(
 			.filter(|row| row.cleared_at.is_none())
 			.and_then(|row| row.flagged_at);
 		let event_id = match (&row, before) {
-			(Some(row), Some(_)) => row.event_id,
+			(Some(row), Some(_)) => {
+				if let Some(event_id) = row.event_id
+					&& !flag.phrases.is_empty()
+				{
+					add_phrases(&txn, event_id, &flag.phrases).await?;
+				}
+				row.event_id
+			}
 			_ => {
 				let mut data = json!({
 					"action": FLAGGED,
@@ -920,7 +945,7 @@ mod tests {
 	use serde_json::json;
 	use uuid::Uuid;
 
-	use super::{Item, Mode, Probe, SCREEN_EVENT, events, local_hit};
+	use super::{Item, Mode, Probe, SCREEN_EVENT, add_phrases, events, local_hit};
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]
@@ -983,6 +1008,17 @@ mod tests {
 			)
 			.await,
 			Some(vec!["developer mode".to_owned()])
+		);
+		add_phrases(
+			&db,
+			flagged,
+			&list.clone().map(|entry| entry.to_lowercase())
+		)
+		.await
+		.expect("test step");
+		assert_eq!(
+			phrases(Item::log_slice(log), "[CHAT] developer mode", Mode::Log).await,
+			None
 		);
 		assert!(
 			phrases(Item::log_slice(Uuid::new_v4()), later, Mode::Log)
