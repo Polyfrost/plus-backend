@@ -376,10 +376,11 @@ pub(super) async fn can_own(
 }
 
 pub(super) async fn sweep(state: &ApiState) -> SupportResult<bool> {
+	let back = away::sweep(state).await;
 	let timeouts = sweep_timeouts(state).await;
 	let assigned = remind_assigned(state).await;
 	let lost = sweep_lost_owners(state).await;
-	timeouts.and(assigned).and(lost).map(|()| false)
+	back.and(timeouts).and(assigned).and(lost).map(|()| false)
 }
 
 async fn sweep_timeouts(state: &ApiState) -> SupportResult<()> {
