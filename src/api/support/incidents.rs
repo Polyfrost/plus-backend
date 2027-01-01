@@ -578,10 +578,10 @@ pub(in crate::api) async fn ends_greeting(
 	Ok(earlier > 0)
 }
 
-/// A category alone says nothing about the problem, so it can offer a banner
-/// but never join a ticket to an incident.
-fn joins(matcher: &Matcher, facts: &Facts<'_>) -> bool {
-	!matcher.category_only() && matcher.matches(facts)
+/// Until the player says what's wrong, a category alone can offer a banner but
+/// not join the ticket to an incident.
+fn joins(matcher: &Matcher, facts: &Facts<'_>, described: bool) -> bool {
+	(described || !matcher.category_only()) && matcher.matches(facts)
 }
 
 async fn matching(
@@ -612,8 +612,7 @@ async fn matching(
 	let agent = &state.settings.get().support_agent;
 	let text = first_words(&state.database, cipher, agent, ticket.id)
 		.await?
-		.map(|(_, text)| text)
-		.unwrap_or_default();
+		.map(|(_, text)| text);
 	let summary = open_json(cipher, ticket.log_summary.clone())?;
 	let mods = Mods::from_summary(summary.as_ref());
 	let mut logs = arrived;
@@ -627,12 +626,12 @@ async fn matching(
 		let empty = Vec::new();
 		let facts = Facts {
 			category: ticket.category.as_deref(),
-			text: &text,
+			text: text.as_deref().unwrap_or_default(),
 			first_message: true,
 			logs: logs.as_ref().unwrap_or(&empty),
 			mods: &mods
 		};
-		if joins(&matcher, &facts) {
+		if joins(&matcher, &facts, text.is_some()) {
 			return Ok(Some(incident.clone()));
 		}
 	}
@@ -1354,8 +1353,8 @@ mod tests {
 	};
 
 	#[test]
-	fn a_category_alone_never_joins_an_incident() {
-		let joined = |keywords: &[&str], text: &str| {
+	fn a_category_alone_joins_once_the_problem_is_described() {
+		let joined = |keywords: &[&str], text: Option<&str>| {
 			let matcher = Matcher::compile(
 				&RuleMatch {
 					categories: vec!["bug".to_owned()],
@@ -1365,17 +1364,23 @@ mod tests {
 				None
 			)
 			.expect("test step");
-			joins(&matcher, &Facts {
-				category: Some("bug"),
-				text,
-				first_message: true,
-				logs: &[],
-				mods: &Mods::default()
-			})
+			joins(
+				&matcher,
+				&Facts {
+					category: Some("bug"),
+					text: text.unwrap_or_default(),
+					first_message: true,
+					logs: &[],
+					mods: &Mods::default()
+				},
+				text.is_some()
+			)
 		};
-		assert!(!joined(&[], "cosmetics are gone"));
-		assert!(!joined(&["cosmetics"], ""));
-		assert!(joined(&["cosmetics"], "my cosmetics are gone"));
+		assert!(!joined(&[], None));
+		assert!(joined(&[], Some("my cosmetics are gone")));
+		assert!(!joined(&["cosmetics"], None));
+		assert!(!joined(&["cosmetics"], Some("it crashes")));
+		assert!(joined(&["cosmetics"], Some("my cosmetics are gone")));
 	}
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.

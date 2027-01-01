@@ -385,9 +385,9 @@ pub(super) fn create_doc(op: TransformOperation) -> TransformOperation {
 		.summary("Create an incident")
 		.description(
 			"`match` has the rule shape (`categories`, `keywords`, `log_signatures`, \
-			 `log_mods`); new tickets that match it join on their own, but never on a \
-			 category alone. An empty `match` means tickets only join by hand. \
-			 `public_message` defaults to the standard known-issue reply and goes to \
+			 `log_mods`); new tickets that match it join on their own, on a category \
+			 alone only once the player describes the problem. An empty `match` means \
+			 tickets only join by hand. `public_message` defaults to the standard known-issue reply and goes to \
 			 every ticket that joins. `show_banner` defaults to true; `outage` forces \
 			 it on. `ticket_ids` joins those tickets at once (\"This is a known issue\" \
 			 from a ticket). If you can't manage one of them, nothing is saved. \
