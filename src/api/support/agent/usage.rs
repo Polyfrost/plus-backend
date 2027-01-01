@@ -29,7 +29,7 @@ use crate::api::{
 			AgentCaller,
 			TurnPath,
 			pacing::{self, Pick},
-			turns::{Stop, after_stop, apply_stop, hold_filing}
+			turns::{Stop, after_stop, apply_stop, hold_any}
 		},
 		alerts,
 		contacts
@@ -154,8 +154,9 @@ pub(super) fn key_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Marks the key's organization empty until its next grant (the overflow \
 			 organization for 24 hours) and answers the next key to use for this turn. \
-			 With no key left the ticket goes to a person and the route answers `503 \
-			 agent_paused`. `409 turn_stale` when the turn no longer holds the ticket."
+			 With no key left the ticket goes to a person, unless the turn only answers \
+			 a whisper, and the route answers `503 agent_paused`. `409 turn_stale` when \
+			 the turn no longer holds the ticket."
 		)
 		.tag("support-agent")
 }
@@ -173,7 +174,7 @@ pub(super) async fn key_empty(
 		.ok_or_else(|| SupportError::invalid("Unknown key_ref"))?;
 	let now = Utc::now();
 	let txn = state.database.begin().await?;
-	let held = hold_filing(&txn, &settings, path.id, path.turn_id).await?;
+	let held = hold_any(&txn, &settings, path.id, path.turn_id).await?;
 	let until = pacing::mark_empty(&txn, key, now).await?;
 	match pacing::pick(&txn, agent, Some(&held.ticket), now).await? {
 		Pick::Key {
@@ -191,6 +192,14 @@ pub(super) async fn key_empty(
 			)
 			.await?;
 			Ok(Json(NextKey { key_ref }))
+		}
+		// The whisper waits for credit. The ticket isn't the agent's to hand off.
+		Pick::Exhausted | Pick::Unconfigured if held.turn.whisper => {
+			txn.commit().await?;
+			if let Err(error) = pacing::refresh(&state).await {
+				tracing::warn!(%error, "couldn't refresh the agent's pacing");
+			}
+			Err(SupportError::AgentPaused)
 		}
 		Pick::Exhausted | Pick::Unconfigured => {
 			let contact = contacts::by_id(&txn, held.ticket.contact_id)

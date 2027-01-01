@@ -53,9 +53,9 @@ const MISSED_AFTER: TimeDelta = TimeDelta::hours(1);
 const NO_ISSUE: &str = "NOT EXISTS (SELECT 1 FROM support_ticket_issues l JOIN \
                         support_issues i ON i.id = l.issue_id WHERE l.ticket_id = \
                         support_tickets.id AND i.gone_at IS NULL)";
-const NO_LIVE_TURN: &str = "NOT EXISTS (SELECT 1 FROM support_agent_turns a WHERE \
-                            a.ticket_id = support_tickets.id AND a.ended_at IS NULL AND \
-                            a.started_at > $1)";
+pub(super) const NO_LIVE_TURN: &str = "NOT EXISTS (SELECT 1 FROM support_agent_turns a \
+                                       WHERE a.ticket_id = support_tickets.id AND \
+                                       a.ended_at IS NULL AND a.started_at > $1)";
 const WAITED: &str = "GREATEST(support_tickets.filing_since, (SELECT MAX(a.ended_at) \
                       FROM support_agent_turns a WHERE a.ticket_id = \
                       support_tickets.id)) < $1";
@@ -63,11 +63,11 @@ const HANDED_BEFORE: &str = "(SELECT h.created_at FROM support_events h WHERE \
                              h.ticket_id = support_tickets.id AND h.kind = 'handoff' \
                              AND h.data->>'filing' = 'true' ORDER BY h.id DESC LIMIT 1) \
                              < $1";
-const DRAFTED: &str = "EXISTS (SELECT 1 FROM support_ticket_issues l JOIN \
-                       support_issues i ON i.id = l.issue_id JOIN support_agent_turns a \
-                       ON a.ticket_id = l.ticket_id WHERE l.ticket_id = \
-                       support_tickets.id AND i.id = $1 AND a.filing AND i.created_at \
-                       BETWEEN a.started_at AND COALESCE(a.ended_at, now()))";
+const DRAFTED: &str =
+	"EXISTS (SELECT 1 FROM support_ticket_issues l JOIN support_issues i ON i.id = \
+	 l.issue_id JOIN support_agent_turns a ON a.ticket_id = l.ticket_id WHERE \
+	 l.ticket_id = support_tickets.id AND i.id = $1 AND a.filing AND NOT a.whisper AND \
+	 i.created_at BETWEEN a.started_at AND COALESCE(a.ended_at, now()))";
 const NEVER_ALERTED: &str = "NOT EXISTS (SELECT 1 FROM support_alerts n WHERE n.kind = \
                              $1 AND n.data->>'ticket_id' = support_tickets.id::text)";
 
@@ -171,6 +171,7 @@ pub(super) async fn turn_ended(
 		let turns = SupportAgentTurns::find()
 			.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
 			.filter(support_agent_turns::Column::Filing.eq(true))
+			.filter(support_agent_turns::Column::Whisper.eq(false))
 			.filter(support_agent_turns::Column::StartedAt.gte(since))
 			.count(db)
 			.await?;
@@ -181,8 +182,8 @@ pub(super) async fn turn_ended(
 	cancel(db, ticket).await
 }
 
-/// Counted apart from the agent's other turns, so filing never uses up the
-/// hourly cap of a ticket whose player is waiting.
+/// Counted apart from the agent's other turns, so filing and answering whispers
+/// never use up the hourly cap of a ticket whose player is waiting.
 pub(super) async fn turns_last_hour(
 	db: &impl ConnectionTrait,
 	now: DateTime<Utc>
@@ -197,7 +198,7 @@ pub(super) async fn turns_last_hour(
 		.await
 }
 
-fn lock_cutoff(agent: &SupportAgentSettings) -> DateTime<FixedOffset> {
+pub(super) fn lock_cutoff(agent: &SupportAgentSettings) -> DateTime<FixedOffset> {
 	let lock = i64::try_from(agent.turn_lock_secs)
 		.ok()
 		.and_then(TimeDelta::try_seconds)

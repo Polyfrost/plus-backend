@@ -77,6 +77,8 @@ const FLAGGED: &str = "flagged";
 pub(in crate::api) const REFUSED: &str = "refused";
 pub(in crate::api) const CLEARED: &str = "cleared";
 const PENDING: &str = "pending";
+/// Hidden from the agent, but not judged against the player yet.
+const WITHHELD: &str = "withheld";
 
 pub(in crate::api) const SCREEN_EVENT: &str = "screen";
 pub(in crate::api) const CUTOFF_EVENT: &str = "agent_cutoff";
@@ -95,15 +97,15 @@ const DUE_SQL: &str =
 	 'agent' OR t.solve_check IS NOT NULL OR t.info_gathering_since IS NOT NULL) AND \
 	 (EXISTS (SELECT 1 FROM support_messages m LEFT JOIN support_screenings s ON \
 	 s.source = 'message' AND s.item_id = m.id::text WHERE m.ticket_id = t.id AND \
-	 m.author_kind = 'contact' AND m.deleted_at IS NULL AND (s.id IS NULL OR (s.state = \
-	 'pending' AND s.updated_at < now() - make_interval(secs => LEAST(600, 30 * \
-	 s.attempts))))) OR EXISTS (SELECT 1 FROM support_screenings s WHERE s.state = \
-	 'pending' AND s.updated_at < now() - make_interval(secs => LEAST(600, 30 * \
-	 s.attempts)) AND ((s.source = 'display_name' AND s.item_id = t.contact_id::text) \
-	 OR (s.source = 'file_name' AND s.item_id IN (SELECT a.id::text FROM \
-	 support_attachments a JOIN support_messages m ON m.id = a.message_id WHERE \
-	 m.ticket_id = t.id AND m.author_kind = 'contact' AND m.deleted_at IS NULL))))) \
-	 LIMIT $1";
+	 m.author_kind = 'contact' AND m.deleted_at IS NULL AND (s.id IS NULL OR (s.state \
+	 IN ('pending', 'withheld') AND s.updated_at < now() - make_interval(secs => \
+	 LEAST(600, 30 * s.attempts))))) OR EXISTS (SELECT 1 FROM support_screenings s \
+	 WHERE s.state IN ('pending', 'withheld') AND s.updated_at < now() - \
+	 make_interval(secs => LEAST(600, 30 * s.attempts)) AND ((s.source = 'display_name' \
+	 AND s.item_id = t.contact_id::text) OR (s.source = 'file_name' AND s.item_id IN \
+	 (SELECT a.id::text FROM support_attachments a JOIN support_messages m ON m.id = \
+	 a.message_id WHERE m.ticket_id = t.id AND m.author_kind = 'contact' AND \
+	 m.deleted_at IS NULL))))) LIMIT $1";
 
 const UPSERT_SQL: &str =
 	"INSERT INTO support_screenings (source, item_id, contact_id, ticket_id, text_hash, \
@@ -374,11 +376,36 @@ impl Known {
 			return Seen::Unscreened;
 		}
 		match row.state.as_str() {
-			FLAGGED | REFUSED => Seen::Withheld,
+			FLAGGED | REFUSED | WITHHELD => Seen::Withheld,
 			CLEAN | CLEARED => Seen::Clean,
 			_ => Seen::Unscreened
 		}
 	}
+
+	/// Whether screening the text again would change nothing.
+	pub(in crate::api) fn settled(
+		&self,
+		item: &Item,
+		text: &str,
+		on_flag: OnFlag
+	) -> bool {
+		let withheld = self
+			.0
+			.get(&(item.source.to_owned(), item.key.clone()))
+			.is_some_and(|row| row.state == WITHHELD);
+		self.seen(item, text) != Seen::Unscreened
+			&& (on_flag == OnFlag::Withhold || !withheld)
+	}
+}
+
+/// What a flag does besides hiding the text from the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::api) enum OnFlag {
+	/// Counts against the player and hands the ticket to a person.
+	Act,
+	/// Nothing. The next ordinary screening judges the text again and acts on
+	/// it, so the player doesn't get away with it.
+	Withhold
 }
 
 pub(in crate::api) async fn probes_for(
@@ -517,7 +544,8 @@ pub(in crate::api) async fn screen(
 	state: &ApiState,
 	ticket: &support_tickets::Model,
 	probes: Vec<Probe>,
-	classify: bool
+	classify: bool,
+	on_flag: OnFlag
 ) -> SupportResult<Screened> {
 	let settings = state.settings.get();
 	let screening = &settings.support_agent.screening;
@@ -528,7 +556,7 @@ pub(in crate::api) async fn screen(
 	let mut flags = Vec::new();
 	let mut paused = !classify;
 	for probe in &probes {
-		if known.seen(&probe.item, &probe.text) != Seen::Unscreened {
+		if known.settled(&probe.item, &probe.text, on_flag) {
 			continue;
 		}
 		let text_hash = hash(&probe.text);
@@ -613,9 +641,71 @@ pub(in crate::api) async fn screen(
 	}
 	if !flags.is_empty() {
 		result.flagged = flags.len();
-		result.handed = record_flags(state, ticket.id, flags).await?;
+		match on_flag {
+			OnFlag::Act => result.handed = record_flags(state, ticket.id, flags).await?,
+			OnFlag::Withhold => withhold(db, ticket, &flags).await?
+		}
 	}
 	Ok(result)
+}
+
+async fn withhold(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	flags: &[Flag]
+) -> Result<(), DbErr> {
+	for flag in flags {
+		upsert(
+			db,
+			&flag.item,
+			ticket.contact_id,
+			Some(ticket.id),
+			&flag.hash,
+			WITHHELD
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+async fn first_message(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<Option<support_messages::Model>, DbErr> {
+	SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::Internal.eq(false))
+		.order_by_asc(support_messages::Column::Id)
+		.one(db)
+		.await
+}
+
+fn quotes(
+	cipher: &MessageCipher,
+	ticket: &support_tickets::Model,
+	first: &support_messages::Model
+) -> SupportResult<bool> {
+	Ok(ticket.subject != copy::NEW_TICKET_SUBJECT
+		&& ticket.subject == messages::subject_from(&cipher.decrypt(&first.content)?))
+}
+
+/// Withheld text leaves the ticket as it is, so its subject can still quote it.
+pub(in crate::api) async fn subject_withheld(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket: &support_tickets::Model
+) -> SupportResult<bool> {
+	let Some(first) = first_message(db, ticket).await? else {
+		return Ok(false);
+	};
+	let withheld = SupportScreenings::find()
+		.filter(support_screenings::Column::Source.eq(MESSAGE))
+		.filter(support_screenings::Column::ItemId.eq(first.id.to_string()))
+		.filter(support_screenings::Column::State.eq(WITHHELD))
+		.count(db)
+		.await?;
+	Ok(withheld > 0 && quotes(cipher, ticket, &first)?)
 }
 
 async fn hide_flagged_subject(
@@ -624,23 +714,13 @@ async fn hide_flagged_subject(
 	ticket: support_tickets::Model,
 	flags: &[Flag]
 ) -> SupportResult<support_tickets::Model> {
-	let Some(first) = SupportMessages::find()
-		.filter(support_messages::Column::TicketId.eq(ticket.id))
-		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
-		.filter(support_messages::Column::Internal.eq(false))
-		.order_by_asc(support_messages::Column::Id)
-		.one(db)
-		.await?
-	else {
+	let Some(first) = first_message(db, &ticket).await? else {
 		return Ok(ticket);
 	};
-	let flagged = flags.iter().any(|flag| {
-		flag.item.source == MESSAGE && flag.item.key == first.id.to_string()
-	});
-	if !flagged
-		|| ticket.subject == copy::NEW_TICKET_SUBJECT
-		|| ticket.subject != messages::subject_from(&cipher.decrypt(&first.content)?)
-	{
+	let flagged = flags
+		.iter()
+		.any(|flag| flag.item.source == MESSAGE && flag.item.key == first.id.to_string());
+	if !flagged || !quotes(cipher, &ticket, &first)? {
 		return Ok(ticket);
 	}
 	let mut active: support_tickets::ActiveModel = ticket.into();
@@ -884,7 +964,8 @@ async fn record_flags(
 
 pub(in crate::api) async fn catch_up(
 	state: &ApiState,
-	ticket_id: Uuid
+	ticket_id: Uuid,
+	on_flag: OnFlag
 ) -> SupportResult<Screened> {
 	let cipher = state.support_runtime.cipher()?;
 	let db = &state.database;
@@ -895,7 +976,7 @@ pub(in crate::api) async fn catch_up(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	let probes = probes_for(db, cipher, &ticket, &contact).await?;
-	screen(state, &ticket, probes, true).await
+	screen(state, &ticket, probes, true, on_flag).await
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -916,7 +997,7 @@ async fn sweep(state: &ApiState) -> SupportResult<()> {
 		if !seen.insert(row.id) {
 			continue;
 		}
-		if let Err(error) = catch_up(state, row.id).await {
+		if let Err(error) = catch_up(state, row.id, OnFlag::Act).await {
 			tracing::warn!(%error, ticket_id = %row.id, "couldn't screen a support ticket");
 		}
 		if pacing::step() >= 3 || pacing::exhausted() {
@@ -942,12 +1023,105 @@ pub(in crate::api) fn spawn_screening_worker(state: ApiState, wake: Arc<Notify>)
 
 #[cfg(test)]
 mod tests {
+	use entities::support_events;
 	use migrations::{Migrator, MigratorTrait};
-	use sea_orm::{ConnectionTrait, Database};
-	use serde_json::json;
-	use uuid::Uuid;
+	use sea_orm::Database;
 
-	use super::{Item, Mode, Probe, SCREEN_EVENT, add_phrases, events, local_hit};
+	use super::*;
+	use crate::api::support::agent::turns::tests::test_cipher;
+
+	async fn due(db: &impl ConnectionTrait, id: Uuid) -> bool {
+		Due::find_by_statement(Statement::from_sql_and_values(
+			DbBackend::Postgres,
+			DUE_SQL,
+			[i64::MAX.into()]
+		))
+		.all(db)
+		.await
+		.expect("test step")
+		.iter()
+		.any(|row| row.id == id)
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn withheld_text_costs_the_player_nothing_until_ordinary_screening() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let id = Uuid::new_v4();
+		let cipher = test_cipher();
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
+			 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
+			 assignment, subject) VALUES ('{id}', '{id}', 'discord', 'open', 'claimed', \
+			 'x'); INSERT INTO support_messages (ticket_id, channel, author_kind, \
+			 content) VALUES ('{id}', 'discord', 'contact', '{}')",
+			cipher.encrypt("x")
+		))
+		.await
+		.expect("test step");
+		let state = async || {
+			(
+				SupportTickets::find_by_id(id)
+					.one(&db)
+					.await
+					.expect("test step"),
+				contacts::by_id(&db, id).await.expect("test step"),
+				SupportEvents::find()
+					.filter(support_events::Column::TicketId.eq(id))
+					.count(&db)
+					.await
+					.expect("test step")
+			)
+		};
+		let before = state().await;
+		let ticket = before.0.clone().expect("test step");
+		let message = SupportMessages::find()
+			.filter(support_messages::Column::TicketId.eq(id))
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let item = Item::message(message.id);
+		let flag = Flag {
+			item: item.clone(),
+			hash: hash("x"),
+			layer: LOCAL,
+			layer_name: LOCAL_NAME,
+			reason: filter::JAILBREAK,
+			phrases: Vec::new(),
+			refused: false
+		};
+		let hidden = async |ticket: &support_tickets::Model| {
+			subject_withheld(&db, &cipher, ticket)
+				.await
+				.expect("test step")
+		};
+		assert!(!hidden(&ticket).await);
+		withhold(&db, &ticket, &[flag]).await.expect("test step");
+		assert!(hidden(&ticket).await);
+		let renamed = support_tickets::Model {
+			subject: "Renamed by staff".to_owned(),
+			..ticket.clone()
+		};
+		assert!(!hidden(&renamed).await);
+		assert_eq!(state().await, before);
+		assert_eq!(flag_count(&db, id, 30).await.expect("test step"), 0);
+		let known = Known::load(&db, &[&item]).await.expect("test step");
+		assert_eq!(known.seen(&item, "x"), Seen::Withheld);
+		assert!(known.settled(&item, "x", OnFlag::Withhold));
+		assert!(!known.settled(&item, "x", OnFlag::Act));
+		assert!(!due(&db, id).await);
+		db.execute_unprepared(&format!(
+			"UPDATE support_tickets SET assignment = 'agent' WHERE id = '{id}'"
+		))
+		.await
+		.expect("test step");
+		assert!(due(&db, id).await);
+	}
 
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]

@@ -134,6 +134,7 @@ pub(super) async fn set_owner(
 			active.agent_paused_until = Set(None);
 			active.agent_paused_by = Set(None);
 			active.filing_since = Set(None);
+			active.whispered_at = Set(None);
 		}
 	}
 	active.owner_last_reply_at = Set(None);

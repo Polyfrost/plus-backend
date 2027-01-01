@@ -432,6 +432,17 @@ pub(crate) fn reopened(number: i64) -> String {
 	format!("Ticket #{number} is open again.")
 }
 
+pub(crate) fn whisper_unanswered(agent: &str) -> String {
+	format!("{agent} couldn't answer the last whisper. Whisper again to retry.")
+}
+
+pub(crate) fn whisper_kept_off(agent: &str) -> String {
+	format!(
+		"{agent} can't answer whispers here. This player or this kind of ticket is for \
+		 people only."
+	)
+}
+
 pub(crate) fn old_ticket_note(number: i64) -> String {
 	format!("About your old ticket #{number}:")
 }

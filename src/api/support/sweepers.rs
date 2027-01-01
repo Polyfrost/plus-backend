@@ -66,7 +66,8 @@ use crate::{
 				tracked,
 				triage::{Triage, attachment_counts, triage},
 				turns,
-				watchdog
+				watchdog,
+				whisper
 			},
 			bridge::announce_settled,
 			choices::{self, Decided},
@@ -196,6 +197,10 @@ async fn run_clocks(state: &ApiState) -> bool {
 	logged("agent recovery", recovery::sweep(state).await.map(|()| false));
 	enqueued |= logged("agent watchdog", watchdog::sweep(state, *BOOTED).await);
 	logged("bug filing", filing::sweep(state).await.map(|()| false));
+	logged(
+		"whisper answers",
+		whisper::sweep(state).await.map(|()| false)
+	);
 	enqueued |= logged("link approvals", approvals::expire(state).await);
 	logged("agent pacing", pacing::refresh(state).await.map(|()| false));
 	enqueued
