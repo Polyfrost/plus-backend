@@ -1,4 +1,4 @@
-mod bundled;
+pub(in crate::api) mod bundled;
 mod deliver;
 mod notes;
 mod sources;
@@ -852,6 +852,9 @@ async fn check_all(state: &ApiState, checker: &mut Checker) {
 		Ok(feed) => {
 			if let Err(error) = bundled::sync(state, &feed).await {
 				tracing::warn!(error = %error, "couldn't sync the bundled mod IDs");
+			}
+			if let Some(packs) = bundled::Packs::of(&feed) {
+				state.support_runtime.set_packs(packs);
 			}
 			bundled::refs(&feed)
 		}

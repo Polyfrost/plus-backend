@@ -226,6 +226,11 @@ struct ModsFeed {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct FeedMod {
+	#[serde(default)]
+	pub(super) name: Option<String>,
+	/// Only listed mods have it, so an unlisted one reads as optional.
+	#[serde(default, rename = "enabledByDefault")]
+	pub(super) on_by_default: bool,
 	#[serde(default, rename = "modIds")]
 	pub(super) mod_ids: Vec<String>,
 	#[serde(default)]
