@@ -286,6 +286,15 @@ struct Message {
 	badge: Option<u64>
 }
 
+#[derive(Debug, Serialize)]
+struct Payload<'a> {
+	#[serde(flatten)]
+	message: &'a Message,
+	/// In milliseconds. A push waits while the browser is closed, and the
+	/// panel's worker uses this to tell which ones did.
+	sent_at: i64
+}
+
 impl Message {
 	fn ticket(kind: PushKind, ticket: &support_tickets::Model, body: String) -> Self {
 		let actions = match kind {
@@ -1151,7 +1160,10 @@ async fn send_all(
 		}
 		None => return Ok(())
 	}
-	let Ok(payload) = to_vec(&message) else {
+	let Ok(payload) = to_vec(&Payload {
+		message: &message,
+		sent_at: Utc::now().timestamp_millis()
+	}) else {
 		return Ok(());
 	};
 	let subscriptions = SupportPushSubscriptions::find()
@@ -1258,14 +1270,16 @@ mod tests {
 	use migrations::{Migrator, MigratorTrait};
 	use rustls::crypto::ring::kx_group::SECP256R1;
 	use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
-	use serde_json::{Value, json};
+	use serde_json::{Value, json, to_value};
 	use uuid::Uuid;
 
 	use super::{
 		B64URL,
 		HEADER_LEN,
+		Message,
 		NotifyPrefs,
 		POINT_LEN,
+		Payload,
 		PushKind,
 		VapidClaims,
 		all_read,
@@ -1328,6 +1342,32 @@ mod tests {
 		assert!(all_read(&db, staff, ticket).await.expect("test step"));
 		write("contact", "NULL").await;
 		assert!(!all_read(&db, staff, ticket).await.expect("test step"));
+	}
+
+	#[test]
+	fn a_push_says_when_it_was_sent_next_to_its_other_fields() {
+		let message = Message {
+			kind: PushKind::Alert,
+			title: "title".to_owned(),
+			body: String::new(),
+			ticket_id: None,
+			number: None,
+			alert_id: None,
+			alert_kind: None,
+			audit_id: None,
+			url: None,
+			folded: 0,
+			link_approval_id: None,
+			actions: Vec::new(),
+			badge: None
+		};
+		let sent = to_value(Payload {
+			message: &message,
+			sent_at: 5
+		})
+		.expect("test step");
+		assert_eq!(sent["title"], "title");
+		assert_eq!(sent["sent_at"], 5);
 	}
 
 	const RFC_8292_TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9.eyJhdWQiOiJodHRwczovL3B1c2guZXhhbXBsZS5uZXQiLCJleHAiOjE0NTM1MjM3NjgsInN1YiI6Im1haWx0bzpwdXNoQGV4YW1wbGUuY29tIn0.i3CYb7t4xfxCDquptFOepC9GAu_HLGkMlMuCGSK2rpiUfnK9ojFwDXb1JrErtmysazNjjvW2L9OkSSHzvoD1oA";
