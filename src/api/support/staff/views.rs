@@ -8,6 +8,7 @@ use entities::{
 		SupportAttachmentStorage,
 		SupportAuthorKind,
 		SupportChannel,
+		SupportDeliveryKind,
 		SupportDraftState,
 		SupportMessageDelivery,
 		SupportResolution,
@@ -18,6 +19,7 @@ use entities::{
 	support_agent_turns,
 	support_attachments,
 	support_contacts,
+	support_deliveries,
 	support_events,
 	support_issues,
 	support_messages,
@@ -53,6 +55,7 @@ use crate::{
 		SupportResult,
 		agent::live,
 		attachments::download_only,
+		cards::{CARD, Card},
 		contacts,
 		feed::{self, OWNERSHIP_EVENTS},
 		messages::merge_targets,
@@ -496,6 +499,9 @@ pub(in crate::api) struct StaffMessage {
 	pub(in crate::api) author_account_name: Option<String>,
 	pub(in crate::api) channel: SupportChannel,
 	pub(in crate::api) content: String,
+	/// The messages `content` went out as on Discord when it was split by line,
+	/// empty when it was one message.
+	pub(in crate::api) lines: Vec<String>,
 	pub(in crate::api) internal: bool,
 	pub(in crate::api) to_agent: bool,
 	pub(in crate::api) macro_id: Option<Uuid>,
@@ -567,6 +573,43 @@ async fn open_flags(
 	Ok(flags)
 }
 
+/// The card and text of every agent reply that went out on Discord by line.
+async fn sent_by_line(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	rows: &[support_messages::Model]
+) -> SupportResult<HashMap<i64, (Card, String)>> {
+	let replies: Vec<i64> = rows
+		.iter()
+		.filter(|row| row.author_kind == SupportAuthorKind::Agent && !row.internal)
+		.map(|row| row.id)
+		.collect();
+	if replies.is_empty() {
+		return Ok(HashMap::new());
+	}
+	let first_pieces = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.is_in(replies))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
+		.filter(Expr::cust(
+			"support_deliveries.payload->'card'->>'lines' = 'true' AND \
+			 support_deliveries.payload->'card'->>'part' IS NULL"
+		))
+		.order_by_asc(support_deliveries::Column::CreatedAt)
+		.order_by_asc(support_deliveries::Column::Id)
+		.all(db)
+		.await?;
+	let mut sent = HashMap::new();
+	for row in first_pieces {
+		if let Some(id) = row.message_id
+			&& let Some(text) = row.payload.get("content").and_then(Value::as_str)
+		{
+			let card = Card::from_value(row.payload.get(CARD));
+			sent.insert(id, (card, cipher.decrypt(text)?));
+		}
+	}
+	Ok(sent)
+}
+
 pub(in crate::api) async fn staff_messages(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
@@ -595,6 +638,7 @@ pub(in crate::api) async fn staff_messages(
 	} else {
 		HashMap::new()
 	};
+	let by_line = sent_by_line(db, cipher, &rows).await?;
 	let mut files: HashMap<i64, Vec<Uuid>> = HashMap::new();
 	for attachment in attachments {
 		files
@@ -622,6 +666,11 @@ pub(in crate::api) async fn staff_messages(
 				SupportAuthorKind::Agent => ticket.persona.clone(),
 				_ => None
 			};
+			let content = cipher.decrypt(&row.content)?;
+			let lines = by_line
+				.get(&row.id)
+				.map(|(card, sent)| card.line_messages(&content, sent))
+				.unwrap_or_default();
 			Ok(StaffMessage {
 				id: row.id,
 				ticket_id: row.ticket_id,
@@ -630,7 +679,8 @@ pub(in crate::api) async fn staff_messages(
 				author_name,
 				author_account_name,
 				channel: row.channel,
-				content: cipher.decrypt(&row.content)?,
+				content,
+				lines,
 				internal: row.internal,
 				to_agent: row.to_agent,
 				macro_id: row.macro_id,

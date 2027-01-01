@@ -1125,7 +1125,11 @@ mod tests {
 				discord,
 				encrypted::open_delivery_components,
 				messages::{self, NewMessage},
-				staff::{access::TicketAccess, events::tests::staff},
+				staff::{
+					access::TicketAccess,
+					events::tests::staff,
+					views::staff_message
+				},
 				stream::{FORBIDDEN, fail_pending_pieces}
 			}
 		},
@@ -1780,6 +1784,39 @@ mod tests {
 		assert_eq!(rows.len(), 3);
 		assert!(setup.shown(&rows[2]).ends_with(after));
 		assert!(setup.has_buttons(&rows[2]));
+	}
+
+	#[tokio::test]
+	async fn staff_see_a_split_reply_as_the_messages_the_player_got() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		setup
+			.db
+			.execute_unprepared(&format!(
+				"UPDATE support_tickets SET ai_disclosed = false WHERE id = '{}'",
+				setup.ticket
+			))
+			.await
+			.expect("test step");
+		let shown = async |sent: SentReply| {
+			staff_message(&setup.db, &setup.cipher, &sent.ticket, sent.message)
+				.await
+				.expect("test step")
+		};
+		let first = shown(setup.offer("one\n\ntwo\n```\na\nb\n```").await).await;
+		assert_eq!(first.lines.len(), 3);
+		assert!(first.lines[0].ends_with("\n\none"));
+		assert_eq!(first.lines[1..], ["two", "```\na\nb\n```"]);
+		assert!(first.content.starts_with(&first.lines[0]));
+
+		let single = shown(setup.offer("one").await).await;
+		assert!(single.lines.is_empty());
+		let whole = Reply {
+			split_lines: false,
+			..agent_reply("one\ntwo")
+		};
+		assert!(shown(setup.send(whole).await).await.lines.is_empty());
 	}
 
 	#[tokio::test]
