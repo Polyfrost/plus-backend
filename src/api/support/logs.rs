@@ -1054,8 +1054,13 @@ pub(in crate::api) async fn summarize(
 	};
 	let sets = mod_sets(state).await?;
 	let packages = state.settings.get().support.crash_packages.clone();
-	let (summary, crash) = 
-		summary_of(best, message_id, &sets, &state.support_runtime.packs(), &packages);
+	let (summary, crash) = summary_of(
+		best,
+		message_id,
+		&sets,
+		&state.support_runtime.packs(),
+		&packages
+	);
 	let updated = SupportTickets::update_many()
 		.col_expr(support_tickets::Column::LogSummary, Expr::value(summary))
 		.filter(support_tickets::Column::Id.eq(ticket_id))

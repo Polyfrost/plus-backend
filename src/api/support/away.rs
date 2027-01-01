@@ -137,24 +137,31 @@ pub(super) async fn sweep(state: &ApiState) -> SupportResult<()> {
 
 async fn end_away(state: &ApiState, user_id: i32) -> SupportResult<()> {
 	let txn = state.database.begin().await?;
-	let Some(status) = SupportStaffStatus::find_by_id(user_id)
-		.filter(support_staff_status::Column::AwayUntil.lte(Utc::now().fixed_offset()))
-		.lock_exclusive()
-		.one(&txn)
-		.await?
-	else {
-		return Ok(());
-	};
-	let mut active: support_staff_status::ActiveModel = status.into();
-	active.away_until = Set(None);
-	active.away_note = Set(None);
-	active.update(&txn).await?;
-	let claimed = reclaim(&txn, user_id).await?;
+	let claimed = clear_ended(&txn, user_id).await?;
 	txn.commit().await?;
 	for ticket in &claimed {
 		state.support_runtime.staff_events().ticket_updated(ticket);
 	}
 	Ok(())
+}
+
+async fn clear_ended(
+	db: &impl ConnectionTrait,
+	user_id: i32
+) -> SupportResult<Vec<support_tickets::Model>> {
+	let Some(status) = SupportStaffStatus::find_by_id(user_id)
+		.filter(support_staff_status::Column::AwayUntil.lte(Utc::now().fixed_offset()))
+		.lock_exclusive()
+		.one(db)
+		.await?
+	else {
+		return Ok(Vec::new());
+	};
+	let mut active: support_staff_status::ActiveModel = status.into();
+	active.away_until = Set(None);
+	active.away_note = Set(None);
+	active.update(db).await?;
+	reclaim(db, user_id).await
 }
 
 pub(super) async fn set_away(
@@ -260,7 +267,7 @@ pub(super) async fn set_away(
 
 #[cfg(test)]
 mod tests {
-	use entities::prelude::SupportTickets;
+	use entities::prelude::{SupportStaffStatus, SupportTickets};
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{
 		ConnectionTrait,
@@ -273,7 +280,7 @@ mod tests {
 	use serde_json::json;
 	use uuid::Uuid;
 
-	use super::{AWAY_RELEASE, reclaim};
+	use super::{AWAY_RELEASE, clear_ended, reclaim};
 	use crate::api::{
 		permissions::perm,
 		support::ownership::{self, Owner}
@@ -354,7 +361,24 @@ mod tests {
 		))
 		.await
 		.expect("test step");
-		let back: Vec<Uuid> = reclaim(&txn, me)
+		let away_until = |at: &str| {
+			format!(
+				"INSERT INTO support_staff_status (user_id, away_until, away_note, \
+				 notify) VALUES ({me}, {at}, 'lunch', '{{}}') ON CONFLICT (user_id) DO \
+				 UPDATE SET away_until = EXCLUDED.away_until"
+			)
+		};
+		txn.execute_unprepared(&away_until("now() + interval '1 hour'"))
+			.await
+			.expect("test step");
+		assert!(
+			clear_ended(&txn, me).await.expect("test step").is_empty(),
+			"still away"
+		);
+		txn.execute_unprepared(&away_until("now() - interval '1 minute'"))
+			.await
+			.expect("test step");
+		let back: Vec<Uuid> = clear_ended(&txn, me)
 			.await
 			.expect("test step")
 			.into_iter()
@@ -362,6 +386,12 @@ mod tests {
 			.collect();
 		assert_eq!(back, vec![mine]);
 		assert_eq!(load(&txn, mine).await.assignee_id, Some(me));
+		let status = SupportStaffStatus::find_by_id(me)
+			.one(&txn)
+			.await
+			.expect("test step")
+			.expect("test step");
+		assert_eq!((status.away_until, status.away_note), (None, None));
 	}
 
 	async fn load(
