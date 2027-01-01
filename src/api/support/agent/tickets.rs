@@ -88,7 +88,7 @@ use crate::{
 			logs::without_pack_diff,
 			messages::{self, NewMessage},
 			persona,
-			screening::{Item, Known, Seen, filter, summary_attachment},
+			screening::{self, Item, Known, Seen, filter, summary_attachment},
 			settings::AgentMode,
 			staff::views::{open_json, user_names},
 			tickets,
