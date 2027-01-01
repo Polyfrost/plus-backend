@@ -156,9 +156,10 @@ pub(super) fn put_status_doc(op: TransformOperation) -> TransformOperation {
 			 projects. `away_until` (a future time) sets you away: your claimed tickets \
 			 go back up for grabs at once (`away_release`), and assigned ones stay with \
 			 you and show under Stale. Away ends on its own at that time; `away_until: \
-			 null` is Back now and clears the note. `away_note` takes at most 500 \
-			 characters, or null to clear it. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT`, \
-			 `SUPPORT_DEV` or `MANAGE_ISSUES`."
+			 null` is Back now and clears the note. Either way you get the tickets back \
+			 that nobody took since (`claim` with `via: back`), even over `max_claims`. \
+			 `away_note` takes at most 500 characters, or null to clear it. Requires \
+			 `VIEW_SUPPORT`, `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_ISSUES`."
 		)
 		.tag("support")
 }
