@@ -495,6 +495,7 @@ impl AgentCanary {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub(crate) struct AgentCaps {
+	/// Replies after which the agent judges each turn whether going on helps.
 	pub(crate) replies_per_ticket: u32,
 	pub(crate) ownership_days: u32,
 	pub(crate) turns_per_contact_per_day: u32,

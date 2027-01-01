@@ -786,13 +786,17 @@ pub(super) async fn answers_request(
 	}
 }
 
-pub(super) async fn over_caps(
+/// How many replies the player got from the agent since the last reopen, once there
+/// are enough that the agent has to judge whether going on helps. Only on its own
+/// tickets, since it can't hand off any other.
+pub(super) async fn reply_check_in(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
-	ticket: &support_tickets::Model,
-	now: DateTime<Utc>
-) -> SupportResult<Option<&'static str>> {
-	let caps = &agent.caps;
+	ticket: &support_tickets::Model
+) -> Result<Option<u64>, DbErr> {
+	if ticket.assignment != Some(SupportAssignment::Agent) {
+		return Ok(None);
+	}
 	let reopened = last_reopen(db, ticket.id).await?;
 	let replies = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket.id))
@@ -803,16 +807,25 @@ pub(super) async fn over_caps(
 		})
 		.count(db)
 		.await?;
-	if replies >= u64::from(caps.replies_per_ticket) {
-		return Ok(Some("cap"));
-	}
+	Ok((replies >= u64::from(agent.caps.replies_per_ticket)).then_some(replies))
+}
+
+pub(super) async fn over_caps(
+	db: &impl ConnectionTrait,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model,
+	now: DateTime<Utc>
+) -> SupportResult<Option<&'static str>> {
+	let caps = &agent.caps;
 	if ticket.assignment == Some(SupportAssignment::Agent)
 		&& ticket.status != SupportTicketStatus::Resolved
 		&& ticket.escalated_at.is_none()
 		&& ticket.incident_id.is_none()
 	{
 		let given = agent_stint(db, ticket).await?.since;
-		let since = reopened.map_or(given, |reopened| reopened.max(given));
+		let since = last_reopen(db, ticket.id)
+			.await?
+			.map_or(given, |reopened| reopened.max(given));
 		let paused = paused_ownership(db, ticket.id, since, now.fixed_offset()).await?;
 		if now.fixed_offset() - since - paused
 			> TimeDelta::days(i64::from(caps.ownership_days))
@@ -1886,7 +1899,7 @@ pub(super) mod tests {
 	}
 
 	#[tokio::test]
-	async fn the_reply_cap_starts_over_after_a_reopen() {
+	async fn many_replies_ask_for_a_check_in_but_never_hand_off() {
 		let Some((db, ticket)) = scratch_ticket().await else {
 			return;
 		};
@@ -1903,21 +1916,31 @@ pub(super) mod tests {
 		for (sql, expected) in [
 			(reply("sent"), None),
 			(reply("held"), None),
-			(reply("sent"), Some("cap")),
-			(
-				status(&ticket, "resolved", "resolved", "staff"),
-				Some("cap")
-			),
+			(reply("sent"), Some(2)),
+			(reply("sent"), Some(3)),
+			(status(&ticket, "resolved", "resolved", "staff"), Some(3)),
 			(status(&ticket, "resolved", "open", "contact_reply"), None),
 			(reply("sent"), None),
-			(reply("sent"), Some("cap"))
+			(reply("sent"), Some(2))
 		] {
 			db.execute_unprepared(&sql).await.expect("test step");
+			let check_in = reply_check_in(&db, &agent, &ticket)
+				.await
+				.expect("test step");
+			assert_eq!(check_in, expected);
 			let stop = over_caps(&db, &agent, &ticket, Utc::now())
 				.await
 				.expect("test step");
-			assert_eq!(stop, expected);
+			assert_eq!(stop, None);
 		}
+		let claimed = support_tickets::Model {
+			assignment: Some(SupportAssignment::Claimed),
+			..ticket
+		};
+		let check_in = reply_check_in(&db, &agent, &claimed)
+			.await
+			.expect("test step");
+		assert_eq!(check_in, None);
 	}
 
 	pub(in crate::api::support::agent) fn test_cipher() -> MessageCipher {
@@ -2352,7 +2375,7 @@ pub(super) mod tests {
 		db.execute_unprepared(&whisper(perm::MANAGE_SUPPORT))
 			.await
 			.expect("test step");
-		agent.caps.replies_per_ticket = 0;
+		agent.caps.turns_per_contact_per_day = 0;
 		let stop = over_caps(&db, &agent, &ticket, Utc::now())
 			.await
 			.expect("test step");
