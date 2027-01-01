@@ -58,7 +58,9 @@ use crate::{
 		cards::{CARD, Card},
 		contacts,
 		feed::{self, OWNERSHIP_EVENTS},
+		localized,
 		messages::merge_targets,
+		persona,
 		settings::SupportAgentSettings,
 		snooze::SnoozeRelease,
 		staff::{
@@ -573,26 +575,30 @@ async fn open_flags(
 	Ok(flags)
 }
 
-/// The card and text of every agent reply that went out on Discord by line.
-async fn sent_by_line(
+/// The card and text each agent reply went out on Discord with. Sent deliveries
+/// are deleted after a while, so an older reply follows its persona's current
+/// setting.
+async fn sent_replies(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model,
 	rows: &[support_messages::Model]
 ) -> SupportResult<HashMap<i64, (Card, String)>> {
-	let replies: Vec<i64> = rows
+	let replies: Vec<&support_messages::Model> = rows
 		.iter()
 		.filter(|row| row.author_kind == SupportAuthorKind::Agent && !row.internal)
-		.map(|row| row.id)
 		.collect();
 	if replies.is_empty() {
 		return Ok(HashMap::new());
 	}
 	let first_pieces = SupportDeliveries::find()
-		.filter(support_deliveries::Column::MessageId.is_in(replies))
+		.filter(
+			support_deliveries::Column::MessageId.is_in(replies.iter().map(|row| row.id))
+		)
 		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::Deliver))
 		.filter(Expr::cust(
-			"support_deliveries.payload->'card'->>'lines' = 'true' AND \
-			 support_deliveries.payload->'card'->>'part' IS NULL"
+			"support_deliveries.payload->'card'->>'part' IS NULL"
 		))
 		.order_by_asc(support_deliveries::Column::CreatedAt)
 		.order_by_asc(support_deliveries::Column::Id)
@@ -604,7 +610,32 @@ async fn sent_by_line(
 			&& let Some(text) = row.payload.get("content").and_then(Value::as_str)
 		{
 			let card = Card::from_value(row.payload.get(CARD));
-			sent.insert(id, (card, cipher.decrypt(text)?));
+			let text = if card.lines {
+				cipher.decrypt(text)?
+			} else {
+				String::new()
+			};
+			sent.insert(id, (card, text));
+		}
+	}
+	if persona::splits_lines(agent, persona::name(ticket)) {
+		let intro =
+			localized::answering(ticket.language.as_deref(), persona::name(ticket));
+		for row in replies {
+			if row.discord_message_id.is_none() || sent.contains_key(&row.id) {
+				continue;
+			}
+			let content = cipher.decrypt(&row.content)?;
+			let text = content
+				.strip_prefix(&intro)
+				.and_then(|rest| rest.strip_prefix("\n\n"))
+				.unwrap_or(&content)
+				.to_owned();
+			let card = Card {
+				lines: true,
+				..Card::default()
+			};
+			sent.insert(row.id, (card, text));
 		}
 	}
 	Ok(sent)
@@ -613,6 +644,7 @@ async fn sent_by_line(
 pub(in crate::api) async fn staff_messages(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	rows: Vec<support_messages::Model>,
 	attachments: &[support_attachments::Model]
@@ -638,7 +670,7 @@ pub(in crate::api) async fn staff_messages(
 	} else {
 		HashMap::new()
 	};
-	let by_line = sent_by_line(db, cipher, &rows).await?;
+	let sent = sent_replies(db, cipher, agent, ticket, &rows).await?;
 	let mut files: HashMap<i64, Vec<Uuid>> = HashMap::new();
 	for attachment in attachments {
 		files
@@ -667,7 +699,7 @@ pub(in crate::api) async fn staff_messages(
 				_ => None
 			};
 			let content = cipher.decrypt(&row.content)?;
-			let lines = by_line
+			let lines = sent
 				.get(&row.id)
 				.map(|(card, sent)| card.line_messages(&content, sent))
 				.unwrap_or_default();
@@ -707,6 +739,7 @@ pub(in crate::api) async fn staff_messages(
 pub(in crate::api) async fn staff_message(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	row: support_messages::Model
 ) -> SupportResult<StaffMessage> {
@@ -714,7 +747,7 @@ pub(in crate::api) async fn staff_message(
 		.filter(support_attachments::Column::MessageId.eq(row.id))
 		.all(db)
 		.await?;
-	staff_messages(db, cipher, ticket, vec![row], &attachments)
+	staff_messages(db, cipher, agent, ticket, vec![row], &attachments)
 		.await?
 		.pop()
 		.ok_or_else(|| SupportError::internal("message view missing"))

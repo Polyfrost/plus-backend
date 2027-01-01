@@ -701,7 +701,16 @@ pub(super) async fn get(
 			.all(db)
 			.await?
 	};
-	let messages = staff_messages(db, cipher, &ticket, rows, &attachments).await?;
+	let settings = state.settings.get();
+	let messages = staff_messages(
+		db,
+		cipher,
+		&settings.support_agent,
+		&ticket,
+		rows,
+		&attachments
+	)
+	.await?;
 	let event_rows = SupportEvents::find()
 		.filter(support_events::Column::TicketId.eq(ticket.id))
 		.order_by_asc(support_events::Column::Id)
