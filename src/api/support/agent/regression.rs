@@ -66,6 +66,7 @@ use crate::{
 			SupportResult,
 			agent::{AgentCaller, tickets::matching_issue},
 			attachments::{download_only, is_binary},
+			logs::without_pack_diff,
 			read_log,
 			redaction,
 			requests,
@@ -514,12 +515,16 @@ pub(super) async fn add(
 		));
 	}
 	let message_ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
-	let log_summary = ticket.log_summary.clone().filter(|summary| {
-		summary
-			.get("message_id")
-			.and_then(Value::as_i64)
-			.is_some_and(|id| message_ids.contains(&id))
-	});
+	let log_summary = ticket
+		.log_summary
+		.clone()
+		.filter(|summary| {
+			summary
+				.get("message_id")
+				.and_then(Value::as_i64)
+				.is_some_and(|id| message_ids.contains(&id))
+		})
+		.map(without_pack_diff);
 	let attachments = SupportAttachments::find()
 		.filter(support_attachments::Column::MessageId.is_in(message_ids))
 		.filter(support_attachments::Column::Kind.ne(SupportAttachmentKind::Screenshot))

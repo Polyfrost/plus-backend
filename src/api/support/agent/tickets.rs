@@ -82,6 +82,7 @@ use crate::{
 			copy,
 			crashes,
 			guardrails,
+			logs::without_pack_diff,
 			messages::{self, NewMessage},
 			persona,
 			screening::{Item, Known, Seen, filter, summary_attachment},
@@ -667,7 +668,8 @@ pub(super) async fn get(
 	let client_info =
 		open_json(cipher, ticket.client_info.clone())?.filter(|info| !info.is_null());
 	let log_summary = open_json(cipher, ticket.log_summary.clone())?
-		.filter(|summary| !summary.is_null());
+		.filter(|summary| !summary.is_null())
+		.map(without_pack_diff);
 	let name_item = Item::display_name(contact.id);
 	let info_item = Item::client_info(ticket.id);
 	let summary_item = log_summary

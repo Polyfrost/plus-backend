@@ -78,6 +78,7 @@ use hmac::{Hmac, Mac};
 use moka::future::Cache;
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 use sha2::Sha256;
+use tokio::sync::watch;
 
 pub(crate) use self::encrypted::COLUMNS as ENCRYPTED_COLUMNS;
 pub(in crate::api) use self::{
@@ -146,6 +147,7 @@ struct RuntimeInner {
 	backend_version: Option<String>,
 	replies: Cache<String, DateTime<Utc>>,
 	notices: Cache<String, ()>,
+	packs: watch::Sender<Arc<releases::bundled::Packs>>,
 	tracker: tracker::TrackerRuntime
 }
 
@@ -211,6 +213,7 @@ impl SupportRuntime {
 					.time_to_live(Duration::from_secs(60 * 60))
 					.build(),
 				notices: Cache::builder().time_to_live(NOTICE_TTL).build(),
+				packs: watch::Sender::default(),
 				tracker: tracker::TrackerRuntime::from_args(args)
 			})
 		})
@@ -267,6 +270,15 @@ impl SupportRuntime {
 	}
 
 	pub(in crate::api) fn notices(&self) -> &Cache<String, ()> { &self.inner.notices }
+
+	/// Empty until the first release check after a start.
+	pub(in crate::api) fn packs(&self) -> Arc<releases::bundled::Packs> {
+		self.inner.packs.borrow().clone()
+	}
+
+	pub(in crate::api) fn set_packs(&self, packs: releases::bundled::Packs) {
+		self.inner.packs.send_replace(Arc::new(packs));
+	}
 
 	pub(in crate::api) fn tracker(&self) -> &tracker::TrackerRuntime { &self.inner.tracker }
 }

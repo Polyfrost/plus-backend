@@ -57,6 +57,7 @@ use crate::{
 			contacts,
 			copy,
 			events,
+			logs::without_pack_diff,
 			messages,
 			staff::views::open_json
 		}
@@ -424,7 +425,8 @@ pub(in crate::api) async fn probes_for(
 			Mode::Fields
 		));
 	}
-	if let Some(summary) = open_json(cipher, ticket.log_summary.clone())?
+	if let Some(summary) =
+		open_json(cipher, ticket.log_summary.clone())?.map(without_pack_diff)
 		&& let Some(attachment_id) = summary_attachment(&summary)
 	{
 		probes.push(Probe::new(
