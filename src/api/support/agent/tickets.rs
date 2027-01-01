@@ -74,7 +74,8 @@ use crate::{
 					hold,
 					hold_filing,
 					may_read,
-					not_actionable
+					not_actionable,
+					reply_check_in
 				}
 			},
 			contacts,
@@ -418,6 +419,7 @@ pub(super) struct AgentTicketView {
 	audit_finding: Option<AuditFinding>,
 	handoff_after_reply: Option<String>,
 	asked_for_person: bool,
+	reply_check_in: Option<u64>,
 	filing_only: bool
 }
 
@@ -445,7 +447,10 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 `remove_release_watch` takes. `asked_for_person` is true while the turn \
 			 started by the player's first request for a person hasn't answered it: the \
 			 agent has sent nothing yet, and this is its one turn before the ticket \
-			 goes to a person. `filing_only` is true when staff have the ticket and the \
+			 goes to a person. `reply_check_in` is how many replies the agent has sent \
+			 since the ticket was last reopened, set once that reaches \
+			 `support_agent.caps.replies_per_ticket`: the agent then decides each turn \
+			 whether to go on or hand off. `filing_only` is true when staff have the ticket and the \
 			 turn is only there to file or link the bug. `409 not_agent_owned` when the \
 			 agent can't act on the ticket, `403` when its mode is `off`."
 		)
@@ -912,6 +917,7 @@ pub(super) async fn get(
 		whispers,
 		audit_finding: open_finding(db, cipher, ticket.id).await?,
 		asked_for_person: answers_request(db, &ticket).await?,
+		reply_check_in: reply_check_in(db, &settings.support_agent, &ticket).await?,
 		filing_only: filing::offered(&ticket),
 		handoff_after_reply: data_loss_pending(db, ticket.id)
 			.await?
