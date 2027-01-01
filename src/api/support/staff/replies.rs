@@ -571,7 +571,10 @@ pub(super) async fn post_message(
 			.staff_events()
 			.message(&ticket, &message);
 		escalation::after_team_message(&state, staff.user.id, &message).await;
-		let message = staff_message(&state.database, cipher, &ticket, message).await?;
+		let settings = state.settings.get();
+		let agent = &settings.support_agent;
+		let message =
+			staff_message(&state.database, cipher, agent, &ticket, message).await?;
 		return Ok((
 			StatusCode::CREATED,
 			Json(PostedStaffMessage {
@@ -663,8 +666,10 @@ pub(super) async fn post_message(
 			announce_messages(&state, user, &sent.ticket, applied.lines).await;
 		}
 	}
+	let settings = state.settings.get();
+	let agent = &settings.support_agent;
 	let message =
-		staff_message(&state.database, cipher, &sent.ticket, sent.message).await?;
+		staff_message(&state.database, cipher, agent, &sent.ticket, sent.message).await?;
 	Ok((
 		StatusCode::CREATED,
 		Json(PostedStaffMessage {
@@ -1060,8 +1065,9 @@ pub(super) async fn edit_message(
 	check_content(&body.content, settings.support.limits.max_message_chars)?;
 	let (ticket, updated) =
 		change_message(&state, &staff, &path, Change::Edit, Some(&body.content)).await?;
+	let agent = &settings.support_agent;
 	Ok(Json(
-		staff_message(&state.database, cipher, &ticket, updated).await?
+		staff_message(&state.database, cipher, agent, &ticket, updated).await?
 	))
 }
 
@@ -1122,10 +1128,16 @@ mod tests {
 				SupportError,
 				SupportResult,
 				cards::{self, CARD, Card, CardFile},
+				copy,
 				discord,
 				encrypted::open_delivery_components,
 				messages::{self, NewMessage},
-				staff::{access::TicketAccess, events::tests::staff},
+				settings::SupportAgentSettings,
+				staff::{
+					access::TicketAccess,
+					events::tests::staff,
+					views::staff_message
+				},
 				stream::{FORBIDDEN, fail_pending_pieces}
 			}
 		},
@@ -1780,6 +1792,66 @@ mod tests {
 		assert_eq!(rows.len(), 3);
 		assert!(setup.shown(&rows[2]).ends_with(after));
 		assert!(setup.has_buttons(&rows[2]));
+	}
+
+	#[tokio::test]
+	async fn staff_see_a_split_reply_as_the_messages_the_player_got() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		setup
+			.db
+			.execute_unprepared(&format!(
+				"UPDATE support_tickets SET ai_disclosed = false WHERE id = '{}'",
+				setup.ticket
+			))
+			.await
+			.expect("test step");
+		let mut agent = SupportAgentSettings::default();
+		agent.split_personas = vec![copy::DEFAULT_PERSONA.to_owned()];
+		let shown = async |sent: SentReply| {
+			let SentReply {
+				ticket, message, ..
+			} = sent;
+			staff_message(&setup.db, &setup.cipher, &agent, &ticket, message)
+				.await
+				.expect("test step")
+		};
+		let sent = setup.offer("one\n\ntwo\n```\na\nb\n```").await;
+		let (ticket, mut message) = (sent.ticket.clone(), sent.message.clone());
+		let first = shown(sent).await;
+		assert_eq!(first.lines.len(), 3);
+		assert!(first.lines[0].ends_with("\n\none"));
+		assert_eq!(first.lines[1..], ["two", "```\na\nb\n```"]);
+		assert!(first.content.starts_with(&first.lines[0]));
+
+		let single = shown(setup.offer("one").await).await;
+		assert!(single.lines.is_empty());
+		let whole = Reply {
+			split_lines: false,
+			..agent_reply("one\ntwo")
+		};
+		assert!(shown(setup.send(whole).await).await.lines.is_empty());
+
+		message.discord_message_id = Some("1".to_owned());
+		setup
+			.db
+			.execute_unprepared(&format!(
+				"DELETE FROM support_deliveries WHERE message_id = {}",
+				message.id
+			))
+			.await
+			.expect("test step");
+		let pruned =
+			staff_message(&setup.db, &setup.cipher, &agent, &ticket, message.clone())
+				.await
+				.expect("test step");
+		assert_eq!(pruned.lines, first.lines);
+		agent.split_personas.clear();
+		let pruned = staff_message(&setup.db, &setup.cipher, &agent, &ticket, message)
+			.await
+			.expect("test step");
+		assert!(pruned.lines.is_empty());
 	}
 
 	#[tokio::test]
