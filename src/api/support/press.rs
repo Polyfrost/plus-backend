@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
+	permissions::{perm, roles_of, union},
 	support::{
 		SupportError,
 		SupportResult,
@@ -54,7 +55,7 @@ use crate::api::{
 		outage,
 		panel,
 		pointer::{self, NewExample},
-		settings::SupportSettings,
+		settings::{SupportPointerSettings, SupportSettings},
 		stream::{AckOutcome, AckWaiter, FORBIDDEN}
 	}
 };
@@ -147,11 +148,12 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					"The support bot's server buttons: the panel's **Open a ticket** \
 					 (`panel_open`), a pointer reply's **Open a ticket** \
 					 (`pointer_open:{pointer_id}:{author_id}`) and **Not a question** \
-					 (`pointer_no:{pointer_id}:{author_id}`), and **Link Minecraft \
-					 account** inside a press's ephemeral. An **Open a ticket** press \
-					 waits up to 10 seconds for its DM's ack before it answers, and a \
-					 `cannot_dm` or `forbidden` ack gets the DMs-closed answer. \
-					 `delete_message_id` tells the bot to delete its pointer reply."
+					 (`pointer_no:{pointer_id}:{author_id}`, staff only), and **Link \
+					 Minecraft account** inside a press's ephemeral. An **Open a \
+					 ticket** press waits up to 10 seconds for its DM's ack before it \
+					 answers, and a `cannot_dm` or `forbidden` ack gets the DMs-closed \
+					 answer. `delete_message_id` tells the bot to delete its pointer \
+					 reply."
 				)
 				.tag("support-bridge")
 		})
@@ -434,6 +436,26 @@ async fn open(
 	Ok(dm_answer(delivered(waiter).await))
 }
 
+// Saving training examples in the panel needs the same permission.
+async fn may_dismiss(
+	db: &impl ConnectionTrait,
+	pointer: &SupportPointerSettings,
+	body: &ServerInteraction
+) -> Result<bool, DbErr> {
+	if body
+		.roles
+		.iter()
+		.any(|role| pointer.staff_roles.contains(role))
+	{
+		return Ok(true);
+	}
+	let Some(user) = contacts::linked_user(db, &body.discord_user_id).await? else {
+		return Ok(false);
+	};
+	let held = union(&roles_of(db, user.id).await?);
+	Ok(held & (perm::ADMINISTRATOR | perm::MANAGE_SUPPORT) != 0)
+}
+
 async fn not_a_question(
 	state: &ApiState,
 	body: &ServerInteraction,
@@ -442,24 +464,15 @@ async fn not_a_question(
 ) -> SupportResult<Json<ServerInteractionResult>> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
-	let is_author = body.discord_user_id == author_id;
-	let is_staff = body
-		.roles
-		.iter()
-		.any(|role| settings.support.pointer.staff_roles.contains(role));
+	if !may_dismiss(&state.database, &settings.support.pointer, body).await? {
+		return Ok(ServerInteractionResult::say(BotReply::text(
+			copy::POINTER_STAFF_ONLY
+		)));
+	}
 	let done = Json(ServerInteractionResult {
 		ephemeral: None,
 		delete_message_id: Some(body.message_id.clone())
 	});
-	if !is_author && !is_staff {
-		let name = pointer_row(&state.database, pointer_id, author_id)
-			.await?
-			.map(|row| row.author_name)
-			.unwrap_or_else(|| mention(author_id));
-		return Ok(ServerInteractionResult::say(BotReply::text(
-			copy::pointer_only(&name)
-		)));
-	}
 	let txn = state.database.begin().await?;
 	let Some(row) = SupportPointerReplies::find_by_id(pointer_id)
 		.lock_exclusive()
@@ -507,13 +520,7 @@ async fn not_a_question(
 	let mut active: support_pointer_replies::ActiveModel = row.into();
 	active.status = Set(SupportPointerStatus::Deleted);
 	active.not_a_question_at = Set(Some(now));
-	active.not_a_question_by = Set(Some(
-		if is_author {
-			SupportPointerActor::Author
-		} else {
-			SupportPointerActor::Staff
-		}
-	));
+	active.not_a_question_by = Set(Some(SupportPointerActor::Staff));
 	if let Some(example_id) = example_id {
 		active.example_id = Set(Some(example_id));
 	}
@@ -524,10 +531,66 @@ async fn not_a_question(
 
 #[cfg(test)]
 mod tests {
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ConnectionTrait, Database};
 	use uuid::Uuid;
 
-	use super::{ServerButton, parse};
-	use crate::api::support::pointer::{no_id, open_id};
+	use super::{ServerButton, ServerInteraction, may_dismiss, parse};
+	use crate::api::{
+		permissions::perm,
+		support::{
+			pointer::{no_id, open_id},
+			settings::SupportPointerSettings
+		}
+	};
+
+	#[tokio::test]
+	async fn only_staff_may_dismiss_a_pointer_reply() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let pointer = SupportPointerSettings {
+			staff_roles: vec!["555555555555555555".to_owned()],
+			..SupportPointerSettings::default()
+		};
+		let author = Uuid::new_v4().to_string();
+		let mut press = ServerInteraction {
+			discord_user_id: author.clone(),
+			name: "Steve".to_owned(),
+			roles: vec!["666666666666666666".to_owned()],
+			guild_joined_at: None,
+			message_id: "1".to_owned(),
+			custom_id: no_id(Uuid::now_v7(), &author),
+			locale: None
+		};
+		assert!(!may_dismiss(&db, &pointer, &press).await.expect("test step"));
+		press.roles.push("555555555555555555".to_owned());
+		assert!(may_dismiss(&db, &pointer, &press).await.expect("test step"));
+
+		press.roles.clear();
+		for (permission, allowed) in
+			[(perm::VIEW_SUPPORT, false), (perm::MANAGE_SUPPORT, true)]
+		{
+			let id = Uuid::new_v4();
+			db.execute_unprepared(&format!(
+				"WITH player AS (INSERT INTO \"user\" (minecraft_uuid) VALUES ('{id}') \
+				 RETURNING id), staff AS (INSERT INTO role (name, position, \
+				 permissions) VALUES ('{id}', 1, {permission}) RETURNING id), link AS \
+				 (INSERT INTO linked_account (user_id, provider, provider_user_id) \
+				 SELECT id, 'discord', '{id}' FROM player) INSERT INTO user_role \
+				 (user_id, role_id) SELECT player.id, staff.id FROM player, staff"
+			))
+			.await
+			.expect("test step");
+			press.discord_user_id = id.to_string();
+			assert_eq!(
+				may_dismiss(&db, &pointer, &press).await.expect("test step"),
+				allowed
+			);
+		}
+	}
 
 	#[test]
 	fn server_button_ids_round_trip() {

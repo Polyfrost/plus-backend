@@ -62,9 +62,8 @@ pub(crate) fn pointer_not_yours(name: &str) -> String {
 	)
 }
 
-pub(crate) fn pointer_only(name: &str) -> String {
-	format!("Only {name} or the support team can use this button.")
-}
+pub(crate) const POINTER_STAFF_ONLY: &str = "Only the support team can use this button.";
+
 pub(crate) fn too_long(max_chars: usize) -> String {
 	format!(
 		"That message is over {} characters, so it didn't reach us. Split it into parts \
