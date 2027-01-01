@@ -86,7 +86,7 @@ use crate::{
 			player::{announce_solved, announce_ticket},
 			realtime,
 			requests as ticket_requests,
-			screening::{self, SCREENED},
+			screening::{self, OnFlag, SCREENED},
 			settings::{AgentMode, SupportAgentSettings},
 			solve_check::{self, By, Choice, Solved},
 			tickets
@@ -358,14 +358,15 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			 a cap or a key pool with no credit the whisper keeps waiting, and when the \
 			 player is cut off, the ticket is human-only work or 3 turns didn't answer, \
 			 an internal note tells staff and the start answers `409 not_agent_owned`. \
-			 The backend screens the ticket's player text first: when the classifier \
-			 can't answer, no turn starts and the start answers `503 \
-			 screening_unavailable`; retry it later. The watchdog hands the ticket to a \
-			 person if screening stays down. `429 hourly_cap` while the hourly turn cap \
-			 is reached, and for Discord-only contacts past its linked-first share. \
-			 `409 not_agent_owned`, `409 paused`, `409 closed`, `409 greeting_hold` \
-			 while a greeting-only ticket waits for the player's next message, `403` \
-			 when the ticket's mode is `off`."
+			 The note also comes when an hour passes without an answer. The backend \
+			 screens the ticket's player text first: when the classifier can't answer, \
+			 no turn starts and the start answers `503 screening_unavailable`; retry it \
+			 later. The watchdog hands the ticket to a person if screening stays down. \
+			 `429 hourly_cap` while the hourly turn cap is reached, and for \
+			 Discord-only contacts past its linked-first share. `409 not_agent_owned`, \
+			 `409 paused`, `409 closed`, `409 greeting_hold` while a greeting-only \
+			 ticket waits for the player's next message, `403` when the ticket's mode \
+			 is `off`."
 		)
 		.tag("support-agent")
 }
@@ -807,6 +808,20 @@ pub(super) async fn running(
 		.filter(support_agent_turns::Column::EndedAt.is_null())
 		.one(db)
 		.await
+}
+
+/// A filing turn that lost the ticket, or an answer to staff, must not keep the
+/// player waiting.
+fn moot(
+	open: &support_agent_turns::Model,
+	ticket: &support_tickets::Model,
+	now: DateTime<FixedOffset>
+) -> bool {
+	if open.whisper {
+		may_act(ticket, now)
+	} else {
+		open.filing && !filing::offered(ticket)
+	}
 }
 
 /// Ends a turn whose agent is gone.
@@ -1385,7 +1400,7 @@ pub(super) async fn start(
 	if stop_for_self_harm(&state, cipher, &settings, path.id).await? {
 		return Err(handed_off(SELF_HARM));
 	}
-	let caught_up = screening::catch_up(&state, path.id).await?;
+	let caught_up = screening::catch_up(&state, path.id, OnFlag::Act).await?;
 	if caught_up.handed {
 		return Err(handed_off(SCREENED));
 	}
@@ -1411,14 +1426,9 @@ pub(super) async fn start(
 	let mut ticket = ticket;
 	let mut expired = false;
 	if let Some(open) = open {
-		// A filing turn that lost the ticket, or an answer to staff, must not
-		// keep the player waiting.
-		let moot = if open.whisper {
-			may_act(&ticket, now.fixed_offset())
-		} else {
-			open.filing && !filing
-		};
-		if live(&open, now.fixed_offset(), agent) && !moot {
+		if live(&open, now.fixed_offset(), agent)
+			&& !moot(&open, &ticket, now.fixed_offset())
+		{
 			return Err(SupportError::conflict(
 				"turn_running",
 				"Another turn holds this ticket"
@@ -1960,6 +1970,21 @@ pub(super) mod tests {
 			ticket.id,
 			json!({ "from": from, "to": to, "reason": by })
 		)
+	}
+
+	#[tokio::test]
+	async fn a_players_turn_ends_a_running_answer_to_a_whisper() {
+		let Some((db, mut ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let mut turn = begin_turn(&db, &ticket, true).await;
+		turn.whisper = true;
+		let now = Utc::now().fixed_offset();
+		ticket.assignment = Some(SupportAssignment::Claimed);
+		ticket.whispered_at = Some(now);
+		assert!(!moot(&turn, &ticket, now));
+		ticket.info_gathering_since = Some(now);
+		assert!(moot(&turn, &ticket, now));
 	}
 
 	#[tokio::test]

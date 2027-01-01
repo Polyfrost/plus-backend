@@ -15,6 +15,7 @@ use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
+	DatabaseConnection,
 	DbErr,
 	EntityTrait,
 	QueryFilter,
@@ -29,6 +30,7 @@ use uuid::Uuid;
 use crate::{
 	api::{
 		ApiState,
+		permissions::perm,
 		settings::Settings,
 		support::{
 			SupportError,
@@ -37,7 +39,7 @@ use crate::{
 				filing::{self, NO_LIVE_TURN, lock_cutoff},
 				pacing::{self, Pick},
 				require_on,
-				tickets::sent_by_staff,
+				tickets::author_has,
 				turns::{
 					TurnBudget,
 					TurnStarted,
@@ -46,6 +48,7 @@ use crate::{
 					keeps_agent_off,
 					live,
 					lock_ticket,
+					may_act,
 					not_actionable,
 					running
 				}
@@ -55,7 +58,7 @@ use crate::{
 			guardrails,
 			messages,
 			persona,
-			screening,
+			screening::{self, OnFlag},
 			settings::SupportAgentSettings,
 			tickets
 		}
@@ -69,6 +72,8 @@ pub(super) const EVENT: &str = "answer_whisper";
 /// The first turn and two retries.
 const MAX_TURNS: usize = 3;
 const RETRY_AFTER: TimeDelta = TimeDelta::minutes(2);
+/// However long a stop lasts, staff hear within this that no answer came.
+const MAX_WAIT: TimeDelta = TimeDelta::hours(1);
 const WAITED: &str = "GREATEST(support_tickets.whispered_at, (SELECT MAX(a.ended_at) \
                       FROM support_agent_turns a WHERE a.ticket_id = \
                       support_tickets.id)) < $1";
@@ -98,7 +103,7 @@ pub(in crate::api::support) async fn sent(
 		|| ticket.status == SupportTicketStatus::Closed
 		|| ticket.assignment == Some(SupportAssignment::Agent)
 		|| ticket.whispered_at.is_some()
-		|| !sent_by_staff(db, whisper).await?
+		|| !author_has(db, whisper, perm::MANAGE_SUPPORT).await?
 	{
 		return Ok(ticket);
 	}
@@ -133,7 +138,7 @@ async fn unanswered(
 		.await?;
 	let mut from_staff = Vec::new();
 	for whisper in whispers {
-		if sent_by_staff(db, &whisper).await? {
+		if author_has(db, &whisper, perm::MANAGE_SUPPORT).await? {
 			from_staff.push(whisper);
 		}
 	}
@@ -214,15 +219,78 @@ pub(super) fn pending(agent: &SupportAgentSettings) -> Select<SupportTickets> {
 		.order_by_asc(support_tickets::Column::WhisperedAt)
 }
 
+/// What a flag may do on a ticket the agent reads. A whisper is no reason to
+/// act against the player.
+pub(super) async fn on_flag(
+	db: &impl ConnectionTrait,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> Result<OnFlag, DbErr> {
+	let now = Utc::now().fixed_offset();
+	let for_staff = match running(db, ticket.id)
+		.await?
+		.filter(|turn| live(turn, now, agent))
+	{
+		Some(turn) => turn.whisper,
+		None => !may_act(ticket, now) && !filing::offered(ticket)
+	};
+	Ok(if for_staff {
+		OnFlag::Withhold
+	} else {
+		OnFlag::Act
+	})
+}
+
+/// Gives up on whispers that waited too long, whatever held them up.
+async fn end_late(
+	db: &DatabaseConnection,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings
+) -> SupportResult<Vec<(support_tickets::Model, support_messages::Model)>> {
+	let late = (Utc::now() - MAX_WAIT).fixed_offset();
+	let found = pending(agent)
+		.filter(support_tickets::Column::WhisperedAt.lt(late))
+		.all(db)
+		.await?;
+	let mut told = Vec::new();
+	for waiting in found {
+		let txn = db.begin().await?;
+		let ticket = lock_ticket(&txn, waiting.id).await?;
+		let taken = running(&txn, ticket.id)
+			.await?
+			.is_some_and(|turn| live(&turn, Utc::now().fixed_offset(), agent));
+		if taken || !offered(&ticket) || ticket.whispered_at != waiting.whispered_at {
+			continue;
+		}
+		if unanswered(&txn, &ticket).await?.is_empty() {
+			wait_from(&txn, ticket, None).await?;
+		} else if let Begun::Refused {
+			note: Some(note), ..
+		} = give_up(&txn, cipher, ticket.clone(), copy::whisper_unanswered).await?
+		{
+			told.push((ticket, *note));
+		}
+		txn.commit().await?;
+	}
+	Ok(told)
+}
+
 /// Offers the turn again for whispers whose turn failed or that the agent never
 /// heard of.
 pub(in crate::api) async fn sweep(state: &ApiState) -> SupportResult<()> {
+	let settings = state.settings.get();
+	let cipher = state.support_runtime.cipher()?;
+	for (ticket, note) in
+		end_late(&state.database, cipher, &settings.support_agent).await?
+	{
+		state.support_runtime.staff_events().message(&ticket, &note);
+	}
 	if pacing::step() >= 3 || pacing::exhausted() {
 		return Ok(());
 	}
 	let waited =
 		Expr::cust_with_values(WAITED, [(Utc::now() - RETRY_AFTER).fixed_offset()]);
-	let tickets = pending(&state.settings.get().support_agent)
+	let tickets = pending(&settings.support_agent)
 		.filter(waited)
 		.all(&state.database)
 		.await?;
@@ -240,7 +308,7 @@ enum Begun {
 	},
 	Refused {
 		error: SupportError,
-		note: Option<support_messages::Model>
+		note: Option<Box<support_messages::Model>>
 	}
 }
 
@@ -260,8 +328,22 @@ async fn give_up(
 	let ticket = wait_from(db, ticket, None).await?;
 	Ok(Begun::Refused {
 		error: not_actionable(&ticket, Utc::now().fixed_offset()),
-		note: Some(note)
+		note: Some(Box::new(note))
 	})
+}
+
+/// Whether only people may work on the ticket.
+async fn kept_off(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model,
+	contact: &support_contacts::Model
+) -> SupportResult<bool> {
+	let now = Utc::now().fixed_offset();
+	Ok(contact.agent_cutoff_until.is_some_and(|until| until > now)
+		|| guardrails::human_only_category(ticket.category.as_deref(), agent)
+		|| keeps_agent_off(db, cipher, agent, ticket).await?)
 }
 
 /// Takes the turn lock, or says why not. It never hands the ticket off,
@@ -300,11 +382,7 @@ async fn begin(
 		let ticket = wait_from(db, ticket, None).await?;
 		return Ok(Begun::refused(not_actionable(&ticket, at)));
 	};
-	let cut_off = contact.agent_cutoff_until.is_some_and(|until| until > at);
-	if cut_off
-		|| guardrails::human_only_category(ticket.category.as_deref(), agent)
-		|| keeps_agent_off(db, cipher, agent, &ticket).await?
-	{
+	if kept_off(db, cipher, agent, &ticket, contact).await? {
 		return give_up(db, cipher, ticket, copy::whisper_kept_off).await;
 	}
 	let tries = SupportAgentTurns::find()
@@ -379,7 +457,14 @@ pub(super) async fn start(
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	usable(&peek)?;
-	let screened = screening::catch_up(state, ticket_id).await?;
+	let contact = contacts::by_id(&state.database, peek.contact_id)
+		.await?
+		.ok_or(SupportError::NotFound)?;
+	// The classifier never gets to see a ticket that only people may read.
+	let unscreened = kept_off(&state.database, cipher, agent, &peek, &contact).await?
+		|| screening::catch_up(state, ticket_id, OnFlag::Withhold)
+			.await?
+			.pending > 0;
 	let txn = state.database.begin().await?;
 	let ticket = lock_ticket(&txn, ticket_id).await?;
 	usable(&ticket)?;
@@ -393,7 +478,7 @@ pub(super) async fn start(
 		ticket.clone(),
 		&contact,
 		run_id,
-		screened.pending > 0
+		unscreened
 	)
 	.await?;
 	txn.commit().await?;
@@ -432,23 +517,19 @@ pub(super) async fn start(
 
 #[cfg(test)]
 mod tests {
-	use sea_orm::{DatabaseConnection, PaginatorTrait};
+	use sea_orm::PaginatorTrait;
 	use serde_json::json;
 
 	use super::*;
-	use crate::api::{
-		permissions::perm,
-		support::{
-			agent::turns::{
-				hold_any,
-				hold_filing,
-				hold_turn,
-				may_act,
-				tests::{finish_turn, scratch_ticket, test_cipher}
-			},
-			ownership::{self, Owner},
-			settings::AgentMode
-		}
+	use crate::api::support::{
+		agent::turns::{
+			hold_any,
+			hold_filing,
+			hold_turn,
+			tests::{finish_turn, scratch_ticket, test_cipher}
+		},
+		ownership::{self, Owner},
+		settings::AgentMode
 	};
 
 	async fn run(db: &DatabaseConnection, sql: &str) {
@@ -576,6 +657,12 @@ mod tests {
 			("'claimed'", "open", perm::MANAGE_SUPPORT, true),
 			("NULL", "resolved", perm::MANAGE_SUPPORT, true),
 			("'claimed'", "open", perm::SUPPORT_DEV, false),
+			(
+				"'claimed'",
+				"open",
+				perm::SUPPORT_DEV | perm::VIEW_SUPPORT,
+				false
+			),
 			("'agent'", "open", perm::MANAGE_SUPPORT, false),
 			("'claimed'", "closed", perm::MANAGE_SUPPORT, false)
 		] {
@@ -680,6 +767,35 @@ mod tests {
 		else {
 			panic!("a fourth turn started");
 		};
+		assert!(note.internal);
+		assert!(!is_pending(&db, id).await);
+	}
+
+	#[tokio::test]
+	async fn a_whisper_nobody_could_answer_ends_in_a_note_after_an_hour() {
+		let Some((db, ticket)) = claimed().await else {
+			return;
+		};
+		let id = ticket.id;
+		let told = async || {
+			end_late(&db, &test_cipher(), &SupportAgentSettings::default())
+				.await
+				.expect("test step")
+				.into_iter()
+				.find(|(ticket, _)| ticket.id == id)
+		};
+		whisper(&db, id, perm::MANAGE_SUPPORT).await;
+		assert!(told().await.is_none());
+		assert!(is_pending(&db, id).await);
+		run(
+			&db,
+			&format!(
+				"UPDATE support_tickets SET whispered_at = whispered_at - interval '2 \
+				 hours' WHERE id = '{id}'"
+			)
+		)
+		.await;
+		let (_, note) = told().await.expect("a note to staff");
 		assert!(note.internal);
 		assert!(!is_pending(&db, id).await);
 	}

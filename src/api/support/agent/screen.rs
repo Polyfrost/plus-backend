@@ -18,7 +18,8 @@ use crate::api::{
 			AgentCaller,
 			AgentTicketPath,
 			require_on,
-			turns::{may_read, not_actionable}
+			turns::{may_read, not_actionable},
+			whisper
 		},
 		screening::{self, Item, Mode, Probe, filter::without_hidden},
 		tickets
@@ -48,7 +49,8 @@ pub(super) fn screen_doc(op: TransformOperation) -> TransformOperation {
 			 local filter, then the moderation classifier. Clean answers `{clean: true, \
 			 digest}` with the digest escaped and wrapped as `<untrusted \
 			 source=\"log\">`. A hit answers `{clean: false}`, writes a `screen` event \
-			 and hands the ticket to a person with reason `screened`. Pass the log's \
+			 and hands the ticket to a person with reason `screened`; in a \
+			 `whisper_only` turn it only answers `{clean: false}`. Pass the log's \
 			 `attachment_id` so one log flags once. `503 screening_unavailable` when \
 			 the classifier can't answer: the turn fails like any other, without \
 			 counting toward the circuit breaker. `409 not_agent_owned` when the agent \
@@ -84,7 +86,9 @@ pub(super) async fn screen(
 	}
 	let item = Item::digest(body.attachment_id, &text);
 	let probe = Probe::new(item.clone(), text.clone(), Mode::Full);
-	let screened = screening::screen(&state, &ticket, vec![probe], true).await?;
+	let on_flag =
+		whisper::on_flag(&state.database, &settings.support_agent, &ticket).await?;
+	let screened = screening::screen(&state, &ticket, vec![probe], true, on_flag).await?;
 	if screened.flagged > 0 {
 		return Ok(Json(DigestScreened {
 			clean: false,

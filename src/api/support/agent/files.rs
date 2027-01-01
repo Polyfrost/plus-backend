@@ -27,7 +27,7 @@ use crate::api::{
 		attachments::{download_only, extension, is_binary, is_media_type},
 		copy,
 		redaction,
-		screening::{self, Item, Known, Mode, Probe, Seen},
+		screening::{self, Item, Known, Mode, OnFlag, Probe, Seen},
 		staff::attachments::{discord_bytes, stored_bytes}
 	}
 };
@@ -405,15 +405,19 @@ pub(super) async fn slice(
 	let cap = usize::try_from(left).unwrap_or(usize::MAX);
 	let piece = cut(&text, query.from, query.to, grep, cap);
 	let item = Item::log_slice(attachment.id);
-	let withheld = match Known::load(db, &[&item]).await?.seen(&item, &piece.text) {
-		Seen::Clean => false,
-		Seen::Withheld => true,
-		Seen::Unscreened => {
-			let probe = Probe::new(item.clone(), piece.text.clone(), Mode::Log);
-			screening::screen(&state, &ticket, vec![probe], false)
-				.await?
-				.flagged > 0
-		}
+	let on_flag = if held.turn.whisper {
+		OnFlag::Withhold
+	} else {
+		OnFlag::Act
+	};
+	let known = Known::load(db, &[&item]).await?;
+	let withheld = if known.settled(&item, &piece.text, on_flag) {
+		known.seen(&item, &piece.text) == Seen::Withheld
+	} else {
+		let probe = Probe::new(item.clone(), piece.text.clone(), Mode::Log);
+		screening::screen(&state, &ticket, vec![probe], false, on_flag)
+			.await?
+			.flagged > 0
 	};
 	if withheld {
 		return Ok(Json(LogSlice {

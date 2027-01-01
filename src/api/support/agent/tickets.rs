@@ -642,14 +642,22 @@ pub(super) async fn sent_by_staff(
 	db: &impl ConnectionTrait,
 	message: &support_messages::Model
 ) -> SupportResult<bool> {
+	author_has(db, message, STAFF_BITS).await
+}
+
+/// Whether someone on staff wrote it who holds one of `bits` now.
+pub(super) async fn author_has(
+	db: &impl ConnectionTrait,
+	message: &support_messages::Model,
+	bits: u64
+) -> SupportResult<bool> {
 	let Some(id) = message
 		.author_user_id
 		.filter(|_| message.author_kind == SupportAuthorKind::Staff)
 	else {
 		return Ok(false);
 	};
-	let bits = union(&roles_of(db, id).await?);
-	Ok(bits & (perm::ADMINISTRATOR | STAFF_BITS) != 0)
+	Ok(union(&roles_of(db, id).await?) & (perm::ADMINISTRATOR | bits) != 0)
 }
 
 pub(super) fn shown_to_agent(row: &support_messages::Model) -> bool {
