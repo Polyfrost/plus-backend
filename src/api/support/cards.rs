@@ -125,25 +125,6 @@ impl Card {
 
 	pub(super) fn parts(&self, body: &str) -> usize { self.split(body).len() }
 
-	/// The messages `content` became on Discord, or nothing when it was one.
-	/// `sent` is the text that was split. `content` can start with a line about
-	/// the AI that `sent` leaves out.
-	pub(super) fn line_messages(&self, content: &str, sent: &str) -> Vec<String> {
-		let Some(intro) = content.strip_suffix(sent).filter(|_| self.lines) else {
-			return Vec::new();
-		};
-		let text = Self {
-			lines: true,
-			..Self::default()
-		};
-		let mut messages = text.split(sent);
-		if messages.len() < 2 {
-			return Vec::new();
-		}
-		messages[0].insert_str(0, intro);
-		messages
-	}
-
 	fn split(&self, body: &str) -> Vec<String> {
 		let lines = if self.lines {
 			by_line(body)
