@@ -78,7 +78,7 @@ use crate::{
 			escalation,
 			events,
 			fix_wait::WAITING_FIX,
-			guardrails::{self, HUMAN, HUMAN_ONLY, SELF_HARM},
+			guardrails::{self, APPEAL, HUMAN, HUMAN_ONLY, SELF_HARM},
 			held,
 			incidents,
 			messages,
@@ -896,8 +896,44 @@ pub(super) async fn staff_whispered(
 	Ok(false)
 }
 
+/// Staff can't handle Urchin appeals, so the category doesn't keep the agent off
+/// those.
+async fn category_needs_person(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	ticket: &support_tickets::Model
+) -> SupportResult<bool> {
+	let category = ticket.category.as_deref();
+	if !guardrails::human_only_category(category, agent) {
+		return Ok(false);
+	}
+	if category != Some(APPEAL) {
+		return Ok(true);
+	}
+	let rows = SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::Internal.eq(false))
+		.filter(support_messages::Column::AwaitingChoice.eq(false))
+		.filter(support_messages::Column::DeletedAt.is_null())
+		.all(db)
+		.await?;
+	let mut said = String::new();
+	for row in rows {
+		let Ok(text) = cipher.decrypt(&row.content) else {
+			return Ok(true);
+		};
+		said.push_str(&text);
+		said.push('\n');
+	}
+	Ok(!guardrails::about_urchin(&said))
+}
+
+#[expect(clippy::too_many_arguments, reason = "everything that can stop a turn")]
 async fn stop_for(
 	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	contact: &support_contacts::Model,
@@ -922,7 +958,7 @@ async fn stop_for(
 	if let Some(reason) = person {
 		return Ok(Some(Stop::HandOff(reason)));
 	}
-	if guardrails::human_only_category(ticket.category.as_deref(), agent) {
+	if category_needs_person(db, cipher, agent, ticket).await? {
 		return Ok(Some(Stop::HandOff(HUMAN_ONLY)));
 	}
 	if ticket.assignment == Some(SupportAssignment::Agent) {
@@ -1025,18 +1061,20 @@ async fn repeat_contact(
 /// project changed. `first` is whether it had no category before.
 pub(in crate::api) async fn category_stop(
 	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model,
 	first: bool
-) -> Result<Option<&'static str>, DbErr> {
-	let category = ticket.category.as_deref();
-	if guardrails::human_only_category(category, agent) {
+) -> SupportResult<Option<&'static str>> {
+	if category_needs_person(db, cipher, agent, ticket).await? {
 		return Ok(Some(HUMAN_ONLY));
 	}
 	if let Some(reason) = repeat_contact(db, ticket).await? {
 		return Ok(Some(reason));
 	}
-	if first && pacing::paces(category) && agent_stint(db, ticket).await?.intake {
+	if first
+		&& pacing::paces(ticket.category.as_deref())
+		&& agent_stint(db, ticket).await?.intake {
 		return Ok(Some("pacing"));
 	}
 	Ok(None)
@@ -1403,7 +1441,8 @@ pub(super) async fn start(
 			&& hourly >= agent.caps.linked_first_turns());
 	let pick = pacing::pick(&txn, agent, Some(&ticket), now).await?;
 	let (person, first_request) = person_stop(&txn, cipher, agent, &ticket).await?;
-	let mut stop = stop_for(&txn, agent, &ticket, &contact, &pick, person, now).await?;
+	let mut stop =
+		stop_for(&txn, cipher, agent, &ticket, &contact, &pick, person, now).await?;
 	if stop.is_none() && !filing && expired && failed_twice(&txn, &ticket).await? {
 		stop = Some(Stop::HandOff("agent_error"));
 	}
@@ -2157,6 +2196,27 @@ pub(super) mod tests {
 				.await
 				.expect("test step");
 			assert_eq!(kept, expected, "{text}");
+		}
+	}
+
+	#[tokio::test]
+	async fn an_urchin_ticket_filed_under_appeal_stays_with_the_agent() {
+		let (cipher, agent) = (test_cipher(), sending());
+		let Some((db, mut ticket)) = scratch_ticket().await else {
+			return;
+		};
+		ticket.category = Some(APPEAL.to_owned());
+		for (text, expected) in [
+			("how long do appeals take", Some(HUMAN_ONLY)),
+			("im a marked cheater on urchin", None),
+			("any update?", None),
+			("can you also lift my hypixel ban", Some(HUMAN_ONLY))
+		] {
+			say(&db, &ticket, SupportAuthorKind::Contact, text).await;
+			let stop = category_stop(&db, &cipher, &agent, &ticket, false)
+				.await
+				.expect("test step");
+			assert_eq!(stop, expected, "{text}");
 		}
 	}
 

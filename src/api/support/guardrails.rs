@@ -123,6 +123,7 @@ const MONEY_GIFTS: &[&str] = &[
 	"free of charge",
 	"on the house"
 ];
+pub(super) const APPEAL: &str = "appeal";
 const NOT_URCHIN: &[&str] = &[
 	"polyfrost",
 	"polyplus",
@@ -435,7 +436,7 @@ pub(super) fn wants_person(text: &str, agent: &SupportAgentSettings) -> bool {
 }
 
 /// Urchin is a third-party tag service, so staff can't handle its appeals.
-fn about_urchin(text: &str) -> bool {
+pub(super) fn about_urchin(text: &str) -> bool {
 	let words = phrase_words(text);
 	words.iter().any(|word| word == "urchin")
 		&& !words.iter().any(|word| NOT_URCHIN.contains(&word.as_str()))
@@ -449,7 +450,7 @@ pub(super) fn person_reason(
 		Some(SELF_HARM)
 	} else if agent.human_only_keywords.iter().any(|keyword| {
 		has_phrase(text, slice::from_ref(keyword))
-			&& !(keyword.trim().eq_ignore_ascii_case("appeal") && about_urchin(text))
+			&& !(keyword.trim().eq_ignore_ascii_case(APPEAL) && about_urchin(text))
 	}) {
 		Some(HUMAN_ONLY)
 	} else if wants_person(text, agent) {
