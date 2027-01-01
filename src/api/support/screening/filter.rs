@@ -7,6 +7,7 @@ const BLOB_CHARS: usize = 256;
 const REPEATED_RUN: usize = 400;
 const REPEATED_LINES: usize = 20;
 const REPEATED_WORDS: usize = 100;
+pub(super) const JAILBREAK: &str = "jailbreak";
 const ZWJ: char = '\u{200D}';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,7 @@ pub(in crate::api) fn without_hidden(text: &str) -> String {
 		.collect()
 }
 
-fn normalized(text: &str) -> String {
+pub(super) fn normalized(text: &str) -> String {
 	without_hidden(text)
 		.to_lowercase()
 		.split_whitespace()
@@ -81,9 +82,7 @@ fn jailbreak(text: &str, list: &[String]) -> Option<Hit> {
 		.map(|entry| normalized(entry))
 		.filter(|entry| !entry.is_empty())
 		.any(|entry| text.contains(&entry))
-		.then_some(Hit {
-			reason: "jailbreak"
-		})
+		.then_some(Hit { reason: JAILBREAK })
 }
 
 fn blob_char(character: char) -> bool {

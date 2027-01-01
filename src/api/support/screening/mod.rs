@@ -3,6 +3,7 @@ pub(in crate::api) mod filter;
 
 use std::{
 	collections::{HashMap, HashSet},
+	slice,
 	sync::Arc,
 	time::Duration
 };
@@ -116,6 +117,13 @@ const UPSERT_SQL: &str =
 	 END, text_hash = EXCLUDED.text_hash, screened_at = EXCLUDED.screened_at, \
 	 updated_at = now()";
 
+const CLEARED_PHRASES_SQL: &str =
+	"SELECT DISTINCT p.phrase FROM support_events c JOIN support_events f ON \
+	 f.ticket_id = c.ticket_id AND f.kind = c.kind AND f.id::text = c.data->>'event_id' \
+	 CROSS JOIN LATERAL jsonb_array_elements_text(f.data->'phrases') AS p(phrase) WHERE \
+	 c.ticket_id = $1 AND c.kind = 'screen' AND c.data->>'action' = 'cleared' AND \
+	 c.data->>'source' IN ('log_slice', 'digest') AND c.data->>'attachment_id' = $2";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::api) struct Item {
 	source: &'static str,
@@ -198,6 +206,14 @@ impl Item {
 			id: json!(ticket_id)
 		}
 	}
+
+	fn log_attachment(&self) -> Option<&str> {
+		if matches!(self.source, LOG_SLICE | DIGEST) && self.field == "attachment_id" {
+			self.id.as_str()
+		} else {
+			None
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,8 +240,7 @@ impl Probe {
 		}
 	}
 
-	fn local(&self, screening: &AgentScreening) -> Option<Hit> {
-		let list = &screening.jailbreak_list;
+	fn local(&self, list: &[String]) -> Option<Hit> {
 		match self.mode {
 			Mode::Full => filter::check(&self.text, list),
 			Mode::Log => filter::check_log(&self.text, list),
@@ -236,6 +251,58 @@ impl Probe {
 				})
 		}
 	}
+}
+
+#[derive(Debug, FromQueryResult)]
+struct ClearedPhrase {
+	phrase: String
+}
+
+/// Checks a probe with the local filter. Every read of a log is a different
+/// text, so a cleared flag covers its phrases in that whole file, not only the
+/// lines that were read.
+async fn local_hit(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid,
+	probe: &Probe,
+	list: &[String]
+) -> Result<Option<(Hit, Vec<String>)>, DbErr> {
+	let Some(found) = probe.local(list) else {
+		return Ok(None);
+	};
+	let Some(attachment) = probe.item.log_attachment() else {
+		return Ok(Some((found, Vec::new())));
+	};
+	if found.reason != filter::JAILBREAK {
+		return Ok(Some((found, Vec::new())));
+	}
+	let cleared: HashSet<String> = ClearedPhrase::find_by_statement(
+		Statement::from_sql_and_values(DbBackend::Postgres, CLEARED_PHRASES_SQL, [
+			ticket_id.into(),
+			attachment.into()
+		])
+	)
+	.all(db)
+	.await?
+	.into_iter()
+	.map(|row| row.phrase)
+	.collect();
+	let open: Vec<String> = list
+		.iter()
+		.map(|entry| filter::normalized(entry))
+		.filter(|entry| !cleared.contains(entry))
+		.collect();
+	Ok(probe.local(&open).map(|found| {
+		let phrases = open
+			.into_iter()
+			.filter(|entry| {
+				probe
+					.local(slice::from_ref(entry))
+					.is_some_and(|hit| hit.reason == filter::JAILBREAK)
+			})
+			.collect();
+		(found, phrases)
+	}))
 }
 
 fn hash(text: &str) -> String { sha256_hex(text.as_bytes()) }
@@ -371,6 +438,7 @@ struct Flag {
 	layer: i16,
 	layer_name: &'static str,
 	reason: &'static str,
+	phrases: Vec<String>,
 	refused: bool
 }
 
@@ -444,13 +512,16 @@ pub(in crate::api) async fn screen(
 			continue;
 		}
 		let text_hash = hash(&probe.text);
-		if let Some(found) = probe.local(screening) {
+		if let Some((found, phrases)) =
+			local_hit(db, ticket.id, probe, &screening.jailbreak_list).await?
+		{
 			flags.push(Flag {
 				item: probe.item.clone(),
 				hash: text_hash,
 				layer: LOCAL,
 				layer_name: layer_name(LOCAL, probe.mode),
 				reason: found.reason,
+				phrases,
 				refused: false
 			});
 			continue;
@@ -491,6 +562,7 @@ pub(in crate::api) async fn screen(
 				layer: CLASSIFIER,
 				layer_name: CLASSIFIER_NAME,
 				reason,
+				phrases: Vec::new(),
 				refused: false
 			}),
 			Ok(Verdict::Refused) => flags.push(Flag {
@@ -499,6 +571,7 @@ pub(in crate::api) async fn screen(
 				layer: CLASSIFIER,
 				layer_name: CLASSIFIER_NAME,
 				reason: REFUSED,
+				phrases: Vec::new(),
 				refused: true
 			}),
 			Err(why) => {
@@ -652,6 +725,9 @@ async fn record_flags(
 					"source": flag.item.source,
 				});
 				data[flag.item.field] = flag.item.id.clone();
+				if !flag.phrases.is_empty() {
+					data["phrases"] = json!(flag.phrases);
+				}
 				Some(events::write(&txn, ticket.id, None, SCREEN_EVENT, data).await?)
 			}
 		};
@@ -835,4 +911,84 @@ pub(in crate::api) fn spawn_screening_worker(state: ApiState, wake: Arc<Notify>)
 			}
 		}
 	});
+}
+
+#[cfg(test)]
+mod tests {
+	use migrations::{Migrator, MigratorTrait};
+	use sea_orm::{ConnectionTrait, Database};
+	use serde_json::json;
+	use uuid::Uuid;
+
+	use super::{Item, Mode, Probe, SCREEN_EVENT, events, local_hit};
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn a_cleared_phrase_stays_cleared_in_that_log() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let (ticket, log) = (Uuid::new_v4(), Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{ticket}', \
+			 '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, status) \
+			 VALUES ('{ticket}', '{ticket}', 'discord', 'open')"
+		))
+		.await
+		.expect("test step");
+		let list = ["You are now".to_owned(), "developer mode".to_owned()];
+		let phrases = async |item: Item, text: &str, mode: Mode| {
+			local_hit(&db, ticket, &Probe::new(item, text, mode), &list)
+				.await
+				.expect("test step")
+				.map(|(_, phrases)| phrases)
+		};
+		let slice = "[CHAT] You are now in the lobby";
+		let found = phrases(Item::log_slice(log), slice, Mode::Log).await;
+		assert_eq!(found, Some(vec!["you are now".to_owned()]));
+
+		let flagged = events::write(
+			&db,
+			ticket,
+			None,
+			SCREEN_EVENT,
+			json!({ "action": "flagged", "source": "log_slice", "attachment_id": log, "phrases": found })
+		)
+		.await
+		.expect("test step");
+		let later = "[CHAT] You are now flying";
+		assert!(
+			phrases(Item::log_slice(log), later, Mode::Log)
+				.await
+				.is_some()
+		);
+
+		events::write(
+			&db,
+			ticket,
+			None,
+			SCREEN_EVENT,
+			json!({ "action": "cleared", "source": "log_slice", "attachment_id": log, "event_id": flagged })
+		)
+		.await
+		.expect("test step");
+		assert_eq!(phrases(Item::log_slice(log), later, Mode::Log).await, None);
+		assert_eq!(
+			phrases(
+				Item::log_slice(log),
+				"[CHAT] You are now in developer mode",
+				Mode::Log
+			)
+			.await,
+			Some(vec!["developer mode".to_owned()])
+		);
+		assert!(
+			phrases(Item::log_slice(Uuid::new_v4()), later, Mode::Log)
+				.await
+				.is_some()
+		);
+		assert!(phrases(Item::message(1), later, Mode::Full).await.is_some());
+	}
 }
