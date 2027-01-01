@@ -297,9 +297,10 @@ pub(super) fn subscribe_doc(op: TransformOperation) -> TransformOperation {
 			 already saved moves to you. Each person keeps at most 10 subscriptions; \
 			 the oldest go first. `503 push_not_configured` when the server has no \
 			 VAPID keys. Pushes carry `kind`, `title`, `body`, `ticket_id`, `number`, \
-			 `alert_id`, `alert_kind` and `folded`; open the ticket, or the feed for an \
-			 alert. Requires `VIEW_SUPPORT`, `MANAGE_SUPPORT`, `SUPPORT_DEV` or \
-			 `MANAGE_ISSUES`; `MANAGE_ISSUES` alone gets only `issue_alert` pushes."
+			 `alert_id`, `alert_kind`, `folded` and `sent_at` (in milliseconds); open \
+			 the ticket, or the feed for an alert. Requires `VIEW_SUPPORT`, \
+			 `MANAGE_SUPPORT`, `SUPPORT_DEV` or `MANAGE_ISSUES`; `MANAGE_ISSUES` alone \
+			 gets only `issue_alert` pushes."
 		)
 		.tag("support")
 }
