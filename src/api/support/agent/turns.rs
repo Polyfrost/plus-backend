@@ -787,12 +787,16 @@ pub(super) async fn answers_request(
 }
 
 /// How many replies the player got from the agent since the last reopen, once there
-/// are enough that the agent has to judge whether going on helps.
+/// are enough that the agent has to judge whether going on helps. Only on its own
+/// tickets, since it can't hand off any other.
 pub(super) async fn reply_check_in(
 	db: &impl ConnectionTrait,
 	agent: &SupportAgentSettings,
 	ticket: &support_tickets::Model
 ) -> Result<Option<u64>, DbErr> {
+	if ticket.assignment != Some(SupportAssignment::Agent) {
+		return Ok(None);
+	}
 	let reopened = last_reopen(db, ticket.id).await?;
 	let replies = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket.id))
@@ -819,7 +823,9 @@ pub(super) async fn over_caps(
 		&& ticket.incident_id.is_none()
 	{
 		let given = agent_stint(db, ticket).await?.since;
-		let since = last_reopen(db, ticket.id).await?.map_or(given, |reopened| reopened.max(given));
+		let since = last_reopen(db, ticket.id)
+			.await?
+			.map_or(given, |reopened| reopened.max(given));
 		let paused = paused_ownership(db, ticket.id, since, now.fixed_offset()).await?;
 		if now.fixed_offset() - since - paused
 			> TimeDelta::days(i64::from(caps.ownership_days))
@@ -1927,6 +1933,14 @@ pub(super) mod tests {
 				.expect("test step");
 			assert_eq!(stop, None);
 		}
+		let claimed = support_tickets::Model {
+			assignment: Some(SupportAssignment::Claimed),
+			..ticket
+		};
+		let check_in = reply_check_in(&db, &agent, &claimed)
+			.await
+			.expect("test step");
+		assert_eq!(check_in, None);
 	}
 
 	pub(in crate::api::support::agent) fn test_cipher() -> MessageCipher {

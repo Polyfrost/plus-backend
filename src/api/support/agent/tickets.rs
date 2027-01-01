@@ -448,11 +448,12 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 started by the player's first request for a person hasn't answered it: the \
 			 agent has sent nothing yet, and this is its one turn before the ticket \
 			 goes to a person. `reply_check_in` is how many replies the agent has sent \
-			 since the ticket was last reopened, set once that reaches \
-			 `support_agent.caps.replies_per_ticket`: the agent then decides each turn \
-			 whether to go on or hand off. `filing_only` is true when staff have the ticket and the \
-			 turn is only there to file or link the bug. `409 not_agent_owned` when the \
-			 agent can't act on the ticket, `403` when its mode is `off`."
+			 since the ticket was last reopened, set on the agent's own tickets once \
+			 that reaches `support_agent.caps.replies_per_ticket`: the agent then \
+			 decides each turn whether to go on or hand off. `filing_only` is true when \
+			 staff have the ticket and the turn is only there to file or link the bug. \
+			 `409 not_agent_owned` when the agent can't act on the ticket, `403` when \
+			 its mode is `off`."
 		)
 		.tag("support-agent")
 }
