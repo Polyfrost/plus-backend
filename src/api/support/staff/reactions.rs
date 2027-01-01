@@ -265,16 +265,18 @@ mod tests {
 		ConnectionTrait,
 		Database,
 		DatabaseConnection,
+		DbBackend,
 		EntityTrait,
 		QueryFilter,
 		QueryOrder,
-		Set
+		Set,
+		Statement
 	};
 	use serde_json::{Value, json};
 	use uuid::Uuid;
 
 	use super::{Reaction, react, stream_body, undo};
-	use crate::api::support::{SupportError, tickets};
+	use crate::api::support::{SupportError, deliveries, stream::DUE, tickets};
 
 	struct Setup {
 		db: DatabaseConnection,
@@ -374,6 +376,46 @@ mod tests {
 			.await
 			.expect("test step");
 		assert_eq!(before, after);
+	}
+
+	#[tokio::test]
+	async fn a_reply_does_not_wait_behind_a_reaction() {
+		let Some(setup) = Setup::new().await else {
+			return;
+		};
+		let id = setup.messages().await[0].id;
+		let first = setup.set(id, Some(Reaction::ThumbsUp)).await;
+		assert!(first.is_ok());
+		let player = setup.sent().await[0].discord_user_id.clone();
+		deliveries::enqueue(
+			&setup.db,
+			player.as_deref(),
+			SupportDeliveryKind::Deliver,
+			json!({}),
+			Some(setup.ticket),
+			None
+		)
+		.await
+		.expect("test step");
+		let second = setup.set(id, Some(Reaction::Heart)).await;
+		assert!(second.is_ok());
+		let due = SupportDeliveries::find()
+			.from_raw_sql(Statement::from_sql_and_values(DbBackend::Postgres, DUE, [
+				i64::MAX.into(),
+				Vec::<Uuid>::new().into()
+			]))
+			.all(&setup.db)
+			.await
+			.expect("test step");
+		let kinds: Vec<_> = due
+			.into_iter()
+			.filter(|row| row.ticket_id == Some(setup.ticket))
+			.map(|row| row.kind)
+			.collect();
+		assert_eq!(kinds, [
+			SupportDeliveryKind::React,
+			SupportDeliveryKind::Deliver
+		]);
 	}
 
 	#[tokio::test]

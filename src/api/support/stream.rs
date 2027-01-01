@@ -92,8 +92,6 @@ const MAX_UNANSWERED: u32 = 3;
 const FILE_LINK_SECS: u32 = 15 * 60;
 const BATCH: u64 = 100;
 const MAX_ATTEMPTS: i32 = 10;
-/// A player's replies wait behind their reactions, so those give up early.
-const MAX_REACT_ATTEMPTS: i32 = 3;
 const MAX_BACKOFF_SECS: i64 = 300;
 const RETRYABLE: &[&str] = &[
 	"rate_limited",
@@ -413,7 +411,7 @@ impl<E: Into<SupportError>> From<E> for SendError {
 	fn from(error: E) -> Self { Self::Support(error.into()) }
 }
 
-const DUE: &str = "SELECT d.id, d.discord_user_id, d.kind::text AS kind, \
+pub(super) const DUE: &str = "SELECT d.id, d.discord_user_id, d.kind::text AS kind, \
                    d.payload,
 	d.message_id, d.ticket_id, d.status::text AS status, d.attempts, d.last_error,
 	d.next_attempt_at, d.created_at, d.acked_at
@@ -425,6 +423,7 @@ const DUE: &str = "SELECT d.id, d.discord_user_id, d.kind::text AS kind, \
 		WHERE o.status = 'pending'
 		AND o.discord_user_id = d.discord_user_id
 		AND (o.created_at, o.id) < (d.created_at, d.id)
+		AND (o.kind <> 'react' OR d.kind = 'react')
 	)
 	ORDER BY d.created_at, d.id
 	LIMIT $1";
@@ -630,19 +629,6 @@ async fn handle_text(
 	process_ack(state, ack).await
 }
 
-fn should_retry(kind: SupportDeliveryKind, error: &str, attempts: i32) -> bool {
-	let (gone_is_final, max) = match kind {
-		SupportDeliveryKind::React => (true, MAX_REACT_ATTEMPTS),
-		SupportDeliveryKind::Refresh | SupportDeliveryKind::Panel => (true, MAX_ATTEMPTS),
-		SupportDeliveryKind::Deliver
-		| SupportDeliveryKind::Edit
-		| SupportDeliveryKind::Delete => (false, MAX_ATTEMPTS)
-	};
-	RETRYABLE.contains(&error)
-		&& !(gone_is_final && error == UNKNOWN_MESSAGE)
-		&& attempts + 1 < max
-}
-
 async fn process_ack(state: &ApiState, ack: Ack) -> SupportResult<()> {
 	let Some(peek) = SupportDeliveries::find_by_id(ack.delivery_id)
 		.one(&state.database)
@@ -696,7 +682,15 @@ async fn process_ack(state: &ApiState, ack: Ack) -> SupportResult<()> {
 		}
 		Some(error) => {
 			let id = row.id;
-			if should_retry(row.kind, &error, row.attempts) {
+			let retry = RETRYABLE.contains(&error.as_str())
+				&& !(matches!(
+					row.kind,
+					SupportDeliveryKind::Refresh
+						| SupportDeliveryKind::Panel
+						| SupportDeliveryKind::React
+				) && error == UNKNOWN_MESSAGE)
+				&& row.attempts + 1 < MAX_ATTEMPTS;
+			if retry {
 				let attempts = row.attempts + 1;
 				let backoff = (1_i64 << attempts.min(9)).min(MAX_BACKOFF_SECS);
 				let mut active: support_deliveries::ActiveModel = row.into();
@@ -1292,21 +1286,9 @@ async fn finish_intake(
 
 #[cfg(test)]
 mod tests {
-	use entities::sea_orm_active_enums::SupportDeliveryKind;
 	use serde_json::json;
 
-	use super::{FORBIDDEN, ServiceEvent, UNKNOWN_MESSAGE, should_retry};
-
-	#[test]
-	fn a_reaction_gives_up_long_before_a_reply() {
-		let (react, deliver) = (SupportDeliveryKind::React, SupportDeliveryKind::Deliver);
-		assert!(should_retry(react, "transient", 1));
-		assert!(!should_retry(react, "transient", 2));
-		assert!(should_retry(deliver, "transient", 2));
-		assert!(!should_retry(react, UNKNOWN_MESSAGE, 0));
-		assert!(should_retry(deliver, UNKNOWN_MESSAGE, 0));
-		assert!(!should_retry(react, FORBIDDEN, 0));
-	}
+	use super::ServiceEvent;
 
 	#[test]
 	fn only_an_explicit_null_says_a_player_left() {
