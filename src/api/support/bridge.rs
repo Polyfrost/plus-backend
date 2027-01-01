@@ -305,8 +305,8 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 					 connection is served. The server sends JSON items with a `type`: \
 					 `DeliverMessage`, `EditMessage`, `DeleteMessage`, \
 					 `ReactMessage`, `RefreshAttachment` and `PostPanel` carry a \
-					 `delivery_id`, and each needs an ack. `ReactMessage` takes \
-					 the emoji in `remove` off, then puts the one in `add` on. \
+					 `delivery_id`, and each needs an ack. `ReactMessage` puts \
+					 the emoji in `add` on, then takes the one in `remove` off. \
 					 `DeliverMessage` and `EditMessage` carry \
 					 `content` and button rows in `components`, or a whole \
 					 Components V2 card in `components` when the text is over \

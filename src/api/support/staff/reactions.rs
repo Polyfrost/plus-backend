@@ -22,8 +22,8 @@ use sea_orm::{
 	ConnectionTrait,
 	DbErr,
 	EntityTrait,
-	PaginatorTrait,
 	QueryFilter,
+	QueryOrder,
 	QuerySelect,
 	Set,
 	TransactionTrait
@@ -176,8 +176,6 @@ async fn react(
 		SupportDeliveryKind::React,
 		json!({
 			"discord_message_id": discord_message_id,
-			"add": reaction.map(Reaction::emoji),
-			"remove": previous.map(Reaction::emoji),
 			"reaction": reaction,
 			"previous": previous,
 		}),
@@ -196,50 +194,60 @@ async fn react(
 	Ok(updated)
 }
 
+fn named(payload: &Value, key: &str) -> Option<Reaction> {
+	payload
+		.get(key)
+		.and_then(Value::as_str)
+		.and_then(Reaction::parse)
+}
+
+pub(in crate::api::support) fn stream_body(row: &support_deliveries::Model) -> Value {
+	let wanted = named(&row.payload, "reaction");
+	let old = named(&row.payload, "previous").filter(|old| Some(*old) != wanted);
+	json!({
+		"delivery_id": row.id,
+		"discord_user_id": row.discord_user_id,
+		"discord_message_id": row.payload.get("discord_message_id"),
+		"add": wanted.map(Reaction::emoji),
+		"remove": old.map(Reaction::emoji),
+	})
+}
+
 /// Puts the message back to what the player sees after Discord refused a
 /// change, unless a later change is on its way.
 pub(in crate::api::support) async fn undo(
 	db: &impl ConnectionTrait,
 	message_id: i64,
 	payload: &Value
-) -> Result<(), DbErr> {
-	let named = |key: &str| {
-		payload
-			.get(key)
-			.and_then(Value::as_str)
-			.and_then(Reaction::parse)
-	};
-	let wanted = named("reaction");
-	// The bot takes the old reaction off before it adds the new one, so a
-	// refused swap leaves none.
-	let left = if wanted.is_some() {
-		None
-	} else {
-		named("previous")
-	};
-	let newer = SupportDeliveries::find()
-		.filter(support_deliveries::Column::MessageId.eq(message_id))
-		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::React))
-		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending))
-		.count(db)
-		.await?;
-	if newer > 0 {
-		return Ok(());
-	}
+) -> Result<bool, DbErr> {
+	let previous = named(payload, "previous");
 	let Some(message) = SupportMessages::find_by_id(message_id)
 		.lock_exclusive()
 		.one(db)
 		.await?
 	else {
-		return Ok(());
+		return Ok(false);
 	};
-	if message.staff_reaction.as_deref().and_then(Reaction::parse) != wanted {
-		return Ok(());
+	let newer = SupportDeliveries::find()
+		.filter(support_deliveries::Column::MessageId.eq(message_id))
+		.filter(support_deliveries::Column::Kind.eq(SupportDeliveryKind::React))
+		.filter(support_deliveries::Column::Status.eq(SupportDeliveryStatus::Pending))
+		.order_by_asc(support_deliveries::Column::CreatedAt)
+		.order_by_asc(support_deliveries::Column::Id)
+		.one(db)
+		.await?;
+	if let Some(newer) = newer {
+		let mut payload = newer.payload.clone();
+		payload["previous"] = json!(previous);
+		let mut active: support_deliveries::ActiveModel = newer.into();
+		active.payload = Set(payload);
+		active.update(db).await?;
+		return Ok(false);
 	}
 	let mut active: support_messages::ActiveModel = message.into();
-	active.staff_reaction = Set(left.map(|reaction| reaction.as_str().to_owned()));
+	active.staff_reaction = Set(previous.map(|reaction| reaction.as_str().to_owned()));
 	active.update(db).await?;
-	Ok(())
+	Ok(true)
 }
 
 #[cfg(test)]
@@ -262,9 +270,10 @@ mod tests {
 		QueryOrder,
 		Set
 	};
+	use serde_json::{Value, json};
 	use uuid::Uuid;
 
-	use super::{Reaction, react, undo};
+	use super::{Reaction, react, stream_body, undo};
 	use crate::api::support::{SupportError, tickets};
 
 	struct Setup {
@@ -327,6 +336,11 @@ mod tests {
 		}
 	}
 
+	fn change(row: &support_deliveries::Model) -> Value {
+		let body = stream_body(row);
+		json!([body["add"], body["remove"]])
+	}
+
 	#[tokio::test]
 	async fn a_reaction_replaces_the_last_one_and_leaves_the_ticket_alone() {
 		let Some(setup) = Setup::new().await else {
@@ -350,15 +364,11 @@ mod tests {
 			rows.iter()
 				.all(|row| row.kind == SupportDeliveryKind::React)
 		);
-		let changes: Vec<_> = rows
-			.iter()
-			.map(|row| (row.payload["add"].as_str(), row.payload["remove"].as_str()))
-			.collect();
 		let (up, heart) = (Reaction::ThumbsUp.emoji(), Reaction::Heart.emoji());
-		assert_eq!(changes, [
-			(Some(up), None),
-			(Some(heart), Some(up)),
-			(None, Some(heart))
+		assert_eq!(rows.iter().map(change).collect::<Vec<_>>(), [
+			json!([up, null]),
+			json!([heart, up]),
+			json!([null, heart])
 		]);
 		let after = tickets::by_id(&setup.db, setup.ticket)
 			.await
@@ -378,34 +388,61 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_refused_reaction_is_taken_back_unless_it_changed_since() {
+	async fn a_refused_change_leaves_what_the_player_still_sees() {
 		let Some(setup) = Setup::new().await else {
 			return;
 		};
 		let id = setup.messages().await[0].id;
-		let refuse = async |index: usize| {
+		let finish = async |index: usize, status| {
 			let row = setup.sent().await.swap_remove(index);
 			let payload = row.payload.clone();
 			let mut active: support_deliveries::ActiveModel = row.into();
-			active.status = Set(SupportDeliveryStatus::Failed);
+			active.status = Set(status);
 			active.update(&setup.db).await.expect("test step");
-			undo(&setup.db, id, &payload).await.expect("test step");
-			setup.messages().await[0].staff_reaction.clone()
+			payload
+		};
+		let accept = async |index| {
+			finish(index, SupportDeliveryStatus::Sent).await;
+		};
+		let refuse = async |index| {
+			let payload = finish(index, SupportDeliveryStatus::Failed).await;
+			let undone = undo(&setup.db, id, &payload).await.expect("test step");
+			(
+				undone,
+				setup.messages().await[0].staff_reaction.clone(),
+				setup.sent().await.get(index + 1).map(change)
+			)
 		};
 		let set = async |reaction| {
 			setup.set(id, reaction).await.expect("test step");
 		};
 
-		set(Some(Reaction::ThumbsUp)).await;
-		set(None).await;
-		set(Some(Reaction::ThumbsUp)).await;
-		assert_eq!(refuse(0).await.as_deref(), Some("thumbs_up"));
-		assert_eq!(refuse(1).await.as_deref(), Some("thumbs_up"));
-		assert_eq!(refuse(2).await, None);
+		let (up, heart) = (Reaction::ThumbsUp.emoji(), Reaction::Heart.emoji());
+		let shown = |reaction: Reaction| Some(reaction.as_str().to_owned());
 
+		set(Some(Reaction::ThumbsUp)).await;
 		set(Some(Reaction::Heart)).await;
+		assert_eq!(
+			refuse(0).await,
+			(false, shown(Reaction::Heart), Some(json!([heart, null])))
+		);
+		assert_eq!(refuse(1).await, (true, None, None));
+
+		set(Some(Reaction::ThumbsUp)).await;
+		accept(2).await;
 		set(None).await;
-		assert_eq!(refuse(3).await, None);
-		assert_eq!(refuse(4).await.as_deref(), Some("heart"));
+		set(Some(Reaction::ThumbsUp)).await;
+		assert_eq!(
+			refuse(3).await,
+			(false, shown(Reaction::ThumbsUp), Some(json!([up, null])))
+		);
+		accept(4).await;
+		set(None).await;
+		set(Some(Reaction::Heart)).await;
+		assert_eq!(
+			refuse(5).await,
+			(false, shown(Reaction::Heart), Some(json!([heart, up])))
+		);
+		assert_eq!(refuse(6).await, (true, shown(Reaction::ThumbsUp), None));
 	}
 }

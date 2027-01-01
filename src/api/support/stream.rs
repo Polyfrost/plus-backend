@@ -575,13 +575,7 @@ async fn build_item(
 		},
 		SupportDeliveryKind::React => StreamItem {
 			kind: "ReactMessage",
-			body: json!({
-				"delivery_id": row.id,
-				"discord_user_id": row.discord_user_id,
-				"discord_message_id": payload.get("discord_message_id"),
-				"add": payload.get("add"),
-				"remove": payload.get("remove"),
-			})
+			body: reactions::stream_body(row)
 		}
 	})
 }
@@ -1063,16 +1057,16 @@ async fn fail(
 			}
 		}
 		SupportDeliveryKind::React => {
-			if let Some(message_id) = row.message_id {
-				reactions::undo(&txn, message_id, &payload).await?;
-			}
-			if let Some(ticket_id) = ticket_id {
+			if let Some(message_id) = row.message_id
+				&& reactions::undo(&txn, message_id, &payload).await?
+				&& let Some(ticket_id) = ticket_id
+			{
 				events::write(
 					&txn,
 					ticket_id,
 					None,
 					"reaction_failed",
-					json!({ "delivery_id": row.id, "error": error, "message_id": row.message_id })
+					json!({ "delivery_id": row.id, "error": error, "message_id": message_id })
 				)
 				.await?;
 			}
