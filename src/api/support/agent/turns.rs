@@ -1930,7 +1930,7 @@ pub(super) async fn end(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::api::support) mod tests {
 	use migrations::{Migrator, MigratorTrait};
 	use sea_orm::{Database, DatabaseConnection};
 	use tokio::sync::OnceCell;
@@ -2032,7 +2032,7 @@ pub(super) mod tests {
 		assert_eq!(check_in, None);
 	}
 
-	pub(in crate::api::support::agent) fn test_cipher() -> MessageCipher {
+	pub(in crate::api::support) fn test_cipher() -> MessageCipher {
 		MessageCipher::from_config("a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "a")
 			.expect("test step")
 			.expect("test step")

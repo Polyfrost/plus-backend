@@ -925,6 +925,8 @@ pub(super) async fn get(
 			})
 		})
 		.collect::<SupportResult<_>>()?;
+	let subject_hidden = filter::check(&ticket.subject, list).is_some()
+		|| screening::subject_withheld(db, cipher, &ticket).await?;
 	let owner = match ticket.assignment {
 		Some(SupportAssignment::Agent) => AgentOwner::Agent,
 		Some(_) if ticket.assignee_id.is_some() => AgentOwner::Staff,
@@ -933,7 +935,7 @@ pub(super) async fn get(
 	Ok(Json(AgentTicketView {
 		id: ticket.id,
 		number: ticket.number,
-		subject: if filter::check(&ticket.subject, list).is_some() {
+		subject: if subject_hidden {
 			copy::SCREEN_WITHHELD.to_owned()
 		} else {
 			ticket.subject.clone()
@@ -1224,24 +1226,27 @@ pub(super) async fn history(
 		.limit(HISTORY_LIMIT)
 		.all(db)
 		.await?;
-	Ok(Json(
-		rows.into_iter()
-			.map(|row| PastTicket {
-				number: row.number,
-				subject: if filter::check(&row.subject, list).is_some() {
-					copy::SCREEN_WITHHELD.to_owned()
-				} else {
-					row.subject
-				},
-				status: row.status,
-				category: row.category,
-				project_ids: row.project_ids,
-				resolution: row.resolution,
-				created_at: row.created_at,
-				resolved_at: row.resolved_at
-			})
-			.collect()
-	))
+	let cipher = state.support_runtime.cipher()?;
+	let mut past = Vec::with_capacity(rows.len());
+	for row in rows {
+		let hidden = filter::check(&row.subject, list).is_some()
+			|| screening::subject_withheld(db, cipher, &row).await?;
+		past.push(PastTicket {
+			number: row.number,
+			subject: if hidden {
+				copy::SCREEN_WITHHELD.to_owned()
+			} else {
+				row.subject
+			},
+			status: row.status,
+			category: row.category,
+			project_ids: row.project_ids,
+			resolution: row.resolution,
+			created_at: row.created_at,
+			resolved_at: row.resolved_at
+		});
+	}
+	Ok(Json(past))
 }
 
 #[cfg(test)]

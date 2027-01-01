@@ -668,29 +668,59 @@ async fn withhold(
 	Ok(())
 }
 
+async fn first_message(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<Option<support_messages::Model>, DbErr> {
+	SupportMessages::find()
+		.filter(support_messages::Column::TicketId.eq(ticket.id))
+		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
+		.filter(support_messages::Column::Internal.eq(false))
+		.order_by_asc(support_messages::Column::Id)
+		.one(db)
+		.await
+}
+
+fn quotes(
+	cipher: &MessageCipher,
+	ticket: &support_tickets::Model,
+	first: &support_messages::Model
+) -> SupportResult<bool> {
+	Ok(ticket.subject != copy::NEW_TICKET_SUBJECT
+		&& ticket.subject == messages::subject_from(&cipher.decrypt(&first.content)?))
+}
+
+/// Withheld text leaves the ticket as it is, so its subject can still quote it.
+pub(in crate::api) async fn subject_withheld(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket: &support_tickets::Model
+) -> SupportResult<bool> {
+	let Some(first) = first_message(db, ticket).await? else {
+		return Ok(false);
+	};
+	let withheld = SupportScreenings::find()
+		.filter(support_screenings::Column::Source.eq(MESSAGE))
+		.filter(support_screenings::Column::ItemId.eq(first.id.to_string()))
+		.filter(support_screenings::Column::State.eq(WITHHELD))
+		.count(db)
+		.await?;
+	Ok(withheld > 0 && quotes(cipher, ticket, &first)?)
+}
+
 async fn hide_flagged_subject(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	ticket: support_tickets::Model,
 	flags: &[Flag]
 ) -> SupportResult<support_tickets::Model> {
-	let Some(first) = SupportMessages::find()
-		.filter(support_messages::Column::TicketId.eq(ticket.id))
-		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
-		.filter(support_messages::Column::Internal.eq(false))
-		.order_by_asc(support_messages::Column::Id)
-		.one(db)
-		.await?
-	else {
+	let Some(first) = first_message(db, &ticket).await? else {
 		return Ok(ticket);
 	};
-	let flagged = flags.iter().any(|flag| {
-		flag.item.source == MESSAGE && flag.item.key == first.id.to_string()
-	});
-	if !flagged
-		|| ticket.subject == copy::NEW_TICKET_SUBJECT
-		|| ticket.subject != messages::subject_from(&cipher.decrypt(&first.content)?)
-	{
+	let flagged = flags
+		.iter()
+		.any(|flag| flag.item.source == MESSAGE && flag.item.key == first.id.to_string());
+	if !flagged || !quotes(cipher, &ticket, &first)? {
 		return Ok(ticket);
 	}
 	let mut active: support_tickets::ActiveModel = ticket.into();
@@ -998,6 +1028,7 @@ mod tests {
 	use sea_orm::Database;
 
 	use super::*;
+	use crate::api::support::agent::turns::tests::test_cipher;
 
 	async fn due(db: &impl ConnectionTrait, id: Uuid) -> bool {
 		Due::find_by_statement(Statement::from_sql_and_values(
@@ -1021,12 +1052,14 @@ mod tests {
 		let db = Database::connect(url).await.expect("test step");
 		Migrator::up(&db, None).await.expect("test step");
 		let id = Uuid::new_v4();
+		let cipher = test_cipher();
 		db.execute_unprepared(&format!(
 			"INSERT INTO support_contacts (id, discord_user_id) VALUES ('{id}', \
 			 '{id}'); INSERT INTO support_tickets (id, contact_id, source, status, \
-			 assignment) VALUES ('{id}', '{id}', 'discord', 'open', 'claimed'); INSERT \
-			 INTO support_messages (ticket_id, channel, author_kind, content) VALUES \
-			 ('{id}', 'discord', 'contact', 'x')"
+			 assignment, subject) VALUES ('{id}', '{id}', 'discord', 'open', 'claimed', \
+			 'x'); INSERT INTO support_messages (ticket_id, channel, author_kind, \
+			 content) VALUES ('{id}', 'discord', 'contact', '{}')",
+			cipher.encrypt("x")
 		))
 		.await
 		.expect("test step");
@@ -1062,7 +1095,19 @@ mod tests {
 			phrases: Vec::new(),
 			refused: false
 		};
+		let hidden = async |ticket: &support_tickets::Model| {
+			subject_withheld(&db, &cipher, ticket)
+				.await
+				.expect("test step")
+		};
+		assert!(!hidden(&ticket).await);
 		withhold(&db, &ticket, &[flag]).await.expect("test step");
+		assert!(hidden(&ticket).await);
+		let renamed = support_tickets::Model {
+			subject: "Renamed by staff".to_owned(),
+			..ticket.clone()
+		};
+		assert!(!hidden(&renamed).await);
 		assert_eq!(state().await, before);
 		assert_eq!(flag_count(&db, id, 30).await.expect("test step"), 0);
 		let known = Known::load(&db, &[&item]).await.expect("test step");

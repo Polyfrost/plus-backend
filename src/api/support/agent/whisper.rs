@@ -254,24 +254,41 @@ async fn end_late(
 		.await?;
 	let mut told = Vec::new();
 	for waiting in found {
-		let txn = db.begin().await?;
-		let ticket = lock_ticket(&txn, waiting.id).await?;
-		let taken = running(&txn, ticket.id)
-			.await?
-			.is_some_and(|turn| live(&turn, Utc::now().fixed_offset(), agent));
-		if taken || !offered(&ticket) || ticket.whispered_at != waiting.whispered_at {
-			continue;
+		let id = waiting.id;
+		match end_wait(db, cipher, agent, waiting).await {
+			Ok(ended) => told.extend(ended),
+			Err(error) => {
+				tracing::warn!(%error, ticket_id = %id, "couldn't end the wait for a whisper answer");
+			}
 		}
-		if unanswered(&txn, &ticket).await?.is_empty() {
-			wait_from(&txn, ticket, None).await?;
-		} else if let Begun::Refused {
-			note: Some(note), ..
-		} = give_up(&txn, cipher, ticket.clone(), copy::whisper_unanswered).await?
-		{
-			told.push((ticket, *note));
-		}
-		txn.commit().await?;
 	}
+	Ok(told)
+}
+
+async fn end_wait(
+	db: &DatabaseConnection,
+	cipher: &MessageCipher,
+	agent: &SupportAgentSettings,
+	waiting: support_tickets::Model
+) -> SupportResult<Option<(support_tickets::Model, support_messages::Model)>> {
+	let txn = db.begin().await?;
+	let ticket = lock_ticket(&txn, waiting.id).await?;
+	let taken = running(&txn, ticket.id)
+		.await?
+		.is_some_and(|turn| live(&turn, Utc::now().fixed_offset(), agent));
+	if taken || !offered(&ticket) || ticket.whispered_at != waiting.whispered_at {
+		return Ok(None);
+	}
+	let mut told = None;
+	if unanswered(&txn, &ticket).await?.is_empty() {
+		wait_from(&txn, ticket, None).await?;
+	} else if let Begun::Refused {
+		note: Some(note), ..
+	} = give_up(&txn, cipher, ticket.clone(), copy::whisper_unanswered).await?
+	{
+		told = Some((ticket, *note));
+	}
+	txn.commit().await?;
 	Ok(told)
 }
 
