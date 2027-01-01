@@ -34,6 +34,7 @@ pub(in crate::api) mod turns;
 pub(super) mod update;
 mod usage;
 pub(in crate::api) mod watchdog;
+pub(in crate::api) mod whisper;
 
 pub(in crate::api) use turns::live;
 pub(in crate::api::support) use update::agent_subject;

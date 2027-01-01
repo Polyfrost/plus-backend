@@ -3,7 +3,7 @@ use std::time::Duration;
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
-	extract::{Path, State},
+	extract::{Path, Query, State},
 	http::StatusCode
 };
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
@@ -70,7 +70,8 @@ use crate::{
 				require_on,
 				tickets::sent_by_staff,
 				tracked,
-				triage::{self, covered_since}
+				triage::{self, covered_since},
+				whisper
 			},
 			alerts,
 			contacts,
@@ -135,12 +136,13 @@ pub(super) fn may_act(
 	ticket.solve_check.is_some() || ticket.info_gathering_since.is_some()
 }
 
-/// Like [`may_act`], and also lets a filing turn read the ticket.
+/// Like [`may_act`], and also lets a filing turn or a whisper turn read the
+/// ticket.
 pub(super) fn may_read(
 	ticket: &support_tickets::Model,
 	now: DateTime<FixedOffset>
 ) -> bool {
-	may_act(ticket, now) || filing::offered(ticket)
+	may_act(ticket, now) || filing::offered(ticket) || whisper::offered(ticket)
 }
 
 pub(super) fn not_actionable(
@@ -160,7 +162,7 @@ fn startable(
 	ticket: &support_tickets::Model,
 	now: DateTime<FixedOffset>
 ) -> SupportResult<()> {
-	if !may_read(ticket, now) {
+	if !may_act(ticket, now) && !filing::offered(ticket) {
 		return Err(not_actionable(ticket, now));
 	}
 	if ticket.greeting_hold_at.is_some() {
@@ -249,6 +251,21 @@ pub(super) async fn hold_filing(
 	ticket_id: Uuid,
 	turn_id: Uuid
 ) -> SupportResult<Held> {
+	let held = hold_any(db, settings, ticket_id, turn_id).await?;
+	if held.turn.whisper {
+		return Err(whisper::whisper_only());
+	}
+	Ok(held)
+}
+
+/// Locks the ticket for what every turn may do, even one that only answers a
+/// whisper. Nothing held this way may reach the player or change the ticket.
+pub(super) async fn hold_any(
+	db: &impl ConnectionTrait,
+	settings: &Settings,
+	ticket_id: Uuid,
+	turn_id: Uuid
+) -> SupportResult<Held> {
 	let ticket = lock_ticket(db, ticket_id).await?;
 	require_on(settings, &ticket)?;
 	let now = Utc::now().fixed_offset();
@@ -259,7 +276,9 @@ pub(super) async fn hold_filing(
 		.await?
 		.filter(|turn| live(turn, now, &settings.support_agent))
 		.ok_or_else(stale)?;
-	let lost = if turn.filing {
+	let lost = if turn.whisper {
+		turn.answer_id.is_some() || !whisper::offered(&ticket)
+	} else if turn.filing {
 		!filing::offered(&ticket)
 	} else {
 		!may_act(&ticket, now)
@@ -284,21 +303,21 @@ pub(super) async fn hold(
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct TurnBudget {
-	tokens: u64,
-	log_bytes: u64
+	pub(super) tokens: u64,
+	pub(super) log_bytes: u64
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct TurnStarted {
-	turn_id: Uuid,
-	key_ref: Option<String>,
-	models: Vec<&'static str>,
-	pacing_step: u8,
-	budget: TurnBudget,
-	link_approval_timeout_secs: u64,
-	prompt_version: Option<String>,
-	model: Option<String>,
-	canary: bool
+	pub(super) turn_id: Uuid,
+	pub(super) key_ref: Option<String>,
+	pub(super) models: Vec<&'static str>,
+	pub(super) pacing_step: u8,
+	pub(super) budget: TurnBudget,
+	pub(super) link_approval_timeout_secs: u64,
+	pub(super) prompt_version: Option<String>,
+	pub(super) model: Option<String>,
+	pub(super) canary: bool
 }
 
 pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
@@ -330,8 +349,17 @@ pub(super) fn start_doc(op: TransformOperation) -> TransformOperation {
 			 reply. A bug or crash ticket that went to staff before its bug was filed \
 			 starts a turn with `filing_only: true`: it can only file or link the issue \
 			 and write notes and findings, and every other write answers `409 \
-			 filing_only`. The backend screens the ticket's player text first: when the \
-			 classifier can't answer, no turn starts and the start answers `503 \
+			 filing_only`. `whisper=true` starts the turn that answers a staff whisper \
+			 on a ticket the agent doesn't own (`answer_whisper` in the work list and \
+			 the event stream), with `whisper_only: true` on the ticket: it can look \
+			 things up and post one answer with `support_agent_note`, and every other \
+			 write answers `409 whisper_only`. Nothing about the ticket changes and the \
+			 player sees nothing. It never hands off or resolves the ticket: at a stop, \
+			 a cap or a key pool with no credit the whisper keeps waiting, and when the \
+			 player is cut off, the ticket is human-only work or 3 turns didn't answer, \
+			 an internal note tells staff and the start answers `409 not_agent_owned`. \
+			 The backend screens the ticket's player text first: when the classifier \
+			 can't answer, no turn starts and the start answers `503 \
 			 screening_unavailable`; retry it later. The watchdog hands the ticket to a \
 			 person if screening stays down. `429 hourly_cap` while the hourly turn cap \
 			 is reached, and for Discord-only contacts past its linked-first share. \
@@ -770,17 +798,36 @@ async fn owes_request(
 		&& first_reply_at(db, ticket.id).await?.is_none())
 }
 
+pub(super) async fn running(
+	db: &impl ConnectionTrait,
+	ticket_id: Uuid
+) -> Result<Option<support_agent_turns::Model>, DbErr> {
+	SupportAgentTurns::find()
+		.filter(support_agent_turns::Column::TicketId.eq(ticket_id))
+		.filter(support_agent_turns::Column::EndedAt.is_null())
+		.one(db)
+		.await
+}
+
+/// Ends a turn whose agent is gone.
+pub(super) async fn expire(
+	db: &impl ConnectionTrait,
+	turn: support_agent_turns::Model,
+	now: DateTime<FixedOffset>
+) -> Result<support_agent_turns::Model, DbErr> {
+	let mut active: support_agent_turns::ActiveModel = turn.into();
+	active.ended_at = Set(Some(now));
+	active.outcome = Set(Some(SupportTurnOutcome::Error));
+	active.failed = Set(true);
+	active.update(db).await
+}
+
 /// Whether the turn running on the ticket still owes that answer.
 pub(super) async fn answers_request(
 	db: &impl ConnectionTrait,
 	ticket: &support_tickets::Model
 ) -> Result<bool, DbErr> {
-	let running = SupportAgentTurns::find()
-		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
-		.filter(support_agent_turns::Column::EndedAt.is_null())
-		.one(db)
-		.await?;
-	match running {
+	match running(db, ticket.id).await? {
 		Some(turn) => owes_request(db, ticket, turn.id).await,
 		None => Ok(false)
 	}
@@ -1302,7 +1349,7 @@ fn handed_off(reason: &str) -> SupportError {
 	)
 }
 
-fn hourly_refused() -> SupportError {
+pub(super) fn hourly_refused() -> SupportError {
 	SupportError::refused(
 		"hourly_cap",
 		"The agent reached its hourly turn cap. Try again later.",
@@ -1310,11 +1357,23 @@ fn hourly_refused() -> SupportError {
 	)
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct StartQuery {
+	/// Start the turn that only answers a staff whisper.
+	#[serde(default)]
+	whisper: bool
+}
+
 pub(super) async fn start(
 	State(state): State<ApiState>,
 	caller: AgentCaller,
-	Path(path): Path<AgentTicketPath>
+	Path(path): Path<AgentTicketPath>,
+	Query(query): Query<StartQuery>
 ) -> SupportResult<(StatusCode, Json<TurnStarted>)> {
+	if query.whisper {
+		let started = whisper::start(&state, caller.run_id, path.id).await?;
+		return Ok((StatusCode::CREATED, Json(started)));
+	}
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
 	let agent = &settings.support_agent;
@@ -1344,11 +1403,7 @@ pub(super) async fn start(
 			"Staff answered the player. Wait for the player's next message."
 		));
 	}
-	let open = SupportAgentTurns::find()
-		.filter(support_agent_turns::Column::TicketId.eq(ticket.id))
-		.filter(support_agent_turns::Column::EndedAt.is_null())
-		.one(&txn)
-		.await?;
+	let open = running(&txn, ticket.id).await?;
 	let contact = contacts::by_id(&txn, ticket.contact_id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
@@ -1356,25 +1411,26 @@ pub(super) async fn start(
 	let mut ticket = ticket;
 	let mut expired = false;
 	if let Some(open) = open {
-		// A filing turn that lost the ticket must not keep the player waiting.
-		let moot = open.filing && !filing;
+		// A filing turn that lost the ticket, or an answer to staff, must not
+		// keep the player waiting.
+		let moot = if open.whisper {
+			may_act(&ticket, now.fixed_offset())
+		} else {
+			open.filing && !filing
+		};
 		if live(&open, now.fixed_offset(), agent) && !moot {
 			return Err(SupportError::conflict(
 				"turn_running",
 				"Another turn holds this ticket"
 			));
 		}
-		if !open.replied {
+		if !open.replied && !open.whisper {
 			let added = requests::unannounced(&txn, &open).await?;
 			ticket_requests::tell_discord(&state, &txn, &ticket, &contact, &added)
 				.await?;
 		}
-		let mut active: support_agent_turns::ActiveModel = open.into();
-		active.ended_at = Set(Some(now.fixed_offset()));
-		active.outcome = Set(Some(SupportTurnOutcome::Error));
-		active.failed = Set(true);
-		let ended = active.update(&txn).await?;
-		if ended.filing {
+		let ended = expire(&txn, open, now.fixed_offset()).await?;
+		if ended.filing && !ended.whisper {
 			ticket = filing::turn_ended(&txn, ticket, &ended).await?;
 		}
 		expired = true;
@@ -1508,7 +1564,9 @@ pub(super) async fn start(
 		canary_id: Set(assigned.canary_id),
 		main_model: Set(None),
 		skip_breaker: Set(false),
-		filing: Set(filing)
+		filing: Set(filing),
+		whisper: Set(false),
+		answer_id: Set(None)
 	})
 	.exec_without_returning(&txn)
 	.await?;
@@ -1619,8 +1677,9 @@ pub(super) fn end_doc(op: TransformOperation) -> TransformOperation {
 			 handoff's `detail` when the failure hands the ticket off. A turn that ends \
 			 without answering the player's first request for a person hands the ticket \
 			 to one with reason `human`. A failed filing turn is offered again up to 2 \
-			 times and counts toward neither limit. `409 turn_stale` when the turn \
-			 already ended."
+			 times and counts toward neither limit, and neither does a turn that \
+			 answers a whisper: one that ends without an answer is offered again the \
+			 same way. `409 turn_stale` when the turn already ended."
 		)
 		.tag("support-agent")
 }
@@ -1726,6 +1785,11 @@ pub(super) async fn end(
 	active.screening_error = Set(screening_error);
 	active.skip_breaker = Set(skip_breaker);
 	let ended = active.update(&txn).await?;
+	if ended.whisper {
+		txn.commit().await?;
+		state.support_runtime.staff_events().ticket_updated(&ticket);
+		return Ok(StatusCode::NO_CONTENT);
+	}
 	if !ended.replied
 		&& let Some(contact) = contacts::by_id(&txn, ticket.contact_id).await?
 	{

@@ -22,7 +22,7 @@ use crate::api::{
 		agent::{
 			AgentCaller,
 			tickets::{sent_by_staff, shown_to_agent},
-			turns::{hold_filing, staff_whispered}
+			turns::{hold_any, staff_whispered}
 		},
 		attachments::{download_only, extension, is_binary, is_media_type},
 		copy,
@@ -174,7 +174,7 @@ pub(super) async fn media(
 		.ok_or(SupportError::NotFound)?;
 	let key = media_key(&attachment, message.ticket_id, turn.ticket_id)?;
 	let txn = db.begin().await?;
-	hold_filing(&txn, &settings, message.ticket_id, query.turn_id).await?;
+	hold_any(&txn, &settings, message.ticket_id, query.turn_id).await?;
 	txn.commit().await?;
 	let item = Item::file_name(attachment.id);
 	let shown = sent_by_staff(db, &message).await?
@@ -350,7 +350,7 @@ pub(super) async fn slice(
 		.ok_or(SupportError::NotFound)?;
 	let budget_cfg = &settings.support_agent.budget;
 	let txn = db.begin().await?;
-	let held = hold_filing(&txn, &settings, message.ticket_id, query.turn_id).await?;
+	let held = hold_any(&txn, &settings, message.ticket_id, query.turn_id).await?;
 	let used = ticket_bytes(&txn, held.ticket.id).await?;
 	let ticket_cap = if held.turn.filing
 		|| staff_whispered(&txn, &held.ticket, held.turn.started_at).await?

@@ -31,7 +31,9 @@ pub struct Model {
 	#[sea_orm(column_type = "Text", nullable)]
 	pub main_model: Option<String>,
 	pub skip_breaker: bool,
-	pub filing: bool
+	pub filing: bool,
+	pub whisper: bool,
+	pub answer_id: Option<i64>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
