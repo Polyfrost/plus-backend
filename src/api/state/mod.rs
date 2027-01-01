@@ -11,11 +11,12 @@ mod rollup_thread;
 
 use std::{
 	collections::HashSet,
+	fmt::Display,
 	fs,
 	net::IpAddr,
 	ops::Deref,
 	sync::{Arc, atomic::AtomicU64},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use axum::body::Bytes;
@@ -30,7 +31,7 @@ use pasetors::{
 use reqwest::{Client, ClientBuilder, redirect::Policy};
 use s3::{Bucket, creds::Credentials};
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, EntityTrait};
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::sleep};
 use tracing::{info, warn};
 
 pub(in crate::api) use self::{
@@ -85,6 +86,10 @@ use crate::{
 
 /// How long to wait for a free database connection before giving up.
 const DATABASE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to keep trying to connect at startup. pgbouncer turns clients away for
+/// 15 seconds after it fails to reach postgres once, longer than one attempt waits.
+const DATABASE_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const DATABASE_STARTUP_RETRY: Duration = Duration::from_secs(1);
 /// A new connection starts with no prepared statements, so keep them a while.
 const DATABASE_IDLE_TIMEOUT: Duration = HOUR;
 const DATABASE_MAX_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
@@ -566,22 +571,19 @@ async fn connect_database(
 	max_connections: u32,
 ) -> DatabaseConnection {
 	info!("Attempting to create database connection");
-	let database = Database::connect({
-		let mut opts = ConnectOptions::new(database_url);
+	let mut opts = ConnectOptions::new(database_url);
+	opts.acquire_timeout(DATABASE_ACQUIRE_TIMEOUT);
+	opts.max_connections(max_connections);
+	opts.min_connections(max_connections / 2);
+	opts.idle_timeout(DATABASE_IDLE_TIMEOUT);
+	opts.max_lifetime(DATABASE_MAX_LIFETIME);
+	// sqlx already pings every connection as it returns to the pool.
+	opts.test_before_acquire(false);
+	opts.sqlx_logging(false);
 
-		opts.acquire_timeout(DATABASE_ACQUIRE_TIMEOUT);
-		opts.max_connections(max_connections);
-		opts.min_connections(max_connections / 2);
-		opts.idle_timeout(DATABASE_IDLE_TIMEOUT);
-		opts.max_lifetime(DATABASE_MAX_LIFETIME);
-		// sqlx already pings every connection as it returns to the pool.
-		opts.test_before_acquire(false);
-		opts.sqlx_logging(false);
-
-		opts
-	})
-	.await
-	.expect("Unable to connect to database");
+	let database = retry_at_startup(|| Database::connect(opts.clone()))
+		.await
+		.expect("Unable to connect to database");
 
 	info!("Database connected, applying migrations");
 	Migrator::up(&database, None)
@@ -590,6 +592,23 @@ async fn connect_database(
 	info!("Database successfully initialized");
 
 	database
+}
+
+async fn retry_at_startup<T, E, F>(mut connect: impl FnMut() -> F) -> Result<T, E>
+where
+	E: Display,
+	F: Future<Output = Result<T, E>>,
+{
+	let deadline = Instant::now() + DATABASE_STARTUP_TIMEOUT;
+	loop {
+		match connect().await {
+			Err(error) if Instant::now() < deadline => {
+				warn!("Unable to connect to the database yet, retrying: {error}");
+				sleep(DATABASE_STARTUP_RETRY).await;
+			}
+			result => return result,
+		}
+	}
 }
 
 /// Closes sessions left open by a process that stopped, dating them to their
@@ -765,7 +784,7 @@ async fn refresh_asset_cache(
 
 #[cfg(test)]
 mod tests {
-	use super::open_file_limit;
+	use super::{open_file_limit, retry_at_startup};
 
 	#[test]
 	fn the_soft_open_file_limit_is_read_from_proc() {
@@ -773,5 +792,17 @@ mod tests {
 		              Max open files            65536  524288 files\n";
 		assert_eq!(open_file_limit(limits), Some(65536));
 		assert_eq!(open_file_limit("Max open files  unlimited  unlimited files"), None);
+	}
+
+	#[tokio::test]
+	async fn a_refused_first_connection_is_tried_again() {
+		let mut attempts = 0;
+		let connected = retry_at_startup(|| {
+			attempts += 1;
+			let result = if attempts == 1 { Err("refused") } else { Ok(attempts) };
+			async move { result }
+		})
+		.await;
+		assert_eq!(connected, Ok(2));
 	}
 }
