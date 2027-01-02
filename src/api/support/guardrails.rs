@@ -132,6 +132,9 @@ const NOT_URCHIN: &[&str] = &[
 	"ban",
 	"bans",
 	"banned",
+	"banning",
+	"tempban",
+	"tempbanned",
 	"unban",
 	"mute",
 	"mutes",
@@ -148,6 +151,8 @@ const NOT_URCHIN: &[&str] = &[
 	"warned",
 	"warning",
 	"warnings",
+	"suspend",
+	"suspends",
 	"suspended",
 	"suspension",
 	"suspensions",
@@ -464,11 +469,14 @@ pub(super) fn about_urchin(text: &str) -> bool {
 		.iter()
 		.map(|word| word.trim_matches('\'').trim_end_matches("'s"))
 		.collect();
-	let timed_out = bare
-		.windows(2)
-		.any(|pair| pair[0] == "time" && matches!(pair[1], "out" | "outs"));
+	let split_word = bare.windows(2).any(|pair| {
+		matches!(
+			(pair[0], pair[1]),
+			("time", "out" | "outs") | ("black", "list" | "listed")
+		)
+	});
 	bare.contains(&"urchin")
-		&& !timed_out
+		&& !split_word
 		&& !bare.iter().any(|word| NOT_URCHIN.contains(word))
 }
 
@@ -805,6 +813,8 @@ mod tests {
 		assert!(!about_urchin("am i blacklisting myself by using urchin"));
 		assert!(!about_urchin("can i appeal my discord 'time-outs' over urchin"));
 		assert!(!about_urchin("can i appeal my suspension for posting about urchin"));
+		assert!(!about_urchin("did you suspend me in your discord for urchin posts"));
+		assert!(!about_urchin("am i on a black list because of urchin"));
 		assert!(!about_urchin(
 			"i got muted in your discord for talking about urchin, can you unmute me"
 		));
