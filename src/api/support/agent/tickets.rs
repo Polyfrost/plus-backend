@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
-	extract::{Path, State},
+	extract::{Path, Query, State},
 	http::StatusCode
 };
 use chrono::{DateTime, FixedOffset, Utc};
@@ -66,25 +66,29 @@ use crate::{
 				filing,
 				handoff::{self, Handoff, Outcome, hand_off},
 				require_on,
+				ticket_mode,
 				tracked::{self, TrackedIssue},
 				triage::{self, Triage, triage},
 				turns::{
+					Held,
 					answers_request,
 					data_loss_pending,
 					hold,
-					hold_filing,
+					hold_any,
 					may_read,
 					not_actionable,
 					reply_check_in
-				}
+				},
+				whisper
 			},
 			contacts,
 			copy,
 			crashes,
 			guardrails,
+			logs::without_pack_diff,
 			messages::{self, NewMessage},
 			persona,
-			screening::{Item, Known, Seen, filter, summary_attachment},
+			screening::{self, Item, Known, Seen, filter, summary_attachment},
 			settings::AgentMode,
 			staff::views::{open_json, user_names},
 			tickets,
@@ -167,7 +171,8 @@ pub(super) enum WorkReason {
 	Message,
 	SolveCheck,
 	Wake,
-	Audit
+	Audit,
+	AnswerWhisper
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -191,22 +196,32 @@ pub(super) fn work_doc(op: TransformOperation) -> TransformOperation {
 			 question yet, agent-owned tickets with a `wake` no finished turn has \
 			 covered (`reason: wake`) and agent-owned tickets with an audit finding no \
 			 finished turn has covered (`reason: audit`), oldest first. Bugs handed to \
-			 staff before anyone filed them come last, with `reason: wake` and `wake: \
-			 file_bug`. `wake` is the latest such wake's reason, with the same values \
-			 as the event stream's `wake` event. It comes with any `reason`, since a \
-			 message can wait at the same time. Plain acknowledgements don't count as \
-			 waiting, except during a Solved check. `ready_at` is when the quiet window \
-			 after the player's last message ends, or when that message was sent if it \
-			 already looks complete; a turn started before it answers `429 \
-			 quiet_window`. Read it after a reconnect; the event stream is the normal \
-			 wake-up."
+			 staff before anyone filed them come after those, with `reason: wake` and \
+			 `wake: file_bug`. With `whispers=true`, staff whispers that wait for an \
+			 answer on tickets the agent doesn't own come last, with `reason: \
+			 answer_whisper`: start those turns with `whisper=true`. `wake` is the \
+			 latest such wake's reason, with the same values as the event stream's \
+			 `wake` event. It comes with any `reason`, since a message can wait at the \
+			 same time. Plain acknowledgements don't count as waiting, except during a \
+			 Solved check. `ready_at` is when the quiet window after the player's last \
+			 message ends, or when that message was sent if it already looks complete; \
+			 a turn started before it answers `429 quiet_window`. Read it after a \
+			 reconnect; the event stream is the normal wake-up."
 		)
 		.tag("support-agent")
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct WorkQuery {
+	/// Also list staff whispers on tickets the agent doesn't own.
+	#[serde(default)]
+	whispers: bool
+}
+
 pub(super) async fn work(
 	State(state): State<ApiState>,
-	_caller: AgentCaller
+	_caller: AgentCaller,
+	Query(query): Query<WorkQuery>
 ) -> SupportResult<Json<Vec<WorkItem>>> {
 	let cipher = state.support_runtime.cipher()?;
 	let settings = state.settings.get();
@@ -289,6 +304,28 @@ pub(super) async fn work(
 			reason: WorkReason::Wake,
 			wake: Some(filing::WAKE.to_owned()),
 			waiting_since: ticket.filing_since,
+			ready_at: None
+		});
+	}
+	// An agent that doesn't ask for them would start an ordinary turn.
+	let whispered = if query.whispers {
+		whisper::pending(agent).all(&state.database).await?
+	} else {
+		Vec::new()
+	};
+	for ticket in whispered {
+		if items.len() >= WORK_LIMIT {
+			break;
+		}
+		if ticket_mode(&settings, &ticket) == AgentMode::Off {
+			continue;
+		}
+		items.push(WorkItem {
+			ticket_id: ticket.id,
+			number: ticket.number,
+			reason: WorkReason::AnswerWhisper,
+			wake: None,
+			waiting_since: ticket.whispered_at,
 			ready_at: None
 		});
 	}
@@ -420,7 +457,16 @@ pub(super) struct AgentTicketView {
 	handoff_after_reply: Option<String>,
 	asked_for_person: bool,
 	reply_check_in: Option<u64>,
-	filing_only: bool
+	filing_only: bool,
+	whisper_only: bool,
+	whispers_to_answer: Vec<i64>,
+	whisper_answers: Vec<AgentAnswer>
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct AgentAnswer {
+	content: String,
+	created_at: DateTime<FixedOffset>
 }
 
 pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
@@ -452,6 +498,9 @@ pub(super) fn get_doc(op: TransformOperation) -> TransformOperation {
 			 that reaches `support_agent.caps.replies_per_ticket`: the agent then \
 			 decides each turn whether to go on or hand off. `filing_only` is true when \
 			 staff have the ticket and the turn is only there to file or link the bug. \
+			 `whisper_only` is true while a turn started with `whisper=true` runs: it \
+			 answers the whispers in `whispers_to_answer` with one note and does \
+			 nothing else, and `whisper_answers` holds its answers to earlier whispers. \
 			 `409 not_agent_owned` when the agent can't act on the ticket, `403` when \
 			 its mode is `off`."
 		)
@@ -593,14 +642,22 @@ pub(super) async fn sent_by_staff(
 	db: &impl ConnectionTrait,
 	message: &support_messages::Model
 ) -> SupportResult<bool> {
+	author_has(db, message, STAFF_BITS).await
+}
+
+/// Whether someone on staff wrote it who holds one of `bits` now.
+pub(super) async fn author_has(
+	db: &impl ConnectionTrait,
+	message: &support_messages::Model,
+	bits: u64
+) -> SupportResult<bool> {
 	let Some(id) = message
 		.author_user_id
 		.filter(|_| message.author_kind == SupportAuthorKind::Staff)
 	else {
 		return Ok(false);
 	};
-	let bits = union(&roles_of(db, id).await?);
-	Ok(bits & (perm::ADMINISTRATOR | STAFF_BITS) != 0)
+	Ok(union(&roles_of(db, id).await?) & (perm::ADMINISTRATOR | bits) != 0)
 }
 
 pub(super) fn shown_to_agent(row: &support_messages::Model) -> bool {
@@ -667,7 +724,8 @@ pub(super) async fn get(
 	let client_info =
 		open_json(cipher, ticket.client_info.clone())?.filter(|info| !info.is_null());
 	let log_summary = open_json(cipher, ticket.log_summary.clone())?
-		.filter(|summary| !summary.is_null());
+		.filter(|summary| !summary.is_null())
+		.map(without_pack_diff);
 	let name_item = Item::display_name(contact.id);
 	let info_item = Item::client_info(ticket.id);
 	let summary_item = log_summary
@@ -853,6 +911,22 @@ pub(super) async fn get(
 			version: watch.version
 		})
 		.collect();
+	let exchange = whisper::exchange(db, &settings.support_agent, &ticket).await?;
+	let (whispers_to_answer, answers) = match &exchange {
+		Some(exchange) => (exchange.asked.clone(), exchange.answers.as_slice()),
+		None => (Vec::new(), &[][..])
+	};
+	let whisper_answers = answers
+		.iter()
+		.map(|answer| {
+			Ok(AgentAnswer {
+				content: cipher.decrypt(&answer.content)?,
+				created_at: answer.created_at
+			})
+		})
+		.collect::<SupportResult<_>>()?;
+	let subject_hidden = filter::check(&ticket.subject, list).is_some()
+		|| screening::subject_withheld(db, cipher, &ticket).await?;
 	let owner = match ticket.assignment {
 		Some(SupportAssignment::Agent) => AgentOwner::Agent,
 		Some(_) if ticket.assignee_id.is_some() => AgentOwner::Staff,
@@ -861,7 +935,7 @@ pub(super) async fn get(
 	Ok(Json(AgentTicketView {
 		id: ticket.id,
 		number: ticket.number,
-		subject: if filter::check(&ticket.subject, list).is_some() {
+		subject: if subject_hidden {
 			copy::SCREEN_WITHHELD.to_owned()
 		} else {
 			ticket.subject.clone()
@@ -919,7 +993,10 @@ pub(super) async fn get(
 		audit_finding: open_finding(db, cipher, ticket.id).await?,
 		asked_for_person: answers_request(db, &ticket).await?,
 		reply_check_in: reply_check_in(db, &settings.support_agent, &ticket).await?,
-		filing_only: filing::offered(&ticket),
+		filing_only: exchange.is_none() && filing::offered(&ticket),
+		whisper_only: exchange.is_some(),
+		whispers_to_answer,
+		whisper_answers,
 		handoff_after_reply: data_loss_pending(db, ticket.id)
 			.await?
 			.then(|| "data_loss".to_owned())
@@ -941,9 +1018,10 @@ pub(super) fn note_doc(op: TransformOperation) -> TransformOperation {
 	op.id("supportAgentNote")
 		.summary("Add an internal note")
 		.description(
-			"An internal note from the agent, never sent to the player. `409 \
-			 turn_stale` when the turn no longer holds the ticket, `422 too_long` over \
-			 4,000 characters."
+			"An internal note from the agent, never sent to the player. In a \
+			 `whisper_only` turn it is the answer to the whisper: staff get it as a \
+			 note, and the turn can do nothing after it. `409 turn_stale` when the turn \
+			 no longer holds the ticket, `422 too_long` over 4,000 characters."
 		)
 		.tag("support-agent")
 }
@@ -972,9 +1050,8 @@ pub(super) async fn note(
 	let settings = state.settings.get();
 	let content = checked_text(&body.content, settings.support.limits.max_message_chars)?;
 	let txn = state.database.begin().await?;
-	let ticket = hold_filing(&txn, &settings, path.id, body.turn_id)
-		.await?
-		.ticket;
+	let Held { mut ticket, turn } =
+		hold_any(&txn, &settings, path.id, body.turn_id).await?;
 	let message = messages::insert(&txn, cipher, NewMessage {
 		ticket_id: ticket.id,
 		author_kind: Some(SupportAuthorKind::Agent),
@@ -984,6 +1061,9 @@ pub(super) async fn note(
 		..Default::default()
 	})
 	.await?;
+	if turn.whisper {
+		ticket = whisper::answered(&txn, ticket, turn, &message).await?;
+	}
 	txn.commit().await?;
 	state
 		.support_runtime
@@ -1146,24 +1226,27 @@ pub(super) async fn history(
 		.limit(HISTORY_LIMIT)
 		.all(db)
 		.await?;
-	Ok(Json(
-		rows.into_iter()
-			.map(|row| PastTicket {
-				number: row.number,
-				subject: if filter::check(&row.subject, list).is_some() {
-					copy::SCREEN_WITHHELD.to_owned()
-				} else {
-					row.subject
-				},
-				status: row.status,
-				category: row.category,
-				project_ids: row.project_ids,
-				resolution: row.resolution,
-				created_at: row.created_at,
-				resolved_at: row.resolved_at
-			})
-			.collect()
-	))
+	let cipher = state.support_runtime.cipher()?;
+	let mut past = Vec::with_capacity(rows.len());
+	for row in rows {
+		let hidden = filter::check(&row.subject, list).is_some()
+			|| screening::subject_withheld(db, cipher, &row).await?;
+		past.push(PastTicket {
+			number: row.number,
+			subject: if hidden {
+				copy::SCREEN_WITHHELD.to_owned()
+			} else {
+				row.subject
+			},
+			status: row.status,
+			category: row.category,
+			project_ids: row.project_ids,
+			resolution: row.resolution,
+			created_at: row.created_at,
+			resolved_at: row.resolved_at
+		});
+	}
+	Ok(Json(past))
 }
 
 #[cfg(test)]

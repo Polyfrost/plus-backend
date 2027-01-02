@@ -45,7 +45,7 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
-			agent::tracked,
+			agent::{tracked, whisper},
 			cards::{CARD, Card},
 			contacts,
 			copy,
@@ -165,7 +165,7 @@ pub(in crate::api) async fn send_reply(
 	deliver_held(db, cipher, ticket, message, reply).await
 }
 
-async fn insert_reply(
+pub(in crate::api) async fn insert_reply(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	ticket: &support_tickets::Model,
@@ -398,8 +398,12 @@ pub(super) fn post_doc(op: TransformOperation) -> TransformOperation {
 	op.id("postSupportStaffMessage")
 		.summary("Reply on a ticket, or add a note or whisper")
 		.description(
-			"`internal` adds a note; `to_agent` adds a whisper (always internal). A \
-			 public reply goes to the player in game and in the launcher, and on \
+			"`internal` adds a note; `to_agent` adds a whisper (always internal). On a \
+			 ticket the agent doesn't own, a whisper from support staff gets its answer \
+			 as an internal note from the agent: the owner and status stay, and the \
+			 player sees nothing. A whisper from a maintainer or on a closed ticket is \
+			 only kept. \
+			 A public reply goes to the player in game and in the launcher, and on \
 			 Discord when their latest message there came from Discord, and moves the \
 			 ticket to `pending` unless it's `on_hold` or `resolved`. The first public \
 			 reply on an up-for-grabs ticket claims it unless `triage`, `as_helper` or \
@@ -565,11 +569,15 @@ pub(super) async fn post_message(
 		.await?;
 		let added =
 			images::attach(&txn, &state.s3_bucket, &ticket, &message, &image_ids).await?;
+		let ticket = whisper::sent(&txn, ticket, &message).await?;
 		txn.commit().await?;
 		state
 			.support_runtime
 			.staff_events()
 			.message(&ticket, &message);
+		if message.to_agent {
+			state.support_runtime.agent_events().answer_whisper(&ticket);
+		}
 		escalation::after_team_message(&state, staff.user.id, &message).await;
 		let settings = state.settings.get();
 		let agent = &settings.support_agent;

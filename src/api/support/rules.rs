@@ -16,6 +16,7 @@ use entities::{
 	},
 	support_attachments,
 	support_events,
+	support_macros,
 	support_messages,
 	support_rules,
 	support_tickets
@@ -28,7 +29,7 @@ use regex::{
 	RegexSetBuilder,
 	escape
 };
-use s3::error::S3Error;
+use s3::{Bucket, error::S3Error};
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait,
@@ -57,7 +58,7 @@ use crate::{
 			SupportError,
 			SupportResult,
 			agent::fanout,
-			attachments::DOWNLOAD_TYPE,
+			attachments::{DOWNLOAD_TYPE, remove_objects},
 			cards::Card,
 			choices::Settled,
 			contacts,
@@ -74,7 +75,8 @@ use crate::{
 			requests,
 			staff::{
 				access::owner_of,
-				replies::{Reply, SentReply, after_reply, send_reply},
+				images::{attach_macro, card_files},
+				replies::{Reply, SentReply, after_reply, deliver_held, insert_reply},
 				views::open_json
 			},
 			tickets
@@ -996,13 +998,24 @@ pub(in crate::api) async fn run_on_message(
 		let Some(rule) = compiled.get(index) else {
 			continue;
 		};
-		if let Some(ticket) = act(state, cipher, rule, &found_mods, Trigger {
-			ticket_id,
-			message_id: message.id,
-			left: left.as_ref()
-		})
-		.await?
-		{
+		let mut written = Vec::new();
+		let acted_on = act(
+			state,
+			cipher,
+			rule,
+			&found_mods,
+			Trigger {
+				ticket_id,
+				message_id: message.id,
+				left: left.as_ref()
+			},
+			&mut written
+		)
+		.await;
+		if acted_on.is_err() {
+			remove_objects(&state.s3_bucket, &written).await;
+		}
+		if let Some(ticket) = acted_on? {
 			acted += 1;
 			left = Some(ticket);
 		}
@@ -1016,12 +1029,45 @@ struct Trigger<'a> {
 	left: Option<&'a support_tickets::Model>
 }
 
+async fn send_macro(
+	db: &impl ConnectionTrait,
+	bucket: &Bucket,
+	cipher: &MessageCipher,
+	ticket: support_tickets::Model,
+	found: &support_macros::Model,
+	content: &str,
+	written: &mut Vec<String>
+) -> SupportResult<SentReply> {
+	let mut card = Card::auto();
+	let mut reply = Reply {
+		author_kind: SupportAuthorKind::Auto,
+		author_user_id: None,
+		card: None,
+		content,
+		macro_id: Some(found.id),
+		article_id: None,
+		agent_run_id: None,
+		keep_status: true,
+		offers_fix: false,
+		reply_to_id: None,
+		files_ask: None,
+		split_lines: false
+	};
+	let message = insert_reply(db, cipher, &ticket, &reply).await?;
+	card.files =
+		card_files(&attach_macro(db, bucket, &message, found.id, written).await?);
+	reply.card = Some(card);
+	deliver_held(db, cipher, ticket, message, reply).await
+}
+
+/// `written` holds the stored objects to remove when this fails.
 async fn act(
 	state: &ApiState,
 	cipher: &MessageCipher,
 	compiled: &Compiled,
 	mods: &Mods,
-	trigger: Trigger<'_>
+	trigger: Trigger<'_>,
+	written: &mut Vec<String>
 ) -> SupportResult<Option<support_tickets::Model>> {
 	let rule = &compiled.rule;
 	let set = &compiled.set;
@@ -1096,20 +1142,15 @@ async fn act(
 				);
 				let content =
 					format!("{}\n\n{}", body.trim_end(), copy::AUTO_REPLY_FOOTER);
-				let reply = send_reply(&txn, cipher, ticket, Reply {
-					author_kind: SupportAuthorKind::Auto,
-					author_user_id: None,
-					card: Some(Card::auto()),
-					content: &content,
-					macro_id: Some(found.id),
-					article_id: None,
-					agent_run_id: None,
-					keep_status: true,
-					offers_fix: false,
-					reply_to_id: None,
-					files_ask: None,
-					split_lines: false
-				})
+				let reply = send_macro(
+					&txn,
+					&state.s3_bucket,
+					cipher,
+					ticket,
+					found,
+					&content,
+					written
+				)
 				.await?;
 				macros::count_use(&txn, found.id).await?;
 				ticket = reply.ticket.clone();
@@ -1164,6 +1205,7 @@ async fn act(
 	)
 	.await?;
 	txn.commit().await?;
+	written.clear();
 	if let Some(sent) = &mut sent {
 		sent.ticket = applied.ticket.clone();
 	}
@@ -1233,10 +1275,24 @@ pub(in crate::api) async fn sample_tickets(
 mod tests {
 	use std::time::{Duration, Instant};
 
-	use entities::sea_orm_active_enums::{SupportResolution, SupportRuleMode};
+	use entities::{
+		prelude::*,
+		sea_orm_active_enums::{SupportResolution, SupportRuleMode},
+		support_attachments,
+		support_deliveries,
+		support_rules
+	};
 	use migrations::{Migrator, MigratorTrait};
 	use regex::{RegexSet, RegexSetBuilder};
-	use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+	use sea_orm::{
+		ColumnTrait,
+		ConnectionTrait,
+		Database,
+		DbBackend,
+		EntityTrait,
+		QueryFilter,
+		Statement
+	};
 	use serde_json::json;
 	use uuid::Uuid;
 
@@ -1247,12 +1303,22 @@ mod tests {
 		Mods,
 		RuleMatch,
 		RuleSet,
+		compile_rule,
 		dismiss,
 		events,
 		fired_rules,
 		log_text,
 		pending_suggestions,
-		scan
+		scan,
+		send_macro
+	};
+	use crate::api::support::{
+		cards::CARD,
+		fix_wait::tests::Scratch,
+		staff::{
+			images::tests::Storage,
+			macros::tests::{add_macro, add_png}
+		}
 	};
 
 	#[tokio::test]
@@ -1308,6 +1374,94 @@ mod tests {
 		let fired = fired_rules(&db, ticket).await.expect("test step");
 		assert!(fired.blocks(rule, SupportRuleMode::AutoReply, true));
 		assert!(!fired.blocks(other, SupportRuleMode::AutoReply, true));
+	}
+
+	#[tokio::test]
+	async fn an_automatic_reply_carries_the_macros_images() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let storage = Storage::open().await;
+		let id = add_macro(&scratch).await;
+		let image = add_png(&scratch, &storage, id, 10).await.expect("fits");
+		let lost = add_png(&scratch, &storage, id, 10).await.expect("fits");
+		storage
+			.bucket
+			.delete_object(&lost.s3_key)
+			.await
+			.expect("test step");
+		let found = SupportMacros::find_by_id(id)
+			.one(&scratch.db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let ticket = scratch.ticket("NULL").await;
+		let mut written = Vec::new();
+		let sent = send_macro(
+			&scratch.db,
+			&storage.bucket,
+			&scratch.cipher,
+			ticket,
+			&found,
+			"Hi",
+			&mut written
+		)
+		.await
+		.expect("a lost image doesn't stop the text");
+
+		let attached = SupportAttachments::find()
+			.filter(support_attachments::Column::MessageId.eq(sent.message.id))
+			.all(&scratch.db)
+			.await
+			.expect("test step");
+		assert_eq!(attached.len(), 1);
+		assert_eq!(attached[0].s3_key.as_ref(), written.first());
+		let stored = storage.keys();
+		assert!(stored.contains(&written[0]) && stored.contains(&image.s3_key));
+		let delivery = SupportDeliveries::find()
+			.filter(support_deliveries::Column::MessageId.eq(sent.message.id))
+			.one(&scratch.db)
+			.await
+			.expect("test step")
+			.expect("a Discord delivery");
+		assert_eq!(
+			delivery.payload[CARD]["files"],
+			json!([{ "id": attached[0].id, "name": "image-1.png" }])
+		);
+	}
+
+	#[tokio::test]
+	async fn the_forge_rule_skips_forge_mods_running_on_fabric() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let rule = SupportRules::find()
+			.filter(support_rules::Column::Name.eq("Forge"))
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("the seeded rule");
+		let matcher = compile_rule(rule).expect("the rule compiles").matcher;
+		let suggests = |line: &str| {
+			matcher.matches(&facts("help", &[line.to_owned()], &Mods::default()))
+		};
+		assert!(!suggests(
+			"\tat net.minecraftforge.fml.client.FMLClientHandler.\
+			 onInitializationComplete(FMLClientHandler.java:52) \
+			 ~[forgecompat-1.1.13+1.8.9.jar:?]"
+		));
+		for line in [
+			"[main/INFO]: Loading tweak class name \
+			 net.minecraftforge.fml.common.launcher.FMLTweaker",
+			"[main/INFO]: Forge Mod Loader version 11.15.1.2318 for Minecraft 1.8.9 \
+			 loading",
+			"ModLauncher running: args [--fml.forgeVersion, 47.2.0]",
+			"	Is Modded: Definitely; Client brand changed to 'fml,forge'"
+		] {
+			assert!(suggests(line), "{line}");
+		}
 	}
 
 	fn facts<'a>(text: &'a str, logs: &'a [String], mods: &'a Mods) -> Facts<'a> {

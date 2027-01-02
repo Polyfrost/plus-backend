@@ -26,6 +26,8 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+	#[sea_orm(has_many = "super::support_macro_images::Entity")]
+	SupportMacroImages,
 	#[sea_orm(has_many = "super::support_rules::Entity")]
 	SupportRules,
 	#[sea_orm(
@@ -52,6 +54,10 @@ pub enum Relation {
 		on_delete = "SetNull"
 	)]
 	User3
+}
+
+impl Related<super::support_macro_images::Entity> for Entity {
+	fn to() -> RelationDef { Relation::SupportMacroImages.def() }
 }
 
 impl Related<super::support_rules::Entity> for Entity {

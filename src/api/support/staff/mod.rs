@@ -7,7 +7,7 @@ mod escalation;
 pub(in crate::api) mod events;
 pub(in crate::api::support) mod exports;
 mod handover;
-mod images;
+pub(in crate::api::support) mod images;
 mod incidents;
 pub(in crate::api::support) mod issue_admin;
 pub(in crate::api::support) mod issues;
@@ -215,6 +215,11 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/support/macros/{id}/render",
 			get_with(macros::render, macros::render_doc)
+		)
+		.api_route(
+			"/admin/support/macros/{id}/images/{image_id}",
+			get_with(macros::image, macros::image_doc)
+				.delete_with(macros::delete_image, macros::delete_image_doc)
 		)
 		.api_route(
 			"/admin/support/rules",
@@ -457,6 +462,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 				.api_route(
 					"/admin/support/tickets/{id}/images",
 					post_with(images::upload, images::upload_doc)
+				)
+				.api_route(
+					"/admin/support/macros/{id}/images",
+					post_with(macros::add_image, macros::add_image_doc)
 				)
 				.layer(DefaultBodyLimit::max(images::BODY_LIMIT))
 		)
