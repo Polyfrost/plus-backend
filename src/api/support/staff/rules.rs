@@ -57,7 +57,8 @@ use crate::api::{
 		staff::{
 			TicketPath,
 			access::{ManageGate, Need, ReadGate, StaffGate, SupportStaff},
-			macros::{IdPath, LibraryGate, rendered_for},
+			images::macro_images,
+			macros::{IdPath, LibraryGate, MacroImage, rendered_for},
 			views::{open_json, user_names}
 		}
 	}
@@ -225,6 +226,7 @@ pub(super) struct Suggestion {
 	macro_id: Uuid,
 	macro_name: String,
 	content: String,
+	images: Vec<MacroImage>,
 	resolves: bool,
 	resolves_as: Option<SupportResolution>,
 	suggested_at: DateTimeWithTimeZone
@@ -805,11 +807,11 @@ pub(super) fn suggestions_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"Suggestions from `suggest` rules, and from `auto_reply` rules on a ticket \
 			 a person owns, that haven't been sent yet. `content` is the macro filled \
-			 in for this ticket. Sending a reply with the suggestion's `macro_id` \
-			 counts it as accepted. `resolves` is true when sending it with its \
-			 actions resolves the ticket, and `resolves_as` names the resolution: \
-			 the rule's own when it has one, otherwise the macro's. Requires read \
-			 access to the ticket."
+			 in for this ticket, and `images` are the macro's images. Sending a reply \
+			 with the suggestion's `macro_id` counts it as accepted. `resolves` is true \
+			 when sending it with its actions resolves the ticket, and `resolves_as` \
+			 names the resolution: the rule's own when it has one, otherwise the \
+			 macro's. Requires read access to the ticket."
 		)
 		.tag("support")
 }
@@ -845,6 +847,11 @@ pub(super) async fn suggestions(
 			macro_id: found.id,
 			macro_name: found.name.clone(),
 			content: rendered_for(db, cipher, &found, &ticket).await?,
+			images: macro_images(db, [found.id])
+				.await?
+				.into_iter()
+				.map(MacroImage::from)
+				.collect(),
 			suggested_at: pending.created_at
 		});
 	}

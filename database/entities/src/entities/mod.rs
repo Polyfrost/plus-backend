@@ -156,6 +156,7 @@ pub mod support_issues;
 pub mod support_kb_articles;
 pub mod support_link_approvals;
 pub mod support_log_notes;
+pub mod support_macro_images;
 pub mod support_macros;
 pub mod support_message_translations;
 pub mod support_messages;

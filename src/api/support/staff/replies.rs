@@ -165,7 +165,7 @@ pub(in crate::api) async fn send_reply(
 	deliver_held(db, cipher, ticket, message, reply).await
 }
 
-async fn insert_reply(
+pub(in crate::api) async fn insert_reply(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	ticket: &support_tickets::Model,
