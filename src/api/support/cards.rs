@@ -114,6 +114,7 @@ impl Card {
 	pub(super) fn system() -> Self {
 		Self {
 			author: Some(Author::System),
+			label: Some(copy::AUTOMATIC_MESSAGE.to_owned()),
 			..Self::default()
 		}
 	}
@@ -242,7 +243,10 @@ impl Card {
 
 	pub(super) fn from_value(value: Option<&Value>) -> Self {
 		let Some(value) = value else {
-			return Self::system();
+			return Self {
+				author: Some(Author::System),
+				..Self::default()
+			};
 		};
 		let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
 		Self {
@@ -495,7 +499,11 @@ mod tests {
 
 	#[test]
 	fn plain_messages_keep_the_text_and_who_wrote_it() {
-		assert_eq!(plain(&Card::system(), "Hello"), "Hello");
+		assert_eq!(
+			plain(&Card::system(), "Hello"),
+			"-# Automatic message\nHello"
+		);
+		assert_eq!(plain(&Card::from_value(None), "Hello"), "Hello");
 		assert_eq!(plain(&Card::agent("Frost", None), "Hello"), "Hello");
 		assert_eq!(
 			plain(

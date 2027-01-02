@@ -117,6 +117,7 @@ pub(crate) const UNLINKED_TEAM_TOLD: &str =
 	"We told the team, and they'll check your tickets.";
 pub(crate) const COULDNT_DELIVER: &str = "Couldn't deliver on Discord";
 pub(crate) const AUTOMATIC_REPLY: &str = "Automatic reply";
+pub(crate) const AUTOMATIC_MESSAGE: &str = "Automatic message";
 pub(crate) const AUTO_REPLY_FOOTER: &str = "A person will still read this if you reply.";
 pub(crate) const POLYFROST_TEAM: &str = "Polyfrost team";
 
