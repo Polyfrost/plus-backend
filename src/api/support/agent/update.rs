@@ -861,6 +861,13 @@ pub(super) async fn apply(
 			Some(SupportTicketStatus::OnHold) => !fields.snoozing(),
 			_ => false
 		};
+	if bug_stays_open && ticket.incident_id.is_some() {
+		return Ok(Applied {
+			ticket,
+			lines,
+			alert: None
+		});
+	}
 	if bug_stays_open
 		&& tracked::unfinished(db, ticket.id).await?.not_done.is_empty()
 		&& let Some(filed) = fix_wait::awaited(db, ticket.id, None).await?

@@ -162,7 +162,8 @@ pub(super) struct AgentIssueResult {
 	draft_reason: Option<String>,
 	linked: bool,
 	drafted: bool,
-	workaround: Option<String>
+	workaround: Option<String>,
+	incident_id: Option<Uuid>
 }
 
 impl AgentIssueResult {
@@ -176,8 +177,14 @@ impl AgentIssueResult {
 			draft_reason: issue.draft_reason.clone(),
 			linked,
 			drafted,
-			workaround: None
+			workaround: None,
+			incident_id: None
 		}
+	}
+
+	fn joined(mut self, joined: Option<&Joined>) -> Self {
+		self.incident_id = joined.map(|joined| joined.incident_id);
+		self
 	}
 
 	async fn with_workaround(mut self, db: &impl ConnectionTrait) -> Result<Self, DbErr> {
@@ -815,7 +822,9 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 creating it `open` when new, which a resolved or closed ticket refuses \
 			 (`409 resolved`). A ticket linked to the GitHub issue of an active \
 			 incident joins that incident in place of the effects above, not in a \
-			 filing turn. `409 issue_gone` when \
+			 filing turn; `incident_id` is then set, the player already has the \
+			 incident's reply, and resolving it as `bug_filed` changes nothing. \
+			 `409 issue_gone` when \
 			 the issue is gone from GitHub, `409 turn_stale`, `409 gathering_only`, \
 			 `409 not_agent_owned`. In a filing \
 			 turn (`filing_only` on the ticket) staff keep the ticket and its status, \
@@ -934,6 +943,7 @@ pub(super) async fn link(
 			incidents::after_join(&state, joined).await;
 		}
 		let result = AgentIssueResult::of(&issue, false, drafted)
+			.joined(joined.as_ref())
 			.with_workaround(&state.database)
 			.await?;
 		return Ok(Json(result));
@@ -970,6 +980,7 @@ pub(super) async fn link(
 	}
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	let result = AgentIssueResult::of(&issue, true, drafted)
+		.joined(joined.as_ref())
 		.with_workaround(&state.database)
 		.await?;
 	Ok(Json(result))
