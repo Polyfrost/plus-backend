@@ -467,10 +467,12 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 	if let Some(alert) = &alert {
 		alerts::announce(&state.support_runtime, alert);
 	}
-	if !lines.is_empty()
+	if (!lines.is_empty() || ticket.status != sent.ticket.status)
 		&& let Some(user) = &sent.user
 	{
-		announce_messages(state, user, &ticket, lines).await;
+		if !lines.is_empty() {
+			announce_messages(state, user, &ticket, lines).await;
+		}
 		announce_ticket(state, user, &ticket).await;
 	}
 	if let Some(outcome) = &handed {
