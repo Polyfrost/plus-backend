@@ -377,7 +377,7 @@ async fn store(
 	.await?)
 }
 
-pub(super) async fn macro_images(
+pub(in crate::api::support) async fn macro_images(
 	db: &impl ConnectionTrait,
 	macro_ids: impl IntoIterator<Item = Uuid>
 ) -> Result<Vec<support_macro_images::Model>, DbErr> {
