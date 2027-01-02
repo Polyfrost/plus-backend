@@ -1279,7 +1279,8 @@ mod tests {
 		prelude::*,
 		sea_orm_active_enums::{SupportResolution, SupportRuleMode},
 		support_attachments,
-		support_deliveries
+		support_deliveries,
+		support_rules
 	};
 	use migrations::{Migrator, MigratorTrait};
 	use regex::{RegexSet, RegexSetBuilder};
@@ -1302,6 +1303,7 @@ mod tests {
 		Mods,
 		RuleMatch,
 		RuleSet,
+		compile_rule,
 		dismiss,
 		events,
 		fired_rules,
@@ -1426,6 +1428,40 @@ mod tests {
 			delivery.payload[CARD]["files"],
 			json!([{ "id": attached[0].id, "name": "image-1.png" }])
 		);
+	}
+
+	#[tokio::test]
+	async fn the_forge_rule_skips_forge_mods_running_on_fabric() {
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let rule = SupportRules::find()
+			.filter(support_rules::Column::Name.eq("Forge"))
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("the seeded rule");
+		let matcher = compile_rule(rule).expect("the rule compiles").matcher;
+		let suggests = |line: &str| {
+			matcher.matches(&facts("help", &[line.to_owned()], &Mods::default()))
+		};
+		assert!(!suggests(
+			"\tat net.minecraftforge.fml.client.FMLClientHandler.\
+			 onInitializationComplete(FMLClientHandler.java:52) \
+			 ~[forgecompat-1.1.13+1.8.9.jar:?]"
+		));
+		for line in [
+			"[main/INFO]: Loading tweak class name \
+			 net.minecraftforge.fml.common.launcher.FMLTweaker",
+			"[main/INFO]: Forge Mod Loader version 11.15.1.2318 for Minecraft 1.8.9 \
+			 loading",
+			"ModLauncher running: args [--fml.forgeVersion, 47.2.0]",
+			"	Is Modded: Definitely; Client brand changed to 'fml,forge'"
+		] {
+			assert!(suggests(line), "{line}");
+		}
 	}
 
 	fn facts<'a>(text: &'a str, logs: &'a [String], mods: &'a Mods) -> Facts<'a> {
