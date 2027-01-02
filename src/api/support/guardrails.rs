@@ -134,13 +134,17 @@ const NOT_URCHIN: &[&str] = &[
 	"banned",
 	"unban",
 	"mute",
+	"mutes",
 	"muted",
 	"unmute",
 	"kick",
+	"kicks",
 	"kicked",
 	"timeout",
+	"timeouts",
 	"timed",
 	"warn",
+	"warns",
 	"warned",
 	"warning",
 	"warnings",
@@ -451,7 +455,11 @@ pub(super) fn wants_person(text: &str, agent: &SupportAgentSettings) -> bool {
 /// Urchin is a third-party tag service, so staff can't handle its appeals.
 pub(super) fn about_urchin(text: &str) -> bool {
 	let words = phrase_words(text);
-	let bare = || words.iter().map(|word| word.trim_end_matches("'s"));
+	let bare = || {
+		words
+			.iter()
+			.map(|word| word.trim_matches('\'').trim_end_matches("'s"))
+	};
 	bare().any(|word| word == "urchin") && !bare().any(|word| NOT_URCHIN.contains(&word))
 }
 
@@ -782,6 +790,8 @@ mod tests {
 		assert!(!about_urchin("urchin tagged me and i got a warning in your discord"));
 		assert!(!about_urchin("urchin tagged me and hypixel's staff won't help"));
 		assert!(about_urchin("why does urchin's tag show on me"));
+		assert!(about_urchin("how do i get the 'urchin' tag off"));
+		assert!(!about_urchin("i got two timeouts after urchin tagged me"));
 		assert!(!about_urchin(
 			"i got muted in your discord for talking about urchin, can you unmute me"
 		));
