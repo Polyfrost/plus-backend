@@ -685,6 +685,7 @@ def test_admin_mcp(admin):
 	never_tools = {
 		"grant_cosmetic", "get_player_transactions", "mint_special_chat_token", "dashboard_login",
 		"support_agent_events", "support_staff_events",
+		"get_support_ticket_gift_options", "give_support_ticket_gifts", "list_support_gifts", "revoke_support_gift",
 	}
 	support_prefixes = ("/v1/admin/support/", "/v1/agent/support/")
 	probe_bytes = 3 * 1024 * 1024

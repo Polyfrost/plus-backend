@@ -358,7 +358,7 @@ pub(super) fn is_sold() -> Condition {
 }
 
 /// Matches cosmetics a player unlocks by linking an account, any or a given one.
-pub(super) fn is_link_unlock() -> Condition {
+pub(in crate::api) fn is_link_unlock() -> Condition {
 	Condition::any()
 		.add(cosmetic::Column::UnlockLink.is_not_null())
 		.add(cosmetic::Column::UnlockAnyLink.eq(true))
@@ -368,6 +368,17 @@ pub(super) fn is_link_unlock() -> Condition {
 /// unlocks by linking an account.
 pub(super) fn is_listed() -> Condition {
 	Condition::any().add(is_sold()).add(is_link_unlock())
+}
+
+/// Matches cosmetics support staff may give away: enabled, on sale, and not a
+/// reward for linking an account. Staff, event and other unsold cosmetics have
+/// no store product, so they never match.
+pub(in crate::api) fn is_giftable() -> Condition {
+	Condition::all()
+		.add(cosmetic::Column::Enabled.eq(true))
+		.add(in_enabled_group())
+		.add(is_sold())
+		.add(is_link_unlock().not())
 }
 
 pub(super) async fn load_groups<C: ConnectionTrait>(db: &C) -> Result<Groups, DbErr> {

@@ -19,7 +19,7 @@ use entities::{
 	player_set_discovery, player_skin, prelude::*, premium_reward_grant, relationship_requests, relationships,
 	sea_orm_active_enums::{DeletionRequestStatus, GroupKind, LinkProvider},
 	session_invites, social_settings, special_chat_cooldowns, subscription, subscription_trial,
-	support_push_subscriptions, support_read_state, support_staff_status, support_watchers,
+	support_gifts, support_push_subscriptions, support_read_state, support_staff_status, support_watchers,
 	transaction, user, user_role,
 };
 use std::time::Duration;
@@ -400,6 +400,7 @@ async fn delete_rows(txn: &DatabaseTransaction, id: i32) -> Result<(), DbErr> {
 	purge::<OauthGrants>(txn, oauth_grants::Column::UserId.eq(id)).await?;
 	purge::<OauthRequests>(txn, oauth_requests::Column::UserId.eq(id)).await?;
 	purge::<PremiumRewardGrant>(txn, premium_reward_grant::Column::UserId.eq(id)).await?;
+	purge::<SupportGifts>(txn, support_gifts::Column::PlayerId.eq(id)).await?;
 	purge::<SubscriptionTrial>(txn, subscription_trial::Column::PlayerId.eq(id)).await?;
 	purge::<UserRole>(txn, user_role::Column::UserId.eq(id)).await?;
 	purge::<OneclientShareCollaborator>(txn, oneclient_share_collaborator::Column::PlayerId.eq(id)).await?;
@@ -540,6 +541,7 @@ mod tests {
 		("session_invites", "RecipientId"),
 		("social_settings", "UserId"),
 		("subscription_trial", "PlayerId"),
+		("support_gifts", "PlayerId"),
 		("support_push_subscriptions", "UserId"),
 		("support_read_state", "UserId"),
 		("support_staff_status", "UserId"),
@@ -596,6 +598,8 @@ mod tests {
 		("support_data_exports", "DownloadedBy"),
 		("support_data_exports", "RequestedBy"),
 		("support_events", "ActorUserId"),
+		("support_gifts", "GivenBy"),
+		("support_gifts", "RevokedBy"),
 		("support_incidents", "CreatedBy"),
 		("support_issues", "CreatedBy"),
 		("support_kb_articles", "ConfirmedBy"),
@@ -624,7 +628,7 @@ mod tests {
 	const ENTITIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/database/entities/src/entities");
 	const MIGRATIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/database/migrations/src");
 	/// Raw SQL foreign keys to `user`; `issue_*` tables have no entity for the test below to read.
-	const RAW_USER_REFERENCES: usize = 61;
+	const RAW_USER_REFERENCES: usize = 64;
 
 	/// Reads the generated entities, so a new foreign key to `user` fails here until
 	/// `erase_player` handles it and it is listed above.
