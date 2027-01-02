@@ -43,6 +43,7 @@ use crate::{
 				turns::{
 					TurnBudget,
 					TurnStarted,
+					category_needs_person,
 					expire,
 					hourly_refused,
 					keeps_agent_off,
@@ -55,7 +56,6 @@ use crate::{
 			},
 			contacts,
 			copy,
-			guardrails,
 			messages,
 			persona,
 			screening::{self, OnFlag},
@@ -359,7 +359,7 @@ async fn kept_off(
 ) -> SupportResult<bool> {
 	let now = Utc::now().fixed_offset();
 	Ok(contact.agent_cutoff_until.is_some_and(|until| until > now)
-		|| guardrails::human_only_category(ticket.category.as_deref(), agent)
+		|| category_needs_person(db, cipher, agent, ticket).await?
 		|| keeps_agent_off(db, cipher, agent, ticket).await?)
 }
 

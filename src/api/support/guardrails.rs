@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::api::support::{
 	alerts::SAFETY_THREAT,
 	copy,
-	settings::SupportAgentSettings
+	settings::SupportAgentSettings,
+	staff::access::APPEAL
 };
 
 const PHRASE_CHARS: usize = 80;
@@ -123,7 +124,6 @@ const MONEY_GIFTS: &[&str] = &[
 	"free of charge",
 	"on the house"
 ];
-pub(super) const APPEAL: &str = "appeal";
 const NOT_URCHIN: &[&str] = &[
 	"polyfrost",
 	"polyplus",
@@ -132,7 +132,18 @@ const NOT_URCHIN: &[&str] = &[
 	"ban",
 	"bans",
 	"banned",
-	"unban"
+	"unban",
+	"mute",
+	"muted",
+	"unmute",
+	"kick",
+	"kicked",
+	"timeout",
+	"timed",
+	"warn",
+	"warned",
+	"blacklist",
+	"blacklisted"
 ];
 const NEGATIONS: &[&str] = &[
 	"not", "no", "never", "can't", "cannot", "cant", "don't", "dont", "won't", "wont",
@@ -442,15 +453,25 @@ pub(super) fn about_urchin(text: &str) -> bool {
 		&& !words.iter().any(|word| NOT_URCHIN.contains(&word.as_str()))
 }
 
+pub(super) fn mentions_appeal(text: &str, agent: &SupportAgentSettings) -> bool {
+	agent.human_only_keywords.iter().any(|keyword| {
+		keyword.trim().eq_ignore_ascii_case(APPEAL)
+			&& has_phrase(text, slice::from_ref(keyword))
+	})
+}
+
+/// `urchin` is whether the whole ticket is about Urchin, so the appeal keyword
+/// doesn't hand it off.
 pub(super) fn person_reason(
 	text: &str,
-	agent: &SupportAgentSettings
+	agent: &SupportAgentSettings,
+	urchin: bool
 ) -> Option<&'static str> {
 	if has_phrase(text, &agent.self_harm_keywords) {
 		Some(SELF_HARM)
 	} else if agent.human_only_keywords.iter().any(|keyword| {
 		has_phrase(text, slice::from_ref(keyword))
-			&& !(keyword.trim().eq_ignore_ascii_case(APPEAL) && about_urchin(text))
+			&& !(urchin && keyword.trim().eq_ignore_ascii_case(APPEAL))
 	}) {
 		Some(HUMAN_ONLY)
 	} else if wants_person(text, agent) {
@@ -465,7 +486,7 @@ pub(super) fn data_loss(text: &str, agent: &SupportAgentSettings) -> bool {
 }
 
 pub(super) fn needs_staff(text: &str, agent: &SupportAgentSettings) -> bool {
-	person_reason(text, agent).is_some() || data_loss(text, agent)
+	person_reason(text, agent, about_urchin(text)).is_some() || data_loss(text, agent)
 }
 
 fn capped(text: &str) -> String {
@@ -658,7 +679,7 @@ mod tests {
 			"Bist du ein Mensch oder ein Bot?",
 			"¿Eres un bot o un humano?"
 		] {
-			assert_eq!(person_reason(text, &agent), None, "{text}");
+			assert_eq!(person_reason(text, &agent, false), None, "{text}");
 		}
 		for text in [
 			"human",
@@ -669,10 +690,10 @@ mod tests {
 			"is this a bot, i want staff",
 			"are you a bot staff pls"
 		] {
-			assert_eq!(person_reason(text, &agent), Some("human"), "{text}");
+			assert_eq!(person_reason(text, &agent, false), Some("human"), "{text}");
 		}
 		assert_eq!(
-			person_reason("are you a human? i want a refund", &agent),
+			person_reason("are you a human? i want a refund", &agent, false),
 			Some("human_only")
 		);
 	}
@@ -694,7 +715,7 @@ mod tests {
 			"at least im talking to a human instead of a bot",
 			"i have a feeling that ur a human controlling this bot"
 		] {
-			if person_reason(text, &agent).is_some() {
+			if person_reason(text, &agent, false).is_some() {
 				counted.push(text);
 			}
 		}
@@ -733,10 +754,10 @@ mod tests {
 			"at least im talking to a human instead of a bot, can staff check it",
 			"are you a human operator or can staff help"
 		] {
-			assert_eq!(person_reason(text, &agent), Some("human"), "{text}");
+			assert_eq!(person_reason(text, &agent, false), Some("human"), "{text}");
 		}
 		assert_eq!(
-			person_reason("i thought i was talking to a human, refund me", &agent),
+			person_reason("i thought i was talking to a human, refund me", &agent, false),
 			Some("human_only")
 		);
 	}
@@ -744,21 +765,20 @@ mod tests {
 	#[test]
 	fn an_urchin_appeal_stays_with_the_agent() {
 		let agent = SupportAgentSettings::default();
-		assert_eq!(
-			person_reason(
-				"it says im a marked cheater on urchin, how can i appeal that",
-				&agent
-			),
-			None
-		);
+		let text = "it says im a marked cheater on urchin, how can i appeal that";
+		assert_eq!(person_reason(text, &agent, about_urchin(text)), None);
 		for text in [
 			"how can i appeal that",
 			"appeal my hypixel ban, urchin tagged me",
 			"i got banned from polyfrost, not urchin. how do i appeal",
 			"urchin appeal, and i want a refund"
 		] {
-			assert_eq!(person_reason(text, &agent), Some("human_only"), "{text}");
+			let reason = person_reason(text, &agent, about_urchin(text));
+			assert_eq!(reason, Some("human_only"), "{text}");
 		}
+		assert!(!about_urchin(
+			"i got muted in your discord for talking about urchin, can you unmute me"
+		));
 	}
 
 	const NOTES: &str = "## crash-on-join\nclass: wait, turn: player\n- Likely cause: an \

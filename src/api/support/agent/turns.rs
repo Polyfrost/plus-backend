@@ -79,7 +79,7 @@ use crate::{
 			escalation,
 			events,
 			fix_wait::WAITING_FIX,
-			guardrails::{self, APPEAL, HUMAN, HUMAN_ONLY, SELF_HARM},
+			guardrails::{self, HUMAN, HUMAN_ONLY, SELF_HARM},
 			held,
 			incidents,
 			messages,
@@ -89,6 +89,7 @@ use crate::{
 			screening::{self, OnFlag, SCREENED},
 			settings::{AgentMode, SupportAgentSettings},
 			solve_check::{self, By, Choice, Solved},
+			staff::access::APPEAL,
 			tickets
 		},
 		v0::websocket::structs::ClientBoundPacket
@@ -662,10 +663,14 @@ async fn person_ask(
 	ticket: &support_tickets::Model
 ) -> SupportResult<Option<PersonAsk>> {
 	let texts = uncovered_contact_texts(db, cipher, ticket).await?;
+	let urchin = texts
+		.iter()
+		.any(|(_, text)| guardrails::mentions_appeal(text, agent))
+		&& about_urchin(db, cipher, ticket).await?;
 	let asks: Vec<PersonAsk> = texts
 		.iter()
 		.filter_map(|(at, text)| {
-			guardrails::person_reason(text, agent).map(|reason| PersonAsk {
+			guardrails::person_reason(text, agent, urchin).map(|reason| PersonAsk {
 				reason,
 				last_at: *at
 			})
@@ -960,7 +965,7 @@ pub(super) async fn staff_whispered(
 
 /// Staff can't handle Urchin appeals, so the category doesn't keep the agent off
 /// those.
-async fn category_needs_person(
+pub(super) async fn category_needs_person(
 	db: &impl ConnectionTrait,
 	cipher: &MessageCipher,
 	agent: &SupportAgentSettings,
@@ -970,9 +975,16 @@ async fn category_needs_person(
 	if !guardrails::human_only_category(category, agent) {
 		return Ok(false);
 	}
-	if category != Some(APPEAL) {
-		return Ok(true);
-	}
+	Ok(category != Some(APPEAL) || !about_urchin(db, cipher, ticket).await?)
+}
+
+/// Whether everything the player wrote is about Urchin. A message that can't be
+/// read counts as not, so the ticket goes to staff.
+async fn about_urchin(
+	db: &impl ConnectionTrait,
+	cipher: &MessageCipher,
+	ticket: &support_tickets::Model
+) -> SupportResult<bool> {
 	let rows = SupportMessages::find()
 		.filter(support_messages::Column::TicketId.eq(ticket.id))
 		.filter(support_messages::Column::AuthorKind.eq(SupportAuthorKind::Contact))
@@ -984,12 +996,12 @@ async fn category_needs_person(
 	let mut said = String::new();
 	for row in rows {
 		let Ok(text) = cipher.decrypt(&row.content) else {
-			return Ok(true);
+			return Ok(false);
 		};
 		said.push_str(&text);
 		said.push('\n');
 	}
-	Ok(!guardrails::about_urchin(&said))
+	Ok(guardrails::about_urchin(&said))
 }
 
 #[expect(clippy::too_many_arguments, reason = "everything that can stop a turn")]
@@ -2307,6 +2319,46 @@ pub(in crate::api::support) mod tests {
 				.expect("test step");
 			assert_eq!(stop, expected, "{text}");
 		}
+	}
+
+	#[tokio::test]
+	async fn an_urchin_appeal_split_over_messages_stays_with_the_agent() {
+		let (cipher, agent) = (test_cipher(), sending());
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let marked = "im a marked cheater on urchin";
+		say(&db, &ticket, SupportAuthorKind::Contact, marked).await;
+		say(&db, &ticket, SupportAuthorKind::Contact, "how can i appeal that").await;
+		let ask = asks_for_person(&db, &cipher, &agent, &ticket)
+			.await
+			.expect("test step");
+		assert_eq!(ask, None);
+		say(&db, &ticket, SupportAuthorKind::Contact, "and i want a refund").await;
+		let ask = asks_for_person(&db, &cipher, &agent, &ticket)
+			.await
+			.expect("test step");
+		assert_eq!(ask, Some(HUMAN_ONLY));
+	}
+
+	#[tokio::test]
+	async fn a_polyfrost_mute_appeal_about_urchin_goes_to_staff() {
+		let (cipher, agent) = (test_cipher(), sending());
+		let Some((db, mut ticket)) = scratch_ticket().await else {
+			return;
+		};
+		ticket.category = Some(APPEAL.to_owned());
+		say(
+			&db,
+			&ticket,
+			SupportAuthorKind::Contact,
+			"i got muted in your discord for talking about urchin, can you unmute me"
+		)
+		.await;
+		let stop = category_stop(&db, &cipher, &agent, &ticket, false)
+			.await
+			.expect("test step");
+		assert_eq!(stop, Some(HUMAN_ONLY));
 	}
 
 	#[tokio::test]
