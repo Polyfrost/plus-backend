@@ -57,6 +57,7 @@ use crate::api::{
 		count_comment,
 		events,
 		github::{FoundIssue, GitHubError},
+		incidents,
 		issue_sync::{
 			self,
 			EVENT_KIND,
@@ -940,6 +941,15 @@ pub(super) async fn link(
 	}
 	after_hold(&state, &before, &ticket, true).await;
 	issue_sync::fire_watches(&state, &fire).await;
+	if matches!(act, Act::Now)
+		&& let Err(error) = incidents::join_by_issue(&state, ticket.id, &issue).await
+	{
+		tracing::warn!(
+			%error,
+			ticket_id = %ticket.id,
+			"a linked ticket didn't join its issue's incident"
+		);
+	}
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	let result = AgentIssueResult::of(&issue, true, drafted)
 		.with_workaround(&state.database)

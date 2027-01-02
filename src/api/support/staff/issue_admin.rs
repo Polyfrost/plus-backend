@@ -93,6 +93,7 @@ use crate::api::{
 		crashes,
 		events,
 		github::{GitHubStatus, IssueLookup},
+		incidents,
 		issue_sync::{
 			self,
 			After,
@@ -1762,6 +1763,13 @@ async fn link_ticket(
 		}
 	}
 	issue_sync::fire_watches(state, &fire).await;
+	if let Err(error) = incidents::join_by_issue(state, ticket_id, &issue).await {
+		tracing::warn!(
+			%error,
+			%ticket_id,
+			"a linked ticket didn't join its issue's incident"
+		);
+	}
 	if let Err(error) = releases::after_staff_link(state, &issue, ticket_id).await {
 		tracing::warn!(%error, %ticket_id, "a linked ticket's incident fix wasn't sent");
 	}
