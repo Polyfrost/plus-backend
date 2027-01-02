@@ -548,6 +548,7 @@ pub(super) fn likely_cause_line(
 mod tests {
 	use super::{
 		Problem,
+		about_urchin,
 		allowed,
 		build_page,
 		capped,
