@@ -149,7 +149,9 @@ const NOT_URCHIN: &[&str] = &[
 	"warning",
 	"warnings",
 	"blacklist",
-	"blacklisted"
+	"blacklists",
+	"blacklisted",
+	"blacklisting"
 ];
 const NEGATIONS: &[&str] = &[
 	"not", "no", "never", "can't", "cannot", "cant", "don't", "dont", "won't", "wont",
@@ -460,7 +462,10 @@ pub(super) fn about_urchin(text: &str) -> bool {
 			.iter()
 			.map(|word| word.trim_matches('\'').trim_end_matches("'s"))
 	};
-	bare().any(|word| word == "urchin") && !bare().any(|word| NOT_URCHIN.contains(&word))
+	let timed_out = words.windows(2).any(|pair| pair[0] == "time" && pair[1] == "out");
+	bare().any(|word| word == "urchin")
+		&& !timed_out
+		&& !bare().any(|word| NOT_URCHIN.contains(&word))
 }
 
 pub(super) fn mentions_appeal(text: &str, agent: &SupportAgentSettings) -> bool {
@@ -792,6 +797,8 @@ mod tests {
 		assert!(about_urchin("why does urchin's tag show on me"));
 		assert!(about_urchin("how do i get the 'urchin' tag off"));
 		assert!(!about_urchin("i got two timeouts after urchin tagged me"));
+		assert!(!about_urchin("can i appeal my discord time-out? it was about urchin"));
+		assert!(!about_urchin("am i blacklisting myself by using urchin"));
 		assert!(!about_urchin(
 			"i got muted in your discord for talking about urchin, can you unmute me"
 		));

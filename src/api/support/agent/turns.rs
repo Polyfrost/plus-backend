@@ -975,10 +975,7 @@ pub(super) async fn category_needs_person(
 	if !guardrails::human_only_category(category, agent) {
 		return Ok(false);
 	}
-	// A ticket held for a greeting has nothing to tell yet whether the Appeal is
-	// about Urchin, so it waits for the player's next message.
-	let held = ticket.greeting_hold_at.is_some();
-	Ok(category != Some(APPEAL) || (!held && !about_urchin(db, cipher, ticket).await?))
+	Ok(category != Some(APPEAL) || !about_urchin(db, cipher, ticket).await?)
 }
 
 /// Whether everything the player wrote is about Urchin. A message that can't be
@@ -1143,7 +1140,9 @@ pub(in crate::api) async fn category_stop(
 	ticket: &support_tickets::Model,
 	first: bool
 ) -> SupportResult<Option<&'static str>> {
-	if category_needs_person(db, cipher, agent, ticket).await? {
+	let waits =
+		ticket.greeting_hold_at.is_some() && ticket.category.as_deref() == Some(APPEAL);
+	if !waits && category_needs_person(db, cipher, agent, ticket).await? {
 		return Ok(Some(HUMAN_ONLY));
 	}
 	if let Some(reason) = repeat_contact(db, ticket).await? {
@@ -2359,10 +2358,14 @@ pub(in crate::api::support) mod tests {
 		assert_eq!(ticket.status, SupportTicketStatus::Pending);
 		let mut ticket = ticket;
 		ticket.category = Some(APPEAL.to_owned());
+		let stop = category_stop(&db, &cipher, &agent, &ticket, false)
+			.await
+			.expect("test step");
+		assert_eq!(stop, None);
 		let needs = category_needs_person(&db, &cipher, &agent, &ticket)
 			.await
 			.expect("test step");
-		assert!(!needs);
+		assert!(needs);
 	}
 
 	#[tokio::test]
