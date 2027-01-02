@@ -2342,6 +2342,21 @@ pub(in crate::api::support) mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_greeting_under_appeal_is_held() {
+		let (cipher, agent) = (test_cipher(), sending());
+		let Some((db, mut ticket)) = scratch_ticket().await else {
+			return;
+		};
+		ticket.category = Some(APPEAL.to_owned());
+		let (ticket, greeting) =
+			tickets::hold_if_greeting(&db, &cipher, &agent, ticket, "hi", 0)
+				.await
+				.expect("test step");
+		assert!(greeting.is_some());
+		assert_eq!(ticket.status, SupportTicketStatus::Pending);
+	}
+
+	#[tokio::test]
 	async fn a_polyfrost_mute_appeal_about_urchin_goes_to_staff() {
 		let (cipher, agent) = (test_cipher(), sending());
 		let Some((db, mut ticket)) = scratch_ticket().await else {

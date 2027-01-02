@@ -51,6 +51,7 @@ use crate::{
 		screening,
 		settings::{AgentMode, SupportAgentSettings, SupportSettings},
 		solve_check,
+		staff::access::APPEAL,
 		sweepers
 	},
 	utils::encryption::MessageCipher
@@ -906,9 +907,11 @@ pub(super) async fn hold_if_greeting(
 	content: &str,
 	attachments: usize
 ) -> Result<(support_tickets::Model, Option<support_messages::Model>), DbErr> {
-	if guardrails::human_only_category(ticket.category.as_deref(), agent)
-		|| !is_greeting_only(content, attachments, agent)
-	{
+	// An Appeal can still be about Urchin, which stays with the agent, and a greeting
+	// can't tell.
+	let goes_to_staff = ticket.category.as_deref() != Some(APPEAL)
+		&& guardrails::human_only_category(ticket.category.as_deref(), agent);
+	if goes_to_staff || !is_greeting_only(content, attachments, agent) {
 		return Ok((ticket, None));
 	}
 	let greeting = messages::insert(db, cipher, NewMessage {
