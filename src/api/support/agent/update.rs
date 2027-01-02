@@ -861,7 +861,7 @@ pub(super) async fn apply(
 			Some(SupportTicketStatus::OnHold) => !fields.snoozing(),
 			_ => false
 		};
-	if bug_stays_open && incidents::in_active_incident(db, &ticket).await? {
+	if bug_stays_open && incidents::covers_open_bugs(db, &ticket).await? {
 		// The incident tells the player about the fix, so the hold is silent.
 		return Ok(Applied {
 			ticket: fix_wait::hold(db, ticket, None).await?,
@@ -1824,17 +1824,24 @@ mod tests {
 		};
 		let settings = Settings::default();
 		let cipher = cipher();
-		for (status, notices) in [("fixed", 1), ("active", 0)] {
+		for (status, about, notices) in
+			[("fixed", "this", 1), ("active", "this", 0), ("active", "other", 1)]
+		{
 			let mut ticket = new_ticket(&db, AGENT).await;
 			ticket.tags = vec![WORKAROUND.to_owned()];
 			let (issue, incident) = (Uuid::new_v4(), Uuid::new_v4());
+			let url = match about {
+				"this" => format!("https://github.com/test/{issue}/issues/1"),
+				_ => "https://github.com/test/other/issues/1".to_owned()
+			};
 			db.execute_unprepared(&format!(
 				"INSERT INTO support_issues (id, repo, number, title, state) VALUES \
 				 ('{issue}', 'test/{issue}', 1, 'Crash', 'open'); INSERT INTO \
 				 support_ticket_issues (ticket_id, issue_id) VALUES ('{0}', '{issue}'); \
-				 INSERT INTO support_incidents (id, title, status, public_message) VALUES \
-				 ('{incident}', 'Crash', '{status}', 'Crash'); UPDATE support_tickets SET \
-				 incident_id = '{incident}' WHERE id = '{0}'",
+				 INSERT INTO support_incidents (id, title, status, public_message, \
+				 github_issue_url) VALUES ('{incident}', 'Crash', '{status}', 'Crash', \
+				 '{url}'); UPDATE support_tickets SET incident_id = '{incident}' WHERE \
+				 id = '{0}'",
 				ticket.id
 			))
 			.await
@@ -1850,7 +1857,7 @@ mod tests {
 				.expect("test step")
 				.reconciled
 				.ticket;
-			if status == "active" {
+			if notices == 0 {
 				ticket.solve_check = Some(json!({ "choice": "fixed" }));
 			}
 			let fields = Fields {
@@ -1861,9 +1868,10 @@ mod tests {
 			let applied = apply(&db, &cipher, &settings, ticket, fields, None)
 				.await
 				.expect("test step");
-			assert_eq!(applied.ticket.status, SupportTicketStatus::OnHold, "{status}");
-			assert_eq!(applied.lines.len(), notices, "{status}");
-			assert_eq!(applied.ticket.solve_check, None, "{status}");
+			let case = format!("{status} {about}");
+			assert_eq!(applied.ticket.status, SupportTicketStatus::OnHold, "{case}");
+			assert_eq!(applied.lines.len(), notices, "{case}");
+			assert_eq!(applied.ticket.solve_check, None, "{case}");
 		}
 	}
 

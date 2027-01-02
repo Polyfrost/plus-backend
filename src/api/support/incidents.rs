@@ -12,6 +12,7 @@ use entities::{
 		SupportChannel,
 		SupportChoiceOutcome,
 		SupportIncidentStatus,
+		SupportIssueState,
 		SupportTicketStatus
 	},
 	support_alerts,
@@ -21,6 +22,7 @@ use entities::{
 	support_issues,
 	support_messages,
 	support_needs_you,
+	support_ticket_issues,
 	support_tickets,
 	user
 };
@@ -921,19 +923,34 @@ pub(in crate::api) async fn in_issue_incident(
 	}))
 }
 
-/// Whether the ticket's incident is still active. A reopened ticket keeps the
-/// incident it was in after that incident resolves.
-pub(in crate::api) async fn in_active_incident(
+/// Whether the ticket's active incident is about every unfixed bug the ticket is
+/// linked to, so the incident tells the player about them. A reopened ticket keeps
+/// the incident it was in after that incident resolves.
+pub(in crate::api) async fn covers_open_bugs(
 	db: &impl ConnectionTrait,
 	ticket: &support_tickets::Model
 ) -> Result<bool, DbErr> {
 	let Some(id) = ticket.incident_id else {
 		return Ok(false);
 	};
-	Ok(SupportIncidents::find_by_id(id)
+	let Some(url) = SupportIncidents::find_by_id(id)
 		.one(db)
 		.await?
-		.is_some_and(|incident| incident.status == SupportIncidentStatus::Active))
+		.filter(|incident| incident.status == SupportIncidentStatus::Active)
+		.and_then(|incident| incident.github_issue_url)
+	else {
+		return Ok(false);
+	};
+	let open = SupportIssues::find()
+		.inner_join(SupportTicketIssues)
+		.filter(support_ticket_issues::Column::TicketId.eq(ticket.id))
+		.filter(
+			support_issues::Column::State
+				.is_in([SupportIssueState::Open, SupportIssueState::Draft])
+		)
+		.all(db)
+		.await?;
+	Ok(!open.is_empty() && open.iter().all(|issue| is_issue(&url, issue)))
 }
 
 /// The active incident whose GitHub issue is `issue`.
