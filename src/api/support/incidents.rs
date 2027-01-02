@@ -903,6 +903,33 @@ pub(in crate::api) async fn join_issue_incident(
 	join_releasing(db, release, ticket.clone(), &incident, actor, "issue", note).await
 }
 
+/// Whether the ticket is already in the active incident about `issue`.
+pub(in crate::api) async fn in_issue_incident(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	issue: &support_issues::Model
+) -> Result<bool, DbErr> {
+	let Some(id) = ticket.incident_id else {
+		return Ok(false);
+	};
+	Ok(issue_incident(db, issue).await?.is_some_and(|incident| incident.id == id))
+}
+
+/// Whether the ticket's incident is still active. A reopened ticket keeps the
+/// incident it was in after that incident resolves.
+pub(in crate::api) async fn in_active_incident(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<bool, DbErr> {
+	let Some(id) = ticket.incident_id else {
+		return Ok(false);
+	};
+	Ok(SupportIncidents::find_by_id(id)
+		.one(db)
+		.await?
+		.is_some_and(|incident| incident.status == SupportIncidentStatus::Active))
+}
+
 /// The active incident whose GitHub issue is `issue`.
 pub(in crate::api) async fn issue_incident(
 	db: &impl ConnectionTrait,

@@ -182,9 +182,16 @@ impl AgentIssueResult {
 		}
 	}
 
-	fn joined(mut self, joined: Option<&Joined>) -> Self {
-		self.incident_id = joined.map(|joined| joined.incident_id);
-		self
+	async fn incident(
+		mut self,
+		db: &impl ConnectionTrait,
+		ticket: &support_tickets::Model,
+		issue: &support_issues::Model
+	) -> Result<Self, DbErr> {
+		if incidents::in_issue_incident(db, ticket, issue).await? {
+			self.incident_id = ticket.incident_id;
+		}
+		Ok(self)
 	}
 
 	async fn with_workaround(mut self, db: &impl ConnectionTrait) -> Result<Self, DbErr> {
@@ -372,6 +379,9 @@ async fn effects(
 	filing: bool
 ) -> SupportResult<(support_tickets::Model, Vec<Uuid>, Option<Joined>)> {
 	if issue.gone_at.is_some() {
+		return Ok((ticket, Vec::new(), None));
+	}
+	if incidents::in_issue_incident(db, &ticket, issue).await? {
 		return Ok((ticket, Vec::new(), None));
 	}
 	// A filing turn must not message the player, and joining or firing would.
@@ -933,6 +943,9 @@ pub(super) async fn link(
 				(ticket, false)
 			}
 		};
+		let result = AgentIssueResult::of(&issue, false, drafted)
+			.incident(&txn, &ticket, &issue)
+			.await?;
 		txn.commit().await?;
 		if let Some(reported) = reported {
 			reported.announce(&state).await;
@@ -942,11 +955,7 @@ pub(super) async fn link(
 		if let Some(joined) = &joined {
 			incidents::after_join(&state, joined).await;
 		}
-		let result = AgentIssueResult::of(&issue, false, drafted)
-			.joined(joined.as_ref())
-			.with_workaround(&state.database)
-			.await?;
-		return Ok(Json(result));
+		return Ok(Json(result.with_workaround(&state.database).await?));
 	}
 	issue_event(&txn, ticket.id, "linked", &issue, caller.run_id).await?;
 	let mut fire = Vec::new();
@@ -965,6 +974,9 @@ pub(super) async fn link(
 		}
 	};
 	let candidate = alerts::issue_candidate(&txn, &issue).await?;
+	let result = AgentIssueResult::of(&issue, true, drafted)
+		.incident(&txn, &ticket, &issue)
+		.await?;
 	txn.commit().await?;
 	if let Some(alert) = &candidate {
 		alerts::announce(&state.support_runtime, alert);
@@ -979,11 +991,7 @@ pub(super) async fn link(
 		incidents::after_join(&state, joined).await;
 	}
 	issue_sync::tracker_attach(&issue.repo, issue.number);
-	let result = AgentIssueResult::of(&issue, true, drafted)
-		.joined(joined.as_ref())
-		.with_workaround(&state.database)
-		.await?;
-	Ok(Json(result))
+	Ok(Json(result.with_workaround(&state.database).await?))
 }
 
 #[cfg(test)]

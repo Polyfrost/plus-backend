@@ -861,7 +861,7 @@ pub(super) async fn apply(
 			Some(SupportTicketStatus::OnHold) => !fields.snoozing(),
 			_ => false
 		};
-	if bug_stays_open && ticket.incident_id.is_some() {
+	if bug_stays_open && incidents::in_active_incident(db, &ticket).await? {
 		return Ok(Applied {
 			ticket,
 			lines,
@@ -1811,6 +1811,50 @@ mod tests {
 		let applied = resolve(bug_filed).await.expect("test step");
 		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
 		assert_eq!(applied.ticket.resolution, Some(bug_filed));
+	}
+
+	#[tokio::test]
+	async fn a_bug_filed_after_its_incident_was_fixed_still_waits() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let cipher = cipher();
+		let mut ticket = new_ticket(&db, AGENT).await;
+		ticket.tags = vec![WORKAROUND.to_owned()];
+		let (issue, incident) = (Uuid::new_v4(), Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_issues (id, repo, number, title, state) VALUES \
+			 ('{issue}', 'test/{issue}', 1, 'Crash', 'open'); INSERT INTO \
+			 support_ticket_issues (ticket_id, issue_id) VALUES ('{0}', '{issue}'); \
+			 INSERT INTO support_incidents (id, title, status, public_message) VALUES \
+			 ('{incident}', 'Crash', 'fixed', 'Crash'); UPDATE support_tickets SET \
+			 incident_id = '{incident}' WHERE id = '{0}'",
+			ticket.id
+		))
+		.await
+		.expect("test step");
+		ticket.incident_id = Some(incident);
+		let done = json!({ "state": "done", "resolution": "bug_filed" });
+		let done = serde_json::from_value(done).expect("test step");
+		let agent = Some(&settings.support_agent);
+		let change = tracked::clean("crash", &done, agent).expect("test step");
+		let actor = Actor::Agent(Uuid::new_v4());
+		let ticket = tracked::write(&db, &cipher, ticket, vec![change], actor)
+			.await
+			.expect("test step")
+			.reconciled
+			.ticket;
+		let fields = Fields {
+			status: Some(SupportTicketStatus::Resolved),
+			resolution: Some(SupportResolution::BugFiled),
+			..Fields::default()
+		};
+		let applied = apply(&db, &cipher, &settings, ticket, fields, None)
+			.await
+			.expect("test step");
+		assert_eq!(applied.ticket.status, SupportTicketStatus::OnHold);
+		assert_eq!(applied.lines.len(), 1);
 	}
 
 	#[tokio::test]

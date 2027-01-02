@@ -1735,10 +1735,11 @@ async fn link_ticket(
 		Option<&'static str>
 	)> = None;
 	let mut fire = Vec::new();
+	let member = incidents::in_issue_incident(&txn, &ticket, &issue).await?;
 	let joined =
 		incidents::join_issue_incident(&txn, release, &ticket, &issue, Some(me)).await?;
 	match issue.state {
-		_ if joined.is_some() => {}
+		_ if member || joined.is_some() => {}
 		SupportIssueState::Draft => {
 			let held = hold(&txn, ticket, Some(me)).await?;
 			finished = Some((held, None, Vec::new(), None));
