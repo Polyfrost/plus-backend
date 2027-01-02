@@ -160,17 +160,30 @@ pub(super) async fn content(
 			"text/plain; charset=utf-8"
 		)
 	};
+	let disposition = if raw { "attachment" } else { "inline" };
+	Ok(file_response(
+		bytes,
+		content_type,
+		&attachment.file_name,
+		disposition
+	))
+}
+
+pub(super) fn file_response(
+	bytes: Vec<u8>,
+	content_type: &'static str,
+	file_name: &str,
+	disposition: &str
+) -> Response {
 	let mut response = bytes.into_response();
 	let headers = response.headers_mut();
 	headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-	let file_name: String = attachment
-		.file_name
+	let file_name: String = file_name
 		.chars()
 		.filter(|character| {
 			character.is_ascii_graphic() && *character != '"' && *character != '\\'
 		})
 		.collect();
-	let disposition = if raw { "attachment" } else { "inline" };
 	if let Ok(value) =
 		HeaderValue::from_str(&format!("{disposition}; filename=\"{file_name}\""))
 	{
@@ -188,7 +201,7 @@ pub(super) async fn content(
 		header::CONTENT_SECURITY_POLICY,
 		HeaderValue::from_static("default-src 'none'; sandbox")
 	);
-	Ok(response)
+	response
 }
 
 pub(in crate::api) async fn stored_bytes(

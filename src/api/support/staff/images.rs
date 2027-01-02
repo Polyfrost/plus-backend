@@ -8,6 +8,7 @@ use aide::{
 };
 use axum::{
 	Json,
+	body::Bytes,
 	extract::{FromRequest, Multipart, Path, Request, State, multipart::MultipartError},
 	http::StatusCode
 };
@@ -16,13 +17,22 @@ use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportAttachmentKind, SupportAttachmentStorage},
 	support_attachments,
+	support_macro_images,
 	support_messages,
 	support_tickets,
 	support_uploads
 };
 use s3::{Bucket, error::S3Error};
 use schemars::JsonSchema;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+	ColumnTrait,
+	ConnectionTrait,
+	DbErr,
+	EntityTrait,
+	QueryFilter,
+	QueryOrder,
+	Set
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -60,6 +70,47 @@ impl<S: Send + Sync> FromRequest<S> for ImageUpload {
 			.await
 			.map(Self)
 			.map_err(|_| SupportError::invalid("Send the image as multipart/form-data"))
+	}
+}
+
+pub(super) struct ReceivedImage {
+	pub(super) file_name: String,
+	pub(super) content_type: &'static str,
+	pub(super) bytes: Bytes
+}
+
+impl ImageUpload {
+	pub(super) async fn read(mut self) -> SupportResult<ReceivedImage> {
+		let mut file = None;
+		while let Some(field) = self.0.next_field().await.map_err(bad_form)? {
+			if field.name() == Some("file") {
+				let name = field.file_name().map(str::to_owned);
+				file = Some((name, field.bytes().await.map_err(bad_form)?));
+				break;
+			}
+		}
+		let (name, bytes) =
+			file.ok_or_else(|| SupportError::invalid("Put the image in the file field"))?;
+		if bytes.is_empty() {
+			return Err(SupportError::invalid("The image is empty"));
+		}
+		if bytes.len() > MAX_IMAGE_BYTES {
+			return Err(SupportError::unprocessable(
+				"too_big",
+				"Images can be at most 8 MB"
+			));
+		}
+		let content_type = image_type(&bytes).ok_or_else(|| {
+			SupportError::unprocessable(
+				"wrong_type",
+				"Only PNG, JPEG, GIF and WebP images can be sent"
+			)
+		})?;
+		Ok(ReceivedImage {
+			file_name: named(name.as_deref(), extension_for(content_type)),
+			content_type,
+			bytes
+		})
 	}
 }
 
@@ -153,39 +204,18 @@ pub(super) async fn upload(
 	State(state): State<ApiState>,
 	StaffGate(staff): NoteGate,
 	Path(path): Path<TicketPath>,
-	ImageUpload(mut multipart): ImageUpload
+	upload: ImageUpload
 ) -> SupportResult<(StatusCode, Json<UploadedImage>)> {
 	let db = &state.database;
 	let ticket = tickets::by_id(db, path.id)
 		.await?
 		.ok_or(SupportError::NotFound)?;
 	staff.require(db, &ticket, Need::Note).await?;
-	let mut file = None;
-	while let Some(field) = multipart.next_field().await.map_err(bad_form)? {
-		if field.name() == Some("file") {
-			let name = field.file_name().map(str::to_owned);
-			file = Some((name, field.bytes().await.map_err(bad_form)?));
-			break;
-		}
-	}
-	let (name, bytes) =
-		file.ok_or_else(|| SupportError::invalid("Put the image in the file field"))?;
-	if bytes.is_empty() {
-		return Err(SupportError::invalid("The image is empty"));
-	}
-	if bytes.len() > MAX_IMAGE_BYTES {
-		return Err(SupportError::unprocessable(
-			"too_big",
-			"Images can be at most 8 MB"
-		));
-	}
-	let content_type = image_type(&bytes).ok_or_else(|| {
-		SupportError::unprocessable(
-			"wrong_type",
-			"Only PNG, JPEG, GIF and WebP images can be sent"
-		)
-	})?;
-	let file_name = named(name.as_deref(), extension_for(content_type));
+	let ReceivedImage {
+		file_name,
+		content_type,
+		bytes
+	} = upload.read().await?;
 	let id = Uuid::now_v7();
 	let key = upload_key(ticket.id, id);
 	state
@@ -235,7 +265,7 @@ pub(super) fn check_ids(ids: &[Uuid]) -> SupportResult<Vec<Uuid>> {
 	Ok(unique)
 }
 
-fn fits_a_reply(sizes: impl Iterator<Item = i64>) -> bool {
+pub(super) fn fits_a_reply(sizes: impl Iterator<Item = i64>) -> bool {
 	sizes.sum::<i64>() <= MAX_REPLY_BYTES
 }
 
@@ -270,7 +300,7 @@ pub(super) async fn attach(
 	let mut written = Vec::new();
 	let mut rows = Vec::new();
 	for upload in uploads {
-		match attach_one(db, bucket, ticket, message, upload, &mut written).await {
+		match attach_one(db, bucket, message, upload, &mut written).await {
 			Ok(row) => rows.push(row),
 			Err(error) => {
 				remove_objects(bucket, &written).await;
@@ -284,7 +314,6 @@ pub(super) async fn attach(
 async fn attach_one(
 	db: &impl ConnectionTrait,
 	bucket: &Bucket,
-	ticket: &support_tickets::Model,
 	message: &support_messages::Model,
 	upload: support_uploads::Model,
 	written: &mut Vec<String>
@@ -304,10 +333,31 @@ async fn attach_one(
 		Err(error) => return Err(error.into())
 	};
 	let content_type = image_type(&bytes).ok_or_else(image_missing)?;
+	store(
+		db,
+		bucket,
+		message,
+		upload.file_name,
+		content_type,
+		&bytes,
+		written
+	)
+	.await
+}
+
+async fn store(
+	db: &impl ConnectionTrait,
+	bucket: &Bucket,
+	message: &support_messages::Model,
+	file_name: String,
+	content_type: &str,
+	bytes: &[u8],
+	written: &mut Vec<String>
+) -> SupportResult<support_attachments::Model> {
 	let attachment_id = Uuid::now_v7();
-	let key = stored_key(ticket.id, attachment_id);
+	let key = stored_key(message.ticket_id, attachment_id);
 	bucket
-		.put_object_with_content_type(&key, &bytes, content_type)
+		.put_object_with_content_type(&key, bytes, content_type)
 		.await?;
 	written.push(key.clone());
 	Ok(SupportAttachments::insert(support_attachments::ActiveModel {
@@ -316,7 +366,7 @@ async fn attach_one(
 		kind: Set(SupportAttachmentKind::Screenshot),
 		storage: Set(SupportAttachmentStorage::Stored),
 		s3_key: Set(Some(key)),
-		file_name: Set(upload.file_name),
+		file_name: Set(file_name),
 		content_type: Set(content_type.to_owned()),
 		size_bytes: Set(bytes.len() as i64),
 		redacted: Set(false),
@@ -327,7 +377,65 @@ async fn attach_one(
 	.await?)
 }
 
-pub(super) fn card_files(rows: &[support_attachments::Model]) -> Vec<CardFile> {
+pub(super) async fn macro_images(
+	db: &impl ConnectionTrait,
+	macro_ids: impl IntoIterator<Item = Uuid>
+) -> Result<Vec<support_macro_images::Model>, DbErr> {
+	SupportMacroImages::find()
+		.filter(support_macro_images::Column::MacroId.is_in(macro_ids))
+		.order_by_asc(support_macro_images::Column::CreatedAt)
+		.order_by_asc(support_macro_images::Column::Id)
+		.all(db)
+		.await
+}
+
+/// Copies a macro's images onto a message. An image storage can't give us is
+/// left out, so the text still goes. `written` gets the keys to remove if the
+/// transaction doesn't commit.
+pub(in crate::api::support) async fn attach_macro(
+	db: &impl ConnectionTrait,
+	bucket: &Bucket,
+	message: &support_messages::Model,
+	macro_id: Uuid,
+	written: &mut Vec<String>
+) -> SupportResult<Vec<support_attachments::Model>> {
+	let mut rows = Vec::new();
+	for image in macro_images(db, [macro_id]).await? {
+		let image_id = image.id;
+		match copy_macro_image(db, bucket, message, image, written).await {
+			Ok(row) => rows.push(row),
+			Err(SupportError::Storage(error)) => {
+				tracing::warn!(%macro_id, %image_id, %error, "couldn't send a macro's image");
+			}
+			Err(error) => return Err(error)
+		}
+	}
+	Ok(rows)
+}
+
+async fn copy_macro_image(
+	db: &impl ConnectionTrait,
+	bucket: &Bucket,
+	message: &support_messages::Model,
+	image: support_macro_images::Model,
+	written: &mut Vec<String>
+) -> SupportResult<support_attachments::Model> {
+	let object = bucket.get_object(&image.s3_key).await?;
+	store(
+		db,
+		bucket,
+		message,
+		image.file_name,
+		&image.content_type,
+		object.as_slice(),
+		written
+	)
+	.await
+}
+
+pub(in crate::api::support) fn card_files(
+	rows: &[support_attachments::Model]
+) -> Vec<CardFile> {
 	rows.iter()
 		.enumerate()
 		.map(|(index, row)| CardFile {
@@ -338,10 +446,84 @@ pub(super) fn card_files(rows: &[support_attachments::Model]) -> Vec<CardFile> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::api::support) mod tests {
+	use std::{
+		collections::HashMap,
+		sync::{Arc, Mutex}
+	};
+
+	use axum::{
+		Router,
+		body::Bytes,
+		extract::{DefaultBodyLimit, State},
+		http::{Method, StatusCode, Uri}
+	};
+	use s3::{Bucket, Region, creds::Credentials};
+	use tokio::net::TcpListener;
 	use uuid::Uuid;
 
 	use super::{MAX_IMAGE_BYTES, check_ids, fits_a_reply};
+
+	type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
+
+	pub(in crate::api::support) struct Storage {
+		pub(in crate::api::support) bucket: Box<Bucket>,
+		objects: Objects
+	}
+
+	impl Storage {
+		pub(in crate::api::support) async fn open() -> Self {
+			let objects = Objects::default();
+			let app = Router::new()
+				.fallback(answer)
+				.layer(DefaultBodyLimit::disable())
+				.with_state(objects.clone());
+			let listener = TcpListener::bind("127.0.0.1:0").await.expect("test step");
+			let address = listener.local_addr().expect("test step");
+			tokio::spawn(async move { axum::serve(listener, app).await });
+			let bucket = Bucket::new(
+				"test",
+				Region::Custom {
+					region: "test".to_owned(),
+					endpoint: format!("http://{address}")
+				},
+				Credentials::anonymous().expect("test step")
+			)
+			.expect("test step")
+			.with_path_style();
+			Self { bucket, objects }
+		}
+
+		pub(in crate::api::support) fn keys(&self) -> Vec<String> {
+			let objects = self.objects.lock().expect("test step");
+			objects
+				.keys()
+				.map(|path| path.trim_start_matches("/test/").to_owned())
+				.collect()
+		}
+	}
+
+	async fn answer(
+		State(objects): State<Objects>,
+		method: Method,
+		uri: Uri,
+		body: Bytes
+	) -> (StatusCode, Bytes) {
+		let mut objects = objects.lock().expect("test step");
+		let key = uri.path().to_owned();
+		if method == Method::PUT {
+			objects.insert(key, body);
+		} else if method == Method::DELETE {
+			objects.remove(&key);
+		} else {
+			return objects
+				.get(&key)
+				.map_or((StatusCode::NOT_FOUND, Bytes::new()), |found| {
+					(StatusCode::OK, found.clone())
+				});
+		}
+		(StatusCode::OK, Bytes::new())
+	}
 
 	#[test]
 	fn a_message_takes_as_many_images_as_discord() {
