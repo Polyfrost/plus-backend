@@ -447,6 +447,8 @@ pub enum SupportDeliveryKind {
 	Refresh,
 	#[sea_orm(string_value = "panel")]
 	Panel,
+	#[sea_orm(string_value = "react")]
+	React,
 }
 #[derive(
 	Debug,

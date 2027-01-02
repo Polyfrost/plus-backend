@@ -38,7 +38,9 @@ pub struct Model {
 	pub deleted_at: Option<DateTimeWithTimeZone>,
 	pub article_id: Option<Uuid>,
 	pub offers_fix: bool,
-	pub reply_to_id: Option<i64>
+	pub reply_to_id: Option<i64>,
+	#[sea_orm(column_type = "Text", nullable)]
+	pub staff_reaction: Option<String>
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

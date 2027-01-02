@@ -66,7 +66,8 @@ use crate::{
 		staff::{
 			access::{Ownership, owner_of, ownership_of},
 			handover::{self, HandoverRequest},
-			public_name
+			public_name,
+			reactions::Reaction
 		}
 	},
 	utils::encryption::{CipherError, MessageCipher}
@@ -513,6 +514,8 @@ pub(in crate::api) struct StaffMessage {
 	pub(in crate::api) awaiting_choice: bool,
 	pub(in crate::api) offers_fix: bool,
 	pub(in crate::api) reply_to_id: Option<i64>,
+	/// The team's reaction on a player's Discord message.
+	pub(in crate::api) reaction: Option<Reaction>,
 	pub(in crate::api) on_discord: bool,
 	pub(in crate::api) attachment_ids: Vec<Uuid>,
 	pub(in crate::api) created_at: DateTime<FixedOffset>,
@@ -722,6 +725,7 @@ pub(in crate::api) async fn staff_messages(
 				awaiting_choice: row.awaiting_choice,
 				offers_fix: row.offers_fix,
 				reply_to_id: row.reply_to_id,
+				reaction: row.staff_reaction.as_deref().and_then(Reaction::parse),
 				on_discord: row.discord_message_id.is_some(),
 				attachment_ids: files.remove(&row.id).unwrap_or_default(),
 				created_at: row.created_at,

@@ -78,7 +78,7 @@ use crate::{
 			feed,
 			panel,
 			rules,
-			staff::replies::MESSAGE_DELETED,
+			staff::{reactions, replies::MESSAGE_DELETED},
 			switcher
 		}
 	},
@@ -411,7 +411,7 @@ impl<E: Into<SupportError>> From<E> for SendError {
 	fn from(error: E) -> Self { Self::Support(error.into()) }
 }
 
-const DUE: &str = "SELECT d.id, d.discord_user_id, d.kind::text AS kind, \
+pub(super) const DUE: &str = "SELECT d.id, d.discord_user_id, d.kind::text AS kind, \
                    d.payload,
 	d.message_id, d.ticket_id, d.status::text AS status, d.attempts, d.last_error,
 	d.next_attempt_at, d.created_at, d.acked_at
@@ -423,6 +423,7 @@ const DUE: &str = "SELECT d.id, d.discord_user_id, d.kind::text AS kind, \
 		WHERE o.status = 'pending'
 		AND o.discord_user_id = d.discord_user_id
 		AND (o.created_at, o.id) < (d.created_at, d.id)
+		AND (o.kind <> 'react' OR d.kind = 'react')
 	)
 	ORDER BY d.created_at, d.id
 	LIMIT $1";
@@ -570,6 +571,10 @@ async fn build_item(
 				"components": open_delivery_components(cipher, payload.get("components"))?,
 				"replaces": payload.get("replaces").cloned().unwrap_or(Value::Null),
 			})
+		},
+		SupportDeliveryKind::React => StreamItem {
+			kind: "ReactMessage",
+			body: reactions::stream_body(row)
 		}
 	})
 }
@@ -680,7 +685,9 @@ async fn process_ack(state: &ApiState, ack: Ack) -> SupportResult<()> {
 			let retry = RETRYABLE.contains(&error.as_str())
 				&& !(matches!(
 					row.kind,
-					SupportDeliveryKind::Refresh | SupportDeliveryKind::Panel
+					SupportDeliveryKind::Refresh
+						| SupportDeliveryKind::Panel
+						| SupportDeliveryKind::React
 				) && error == UNKNOWN_MESSAGE)
 				&& row.attempts + 1 < MAX_ATTEMPTS;
 			if retry {
@@ -899,7 +906,8 @@ async fn sent(
 		}
 		SupportDeliveryKind::Edit
 		| SupportDeliveryKind::Delete
-		| SupportDeliveryKind::Panel => {}
+		| SupportDeliveryKind::Panel
+		| SupportDeliveryKind::React => {}
 	}
 	if kind == SupportDeliveryKind::Deliver
 		&& payload.get(switcher::SWITCHER).is_none()
@@ -1038,6 +1046,21 @@ async fn fail(
 					None,
 					"discord_update_failed",
 					json!({ "delivery_id": row.id, "error": error, "message_id": row.message_id })
+				)
+				.await?;
+			}
+		}
+		SupportDeliveryKind::React => {
+			if let Some(message_id) = row.message_id
+				&& reactions::undo(&txn, message_id, &payload).await?
+				&& let Some(ticket_id) = ticket_id
+			{
+				events::write(
+					&txn,
+					ticket_id,
+					None,
+					"reaction_failed",
+					json!({ "delivery_id": row.id, "error": error, "message_id": message_id })
 				)
 				.await?;
 			}

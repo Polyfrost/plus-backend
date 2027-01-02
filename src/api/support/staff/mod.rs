@@ -21,6 +21,7 @@ pub(in crate::api) mod pause;
 pub(in crate::api::support) mod privacy;
 pub(in crate::api::support) mod projects;
 pub(in crate::api::support) mod public_name;
+pub(in crate::api::support) mod reactions;
 mod release_notes;
 mod releases;
 pub(in crate::api) mod replies;
@@ -133,6 +134,10 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 			"/admin/support/tickets/{id}/messages/{message_id}",
 			put_with(replies::edit_message, replies::edit_doc)
 				.delete_with(replies::delete_message, replies::delete_doc)
+		)
+		.api_route(
+			"/admin/support/tickets/{id}/messages/{message_id}/reaction",
+			put_with(reactions::set, reactions::doc)
 		)
 		.api_route(
 			"/admin/support/attachments/{id}/content",
