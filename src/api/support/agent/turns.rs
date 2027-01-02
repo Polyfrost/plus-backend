@@ -663,10 +663,16 @@ async fn person_ask(
 	ticket: &support_tickets::Model
 ) -> SupportResult<Option<PersonAsk>> {
 	let texts = uncovered_contact_texts(db, cipher, ticket).await?;
-	let urchin = texts
+	let appeal = texts
 		.iter()
-		.any(|(_, text)| guardrails::mentions_appeal(text, agent))
-		&& about_urchin(db, cipher, ticket).await?;
+		.any(|(_, text)| guardrails::mentions_appeal(text, agent));
+	// Outside Appeal, Urchin context the agent already answered doesn't carry over
+	// to a new appeal.
+	let recent = ticket.category.as_deref() == Some(APPEAL) || {
+		let said: Vec<&str> = texts.iter().map(|(_, text)| text.as_str()).collect();
+		guardrails::about_urchin(&said.join("\n"))
+	};
+	let urchin = appeal && recent && about_urchin(db, cipher, ticket).await?;
 	let asks: Vec<PersonAsk> = texts
 		.iter()
 		.filter_map(|(at, text)| {
@@ -2337,6 +2343,25 @@ pub(in crate::api::support) mod tests {
 			.expect("test step");
 		assert_eq!(ask, None);
 		say(&db, &ticket, SupportAuthorKind::Contact, "and i want a refund").await;
+		let ask = asks_for_person(&db, &cipher, &agent, &ticket)
+			.await
+			.expect("test step");
+		assert_eq!(ask, Some(HUMAN_ONLY));
+	}
+
+	#[tokio::test]
+	async fn an_answered_urchin_question_doesnt_cover_a_new_appeal() {
+		let (cipher, agent) = (test_cipher(), sending());
+		let Some((db, ticket)) = scratch_ticket().await else {
+			return;
+		};
+		let asked = "how do i remove the urchin tag";
+		say(&db, &ticket, SupportAuthorKind::Contact, asked).await;
+		let turn = begin_turn(&db, &ticket, false).await;
+		finish_turn(&db, &turn, false).await;
+		begin_turn(&db, &ticket, true).await;
+		let appeal = "different question. can i appeal being removed from your discord";
+		say(&db, &ticket, SupportAuthorKind::Contact, appeal).await;
 		let ask = asks_for_person(&db, &cipher, &agent, &ticket)
 			.await
 			.expect("test step");

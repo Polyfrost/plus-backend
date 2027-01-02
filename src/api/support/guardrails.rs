@@ -132,14 +132,18 @@ const NOT_URCHIN: &[&str] = &[
 	"ban",
 	"bans",
 	"banned",
+	"permaban",
+	"permabanned",
 	"banning",
 	"tempban",
 	"tempbanned",
 	"unban",
+	"unbanned",
 	"mute",
 	"mutes",
 	"muted",
 	"unmute",
+	"unmuted",
 	"kick",
 	"kicks",
 	"kicked",
@@ -815,6 +819,8 @@ mod tests {
 		assert!(!about_urchin("can i appeal my suspension for posting about urchin"));
 		assert!(!about_urchin("did you suspend me in your discord for urchin posts"));
 		assert!(!about_urchin("am i on a black list because of urchin"));
+		assert!(!about_urchin("can i get unbanned? urchin tagged me"));
+		assert!(!about_urchin("was i permabanned or unmuted over urchin"));
 		assert!(!about_urchin(
 			"i got muted in your discord for talking about urchin, can you unmute me"
 		));
