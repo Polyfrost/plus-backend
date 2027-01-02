@@ -876,31 +876,22 @@ async fn join_by_summary(
 	Ok(())
 }
 
-/// Joins a ticket that was just linked to an issue to the active incident about
-/// that issue.
-pub(in crate::api) async fn join_by_issue(
-	state: &ApiState,
-	ticket_id: Uuid,
-	issue: &support_issues::Model
-) -> SupportResult<()> {
-	let cipher = state.support_runtime.cipher()?;
-	let settings = state.settings.get();
-	let release = Release::new(cipher, &settings.support);
-	let txn = state.database.begin().await?;
-	let joined = join_issue_incident(&txn, release, ticket_id, issue).await?;
-	txn.commit().await?;
-	if let Some(joined) = &joined {
-		after_join(state, joined).await;
-	}
-	Ok(())
-}
-
+/// Joins a ticket that is being linked to an issue to the active incident about
+/// that issue. The caller skips the link's own effects when it joins, so the player
+/// gets the incident's message alone.
 pub(in crate::api) async fn join_issue_incident(
 	db: &impl ConnectionTrait,
 	release: Release<'_>,
-	ticket_id: Uuid,
-	issue: &support_issues::Model
+	ticket: &support_tickets::Model,
+	issue: &support_issues::Model,
+	actor: Option<i32>
 ) -> SupportResult<Option<Joined>> {
+	if ticket.incident_id.is_some()
+		|| ticket.status == SupportTicketStatus::Closed
+		|| detached_before(db, ticket.id).await?
+	{
+		return Ok(None);
+	}
 	let Some(incident) = active_incidents(db).await?.into_iter().find(|incident| {
 		incident
 			.github_issue_url
@@ -909,21 +900,12 @@ pub(in crate::api) async fn join_issue_incident(
 	}) else {
 		return Ok(None);
 	};
-	let Some(ticket) = lock_ticket(db, ticket_id).await? else {
-		return Ok(None);
-	};
-	if ticket.incident_id.is_some()
-		|| ticket.status == SupportTicketStatus::Closed
-		|| detached_before(db, ticket.id).await?
-	{
-		return Ok(None);
-	}
 	let choices = choices_of(db, ticket.id).await?;
 	if choices.declined.contains(&incident.id) {
 		return Ok(None);
 	}
 	let note = choices.note(&incident, discord::routes_to_discord(db, ticket.id).await?);
-	join_releasing(db, release, ticket, &incident, None, "issue", note).await
+	join_releasing(db, release, ticket.clone(), &incident, actor, "issue", note).await
 }
 
 pub(in crate::api) async fn recheck(
@@ -1496,7 +1478,7 @@ mod tests {
 	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
 	#[tokio::test]
 	async fn a_ticket_linked_to_an_incidents_issue_joins_it() {
-		use entities::prelude::SupportIssues;
+		use entities::prelude::{SupportIssues, SupportTickets};
 		use sea_orm::EntityTrait;
 
 		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
@@ -1547,16 +1529,21 @@ mod tests {
 		let [issue, other_issue] = issues.as_slice() else {
 			panic!("both issues exist");
 		};
-		let unrelated = join_issue_incident(&db, release, ticket, other_issue)
+		let ticket = SupportTickets::find_by_id(ticket)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let unrelated = join_issue_incident(&db, release, &ticket, other_issue, None)
 			.await
 			.expect("test step");
 		assert!(unrelated.is_none());
-		let joined = join_issue_incident(&db, release, ticket, issue)
+		let joined = join_issue_incident(&db, release, &ticket, issue, None)
 			.await
 			.expect("test step")
 			.expect("the ticket joins");
 		assert_eq!(joined.ticket.incident_id, Some(incident));
-		let again = join_issue_incident(&db, release, ticket, issue)
+		let again = join_issue_incident(&db, release, &joined.ticket, issue, None)
 			.await
 			.expect("test step");
 		assert!(again.is_none());

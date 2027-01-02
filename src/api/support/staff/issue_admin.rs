@@ -130,6 +130,7 @@ use crate::api::{
 			maintained_projects,
 			ownership_of
 		},
+		tickets::Release,
 		versions::same_version
 	}
 };
@@ -1696,10 +1697,20 @@ async fn link_ticket(
 	.await?;
 	let reported =
 		issue_sync::after_fix(&txn, &issue, &ticket, inserted == 0, Some(me)).await?;
+	let settings = state.settings.get();
+	let release = Release::new(cipher, &settings.support);
 	if inserted == 0 {
-		if let Some(reported) = reported {
+		let joined =
+			incidents::join_issue_incident(&txn, release, &ticket, &issue, Some(me))
+				.await?;
+		if reported.is_some() || joined.is_some() {
 			txn.commit().await?;
+		}
+		if let Some(reported) = reported {
 			reported.announce(state).await;
+		}
+		if let Some(joined) = &joined {
+			incidents::after_join(state, joined).await;
 		}
 		return Ok(());
 	}
@@ -1724,7 +1735,10 @@ async fn link_ticket(
 		Option<&'static str>
 	)> = None;
 	let mut fire = Vec::new();
+	let joined =
+		incidents::join_issue_incident(&txn, release, &ticket, &issue, Some(me)).await?;
 	match issue.state {
+		_ if joined.is_some() => {}
 		SupportIssueState::Draft => {
 			let held = hold(&txn, ticket, Some(me)).await?;
 			finished = Some((held, None, Vec::new(), None));
@@ -1764,12 +1778,8 @@ async fn link_ticket(
 		}
 	}
 	issue_sync::fire_watches(state, &fire).await;
-	if let Err(error) = incidents::join_by_issue(state, ticket_id, &issue).await {
-		tracing::warn!(
-			%error,
-			%ticket_id,
-			"a linked ticket didn't join its issue's incident"
-		);
+	if let Some(joined) = &joined {
+		incidents::after_join(state, joined).await;
 	}
 	if let Err(error) = releases::after_staff_link(state, &issue, ticket_id).await {
 		tracing::warn!(%error, %ticket_id, "a linked ticket's incident fix wasn't sent");

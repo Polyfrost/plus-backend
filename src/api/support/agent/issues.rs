@@ -359,23 +359,30 @@ async fn issue_event(
 
 async fn effects(
 	db: &impl ConnectionTrait,
+	release: Release<'_>,
 	ticket: support_tickets::Model,
 	issue: &support_issues::Model,
 	filing: bool
-) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
+) -> SupportResult<(support_tickets::Model, Vec<Uuid>, Option<Joined>)> {
 	if issue.gone_at.is_some() {
-		return Ok((ticket, Vec::new()));
+		return Ok((ticket, Vec::new(), None));
+	}
+	// A filing turn must not message the player, and joining or firing would.
+	if !filing
+		&& let Some(joined) =
+			incidents::join_issue_incident(db, release, &ticket, issue, None).await?
+	{
+		return Ok((joined.ticket.clone(), Vec::new(), Some(joined)));
 	}
 	match issue.state {
-		SupportIssueState::Draft if filing => Ok((ticket, Vec::new())),
+		SupportIssueState::Draft if filing => Ok((ticket, Vec::new(), None)),
 		SupportIssueState::Draft =>
-			Ok((issue_sync::hold(db, ticket, None).await?, Vec::new())),
+			Ok((issue_sync::hold(db, ticket, None).await?, Vec::new(), None)),
 		SupportIssueState::ClosedCompleted => {
 			let fire = issue_sync::linked_watches(db, issue, &ticket, None).await?;
-			// A filing turn must not message the player, and firing would.
-			Ok((ticket, if filing { Vec::new() } else { fire }))
+			Ok((ticket, if filing { Vec::new() } else { fire }, None))
 		}
-		_ => Ok((ticket, Vec::new()))
+		_ => Ok((ticket, Vec::new(), None))
 	}
 }
 
@@ -430,10 +437,7 @@ pub(super) async fn queued(
 	let Some(issue) = SupportIssues::find_by_id(issue_id).one(db).await? else {
 		return Ok((ticket, Vec::new(), None));
 	};
-	let (ticket, fire) = effects(db, ticket, &issue, false).await?;
-	let joined = incidents::join_issue_incident(db, release, ticket.id, &issue).await?;
-	let ticket = joined.as_ref().map_or(ticket, |joined| joined.ticket.clone());
-	Ok((ticket, fire, joined))
+	effects(db, release, ticket, &issue, false).await
 }
 
 async fn after_hold(
@@ -810,7 +814,8 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 attaches the issue to that tracked issue (`support_agent_issues`), \
 			 creating it `open` when new, which a resolved or closed ticket refuses \
 			 (`409 resolved`). A ticket linked to the GitHub issue of an active \
-			 incident joins that incident, not in a filing turn. `409 issue_gone` when \
+			 incident joins that incident in place of the effects above, not in a \
+			 filing turn. `409 issue_gone` when \
 			 the issue is gone from GitHub, `409 turn_stale`, `409 gathering_only`, \
 			 `409 not_agent_owned`. In a filing \
 			 turn (`filing_only` on the ticket) staff keep the ticket and its status, \
@@ -827,6 +832,7 @@ pub(super) async fn link(
 	Json(body): Json<AgentLinkIssue>
 ) -> Result<Json<AgentIssueResult>, IssueError> {
 	let settings = state.settings.get();
+	let release = Release::new(state.support_runtime.cipher()?, &settings.support);
 	let key = body.key.as_deref().map(tracked::clean_key).transpose()?;
 	let issue_id = match (body.issue_id, body.repo.as_deref(), body.number) {
 		(Some(issue_id), ..) => issue_id,
@@ -891,6 +897,7 @@ pub(super) async fn link(
 		_ => ticket
 	};
 	let reported = issue_sync::after_fix(&txn, &issue, &ticket, !linked, None).await?;
+	let mut joined = None;
 	if !linked {
 		let mut fire = Vec::new();
 		let (ticket, drafted) = match &act {
@@ -907,8 +914,10 @@ pub(super) async fn link(
 			}
 			Act::Draft(_) => (ticket, false),
 			Act::Now => {
-				let (ticket, added) = effects(&txn, ticket, &issue, filing).await?;
+				let (ticket, added, now_joined) =
+					effects(&txn, release, ticket, &issue, filing).await?;
 				fire = added;
+				joined = now_joined;
 				(ticket, false)
 			}
 		};
@@ -918,6 +927,9 @@ pub(super) async fn link(
 		}
 		after_hold(&state, &before, &ticket, key.is_some()).await;
 		issue_sync::fire_watches(&state, &fire).await;
+		if let Some(joined) = &joined {
+			incidents::after_join(&state, joined).await;
+		}
 		let result = AgentIssueResult::of(&issue, false, drafted)
 			.with_workaround(&state.database)
 			.await?;
@@ -932,8 +944,10 @@ pub(super) async fn link(
 			(ticket, true)
 		}
 		Act::Now => {
-			let (ticket, added) = effects(&txn, ticket, &issue, filing).await?;
+			let (ticket, added, now_joined) =
+				effects(&txn, release, ticket, &issue, filing).await?;
 			fire = added;
+			joined = now_joined;
 			(ticket, false)
 		}
 	};
@@ -948,15 +962,8 @@ pub(super) async fn link(
 	}
 	after_hold(&state, &before, &ticket, true).await;
 	issue_sync::fire_watches(&state, &fire).await;
-	if matches!(act, Act::Now)
-		&& !filing
-		&& let Err(error) = incidents::join_by_issue(&state, ticket.id, &issue).await
-	{
-		tracing::warn!(
-			%error,
-			ticket_id = %ticket.id,
-			"a linked ticket didn't join its issue's incident"
-		);
+	if let Some(joined) = &joined {
+		incidents::after_join(&state, joined).await;
 	}
 	issue_sync::tracker_attach(&issue.repo, issue.number);
 	let result = AgentIssueResult::of(&issue, true, drafted)
