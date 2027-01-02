@@ -1026,24 +1026,29 @@ mod tests {
 			.merge(support::router())
 			.finish_api(&mut docs);
 		let docs = serde_json::to_value(&docs).expect("test step");
-		let gate = |path: &str, method: &str| {
-			docs["paths"][path][method]["x-required-permission"]
+		let gate = |path: &str, method: &str, key: &str| {
+			docs["paths"][path][method][key]
 				.as_str()
 				.and_then(|bits| bits.parse::<u64>().ok())
 		};
 		for method in ["get", "post"] {
 			assert_eq!(
-				gate("/admin/support/tickets/{id}/gifts", method),
+				gate(
+					"/admin/support/tickets/{id}/gifts",
+					method,
+					"x-required-any-permission"
+				),
 				Some(perm::MANAGE_SUPPORT)
 			);
 		}
-		assert_eq!(
-			gate("/admin/support/gifts", "get"),
-			Some(perm::MANAGE_PLAYERS)
-		);
-		assert_eq!(
-			gate("/admin/support/gifts/{id}/revoke", "post"),
-			Some(perm::MANAGE_PLAYERS)
-		);
+		for (path, method) in [
+			("/admin/support/gifts", "get"),
+			("/admin/support/gifts/{id}/revoke", "post")
+		] {
+			assert_eq!(
+				gate(path, method, "x-required-permission"),
+				Some(perm::MANAGE_PLAYERS)
+			);
+		}
 	}
 }
