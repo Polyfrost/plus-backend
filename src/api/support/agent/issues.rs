@@ -900,8 +900,11 @@ pub(super) async fn link(
 	let mut joined = None;
 	if !linked {
 		let mut fire = Vec::new();
+		let queues = matches!(act, Act::Draft(_))
+			&& (has_effect(&issue)
+				|| incidents::issue_incident(&txn, &issue).await?.is_some());
 		let (ticket, drafted) = match &act {
-			Act::Draft(draft) if has_effect(&issue) => {
+			Act::Draft(draft) if queues => {
 				if !queued_on(draft, issue.id) {
 					drafts::queue(
 						&txn,

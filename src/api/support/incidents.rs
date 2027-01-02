@@ -892,12 +892,7 @@ pub(in crate::api) async fn join_issue_incident(
 	{
 		return Ok(None);
 	}
-	let Some(incident) = active_incidents(db).await?.into_iter().find(|incident| {
-		incident
-			.github_issue_url
-			.as_deref()
-			.is_some_and(|url| is_issue(url, issue))
-	}) else {
+	let Some(incident) = issue_incident(db, issue).await? else {
 		return Ok(None);
 	};
 	let choices = choices_of(db, ticket.id).await?;
@@ -906,6 +901,19 @@ pub(in crate::api) async fn join_issue_incident(
 	}
 	let note = choices.note(&incident, discord::routes_to_discord(db, ticket.id).await?);
 	join_releasing(db, release, ticket.clone(), &incident, actor, "issue", note).await
+}
+
+/// The active incident whose GitHub issue is `issue`.
+pub(in crate::api) async fn issue_incident(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model
+) -> Result<Option<support_incidents::Model>, DbErr> {
+	Ok(active_incidents(db).await?.into_iter().find(|incident| {
+		incident
+			.github_issue_url
+			.as_deref()
+			.is_some_and(|url| is_issue(url, issue))
+	}))
 }
 
 pub(in crate::api) async fn recheck(
