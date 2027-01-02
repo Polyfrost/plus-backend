@@ -39,6 +39,7 @@ use crate::api::{
 		discord,
 		projects::crash_mod,
 		redaction,
+		releases::bundled::{PackDiff, Packs},
 		rules::{self, LogRead},
 		staff::attachments::{discord_bytes, expired},
 		tickets
@@ -56,6 +57,7 @@ const BUILTIN_MODS: [&str; 6] = [
 	"forge",
 	"neoforge"
 ];
+const PACK_DIFF: &str = "pack_diff";
 const BUNDLES_SOURCE: &str = "oneclient_bundles";
 
 static LOADING: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -923,10 +925,32 @@ async fn mod_sets(state: &ApiState) -> SupportResult<ModSets> {
 	Ok(sets)
 }
 
+/// The comparison is for staff: it can name the whole pack, which the agent and
+/// screening would pay for on every read.
+pub(in crate::api) fn without_pack_diff(mut summary: Value) -> Value {
+	if let Value::Object(fields) = &mut summary {
+		fields.remove(PACK_DIFF);
+	}
+	summary
+}
+
+/// A cut mod list is left out: the mods past the cap would show as missing.
+fn pack_diff(packs: &Packs, parsed: &Parsed) -> Option<PackDiff> {
+	if !parsed.has_mod_list() || parsed.mods.len() >= MAX_MODS {
+		return None;
+	}
+	packs.diff(
+		parsed.minecraft_version.as_deref()?,
+		parsed.loader.as_deref()?,
+		&parsed.mods
+	)
+}
+
 fn summary_of(
 	file: &LogFile,
 	message_id: i64,
 	sets: &ModSets,
+	packs: &Packs,
 	packages: &[String]
 ) -> (Value, Option<crashes::CrashFingerprint>) {
 	let parsed = &file.parsed;
@@ -976,6 +1000,7 @@ fn summary_of(
 		"gpu": parsed.gpu,
 		"launcher": parsed.launcher,
 		"mods": split(&parsed.mods, polyfrost, bundled),
+		PACK_DIFF: pack_diff(packs, parsed),
 		"suspected": suspected_view,
 		"suspected_mod": suspected,
 		"signatures": parsed.signatures,
@@ -1029,7 +1054,13 @@ pub(in crate::api) async fn summarize(
 	};
 	let sets = mod_sets(state).await?;
 	let packages = state.settings.get().support.crash_packages.clone();
-	let (summary, crash) = summary_of(best, message_id, &sets, &packages);
+	let (summary, crash) = summary_of(
+		best,
+		message_id,
+		&sets,
+		&state.support_runtime.packs(),
+		&packages
+	);
 	let updated = SupportTickets::update_many()
 		.col_expr(support_tickets::Column::LogSummary, Expr::value(summary))
 		.filter(support_tickets::Column::Id.eq(ticket_id))

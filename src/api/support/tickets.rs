@@ -243,6 +243,7 @@ pub(super) async fn close(
 	active.solve_check = Set(None);
 	active.info_gathering_since = Set(None);
 	active.filing_since = Set(None);
+	active.whispered_at = Set(None);
 	let closed = active.update(db).await?;
 	events::write(
 		db,

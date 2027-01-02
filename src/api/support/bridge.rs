@@ -68,6 +68,7 @@ use crate::api::{
 			turns::category_stop
 		},
 		attachments,
+		cards::{self, Card},
 		choices::{self, Decided, Opened, Press, Settled},
 		contacts::{self, DiscordContact},
 		copy,
@@ -158,6 +159,18 @@ impl BotReply {
 			content: Some(content.into()),
 			..Default::default()
 		}
+	}
+
+	/// Says above a new message in the DM that nobody wrote it. Private
+	/// answers and updates to a message that is already there stay as they are.
+	fn marked_automatic(mut self) -> Self {
+		if !self.update
+			&& !self.ephemeral
+			&& let Some(content) = self.content.take()
+		{
+			self.content = Some(cards::plain(&Card::system(), &content));
+		}
+		self
 	}
 }
 
@@ -411,6 +424,16 @@ async fn who(
 }
 
 async fn inbound(
+	state: State<ApiState>,
+	token: BridgeToken,
+	body: Json<Inbound>
+) -> SupportResult<Json<InboundResult>> {
+	let Json(mut result) = take_dm(state, token, body).await?;
+	result.reply = result.reply.map(BotReply::marked_automatic);
+	Ok(Json(result))
+}
+
+async fn take_dm(
 	State(state): State<ApiState>,
 	_token: BridgeToken,
 	Json(body): Json<Inbound>
@@ -1018,6 +1041,16 @@ fn older() -> SupportResult<Json<InteractionResult>> {
 }
 
 async fn interaction(
+	state: State<ApiState>,
+	token: BridgeToken,
+	body: Json<Interaction>
+) -> SupportResult<Json<InteractionResult>> {
+	let Json(mut result) = take_press(state, token, body).await?;
+	result.reply = result.reply.map(BotReply::marked_automatic);
+	Ok(Json(result))
+}
+
+async fn take_press(
 	State(state): State<ApiState>,
 	_token: BridgeToken,
 	Json(body): Json<Interaction>
@@ -1576,13 +1609,35 @@ async fn open_channels(
 mod tests {
 	use uuid::Uuid;
 
-	use super::{Button, parse_button};
+	use super::{BotReply, Button, parse_button};
 	use crate::api::support::discord::{
 		category_id,
 		category_select_id,
 		rating_id,
 		solved_id
 	};
+
+	#[test]
+	fn only_new_public_answers_are_marked_automatic() {
+		let content = |reply: BotReply| reply.marked_automatic().content;
+		assert_eq!(
+			content(BotReply::text("Hello")).as_deref(),
+			Some("-# Automatic message\nHello")
+		);
+		assert_eq!(content(BotReply::default()), None);
+		for reply in [
+			BotReply {
+				update: true,
+				..BotReply::text("Hello")
+			},
+			BotReply {
+				ephemeral: true,
+				..BotReply::text("Hello")
+			}
+		] {
+			assert_eq!(content(reply).as_deref(), Some("Hello"));
+		}
+	}
 
 	#[test]
 	fn button_ids_round_trip() {

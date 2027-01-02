@@ -62,9 +62,8 @@ pub(crate) fn pointer_not_yours(name: &str) -> String {
 	)
 }
 
-pub(crate) fn pointer_only(name: &str) -> String {
-	format!("Only {name} or the support team can use this button.")
-}
+pub(crate) const POINTER_STAFF_ONLY: &str = "Only the support team can use this button.";
+
 pub(crate) fn too_long(max_chars: usize) -> String {
 	format!(
 		"That message is over {} characters, so it didn't reach us. Split it into parts \
@@ -118,6 +117,7 @@ pub(crate) const UNLINKED_TEAM_TOLD: &str =
 	"We told the team, and they'll check your tickets.";
 pub(crate) const COULDNT_DELIVER: &str = "Couldn't deliver on Discord";
 pub(crate) const AUTOMATIC_REPLY: &str = "Automatic reply";
+pub(crate) const AUTOMATIC_MESSAGE: &str = "Automatic message";
 pub(crate) const AUTO_REPLY_FOOTER: &str = "A person will still read this if you reply.";
 pub(crate) const POLYFROST_TEAM: &str = "Polyfrost team";
 
@@ -430,6 +430,17 @@ pub(crate) fn same_problem_owner(number: i64, owner: &str) -> String {
 
 pub(crate) fn reopened(number: i64) -> String {
 	format!("Ticket #{number} is open again.")
+}
+
+pub(crate) fn whisper_unanswered(agent: &str) -> String {
+	format!("{agent} couldn't answer the last whisper. Whisper again to retry.")
+}
+
+pub(crate) fn whisper_kept_off(agent: &str) -> String {
+	format!(
+		"{agent} can't answer whispers here. This player or this kind of ticket is for \
+		 people only."
+	)
 }
 
 pub(crate) fn old_ticket_note(number: i64) -> String {

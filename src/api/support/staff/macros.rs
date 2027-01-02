@@ -1,30 +1,36 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, slice};
 
 use aide::transform::TransformOperation;
 use axum::{
 	Json,
 	extract::{Path, Query, State},
-	http::StatusCode
+	http::StatusCode,
+	response::Response
 };
 use chrono::{TimeDelta, Utc};
 use entities::{
 	prelude::*,
 	sea_orm_active_enums::{SupportResolution, SupportRuleMode},
+	support_macro_images,
 	support_macros,
 	support_rules,
 	support_tickets
 };
+use s3::{Bucket, error::S3Error};
 use schemars::JsonSchema;
 use sea_orm::{
 	ActiveModelTrait,
 	ColumnTrait,
 	ConnectionTrait,
+	DatabaseConnection,
 	DbErr,
 	EntityTrait,
 	PaginatorTrait,
 	QueryFilter,
 	QueryOrder,
+	QuerySelect,
 	Set,
+	TransactionTrait,
 	prelude::DateTimeWithTimeZone,
 	sea_query::Expr
 };
@@ -39,14 +45,24 @@ use crate::{
 		support::{
 			SupportError,
 			SupportResult,
+			attachments::remove_objects,
 			contacts,
 			macros::{self, MacroActions, STALE_DAYS},
 			settings::SupportSettings,
 			staff::{
 				access::{ManageGate, Need, StaffGate, SupportStaff},
+				attachments::{file_response, image_type},
+				images::{
+					ImageUpload,
+					MAX_IMAGES,
+					ReceivedImage,
+					fits_a_reply,
+					macro_images
+				},
 				rules::may_auto,
 				views::{open_json, user_names}
-			}
+			},
+			sweepers
 		}
 	},
 	utils::encryption::MessageCipher
@@ -61,6 +77,31 @@ const MAX_URL_CHARS: usize = 500;
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct IdPath {
 	pub(super) id: Uuid
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(super) struct ImagePath {
+	id: Uuid,
+	image_id: Uuid
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub(super) struct MacroImage {
+	id: Uuid,
+	file_name: String,
+	content_type: String,
+	size_bytes: i64
+}
+
+impl From<support_macro_images::Model> for MacroImage {
+	fn from(row: support_macro_images::Model) -> Self {
+		Self {
+			id: row.id,
+			file_name: row.file_name,
+			content_type: row.content_type,
+			size_bytes: row.size_bytes
+		}
+	}
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -82,7 +123,8 @@ pub(super) struct MacroView {
 	stale: bool,
 	created_by: Option<i32>,
 	updated_at: DateTimeWithTimeZone,
-	uses: i32
+	uses: i32,
+	images: Vec<MacroImage>
 }
 
 async fn views(
@@ -95,7 +137,17 @@ async fn views(
 		.flatten()
 		.collect();
 	let names = user_names(db, people).await?;
-	Ok(rows.into_iter().map(|row| view(row, &names)).collect())
+	let mut images: HashMap<Uuid, Vec<MacroImage>> = HashMap::new();
+	for image in macro_images(db, rows.iter().map(|row| row.id)).await? {
+		images.entry(image.macro_id).or_default().push(image.into());
+	}
+	Ok(rows
+		.into_iter()
+		.map(|row| {
+			let images = images.remove(&row.id).unwrap_or_default();
+			view(row, &names, images)
+		})
+		.collect())
 }
 
 async fn one_view(
@@ -107,10 +159,19 @@ async fn one_view(
 		[found.owner_id, found.reviewed_by].into_iter().flatten()
 	)
 	.await?;
-	Ok(view(found, &names))
+	let images = macro_images(db, [found.id]).await?;
+	Ok(view(
+		found,
+		&names,
+		images.into_iter().map(MacroImage::from).collect()
+	))
 }
 
-fn view(found: support_macros::Model, names: &HashMap<i32, String>) -> MacroView {
+fn view(
+	found: support_macros::Model,
+	names: &HashMap<i32, String>,
+	images: Vec<MacroImage>
+) -> MacroView {
 	let stale_before = Utc::now() - TimeDelta::days(STALE_DAYS);
 	let actions = MacroActions::read(&found.actions);
 	MacroView {
@@ -133,7 +194,8 @@ fn view(found: support_macros::Model, names: &HashMap<i32, String>) -> MacroView
 		reviewed_by: found.reviewed_by,
 		created_by: found.created_by,
 		updated_at: found.updated_at,
-		uses: found.uses
+		uses: found.uses,
+		images
 	}
 }
 
@@ -274,7 +336,9 @@ pub(super) fn list_doc(op: TransformOperation) -> TransformOperation {
 			 true when sending the macro with its actions resolves the ticket, and \
 			 `resolves_as` names the resolution. An `auto_reply` rule that sends the \
 			 macro uses its own `set` instead of these actions. Requires \
-			 `VIEW_SUPPORT`."
+			 `VIEW_SUPPORT`. An `auto_reply` rule sends the macro's `images` with the \
+			 text, in this order. To send them in a staff reply, upload them to the \
+			 ticket."
 		)
 		.tag("support")
 }
@@ -441,9 +505,9 @@ pub(super) fn delete_doc(op: TransformOperation) -> TransformOperation {
 	op.id("deleteSupportMacro")
 		.summary("Delete a macro")
 		.description(
-			"Rules that sent it keep working and only set their fields. Requires \
-			 `MANAGE_SUPPORT`, and `MANAGE_SUPPORT_RULES` when an `auto_reply` rule \
-			 sends the macro."
+			"Its images go with it. Rules that sent it keep working and only set their \
+			 fields. Requires `MANAGE_SUPPORT`, and `MANAGE_SUPPORT_RULES` when an \
+			 `auto_reply` rule sends the macro."
 		)
 		.tag("support")
 }
@@ -454,13 +518,209 @@ pub(super) async fn delete(
 	Path(path): Path<IdPath>
 ) -> SupportResult<StatusCode> {
 	guard_auto_rules(&state.database, &staff, path.id).await?;
-	let deleted = SupportMacros::delete_by_id(path.id)
-		.exec(&state.database)
-		.await?;
-	if deleted.rows_affected == 0 {
+	remove_macro(&state.database, path.id).await?;
+	Ok(StatusCode::NO_CONTENT)
+}
+
+async fn locked(
+	db: &impl ConnectionTrait,
+	macro_id: Uuid
+) -> SupportResult<support_macros::Model> {
+	SupportMacros::find_by_id(macro_id)
+		.lock_exclusive()
+		.one(db)
+		.await?
+		.ok_or(SupportError::NotFound)
+}
+
+async fn touch(
+	db: &impl ConnectionTrait,
+	found: support_macros::Model
+) -> Result<(), DbErr> {
+	let mut active: support_macros::ActiveModel = found.into();
+	active.updated_at = Set(Utc::now().fixed_offset());
+	active.update(db).await?;
+	Ok(())
+}
+
+async fn remove_macro(db: &DatabaseConnection, macro_id: Uuid) -> SupportResult<()> {
+	let txn = db.begin().await?;
+	let found = locked(&txn, macro_id).await?;
+	let keys: Vec<String> = macro_images(&txn, [found.id])
+		.await?
+		.into_iter()
+		.map(|image| image.s3_key)
+		.collect();
+	sweepers::queue_purges(&txn, &keys).await?;
+	SupportMacros::delete_by_id(found.id).exec(&txn).await?;
+	txn.commit().await?;
+	Ok(())
+}
+
+pub(super) fn add_image_doc(op: TransformOperation) -> TransformOperation {
+	op.id("addSupportMacroImage")
+		.summary("Add an image to a macro")
+		.description(
+			"Send one PNG, JPEG, GIF or WebP image of up to 8 MB in the `file` field of \
+			 a multipart form. It goes after the macro's other images. A macro holds up \
+			 to 10 images (`422 too_many_images`) and 24 MB together (`422 \
+			 images_too_big`). `422 wrong_type` for anything else, `422 too_big` over 8 \
+			 MB, `413` when the body is far over. Requires `MANAGE_SUPPORT`, and \
+			 `MANAGE_SUPPORT_RULES` when an `auto_reply` rule sends the macro."
+		)
+		.tag("support")
+}
+
+pub(super) async fn add_image(
+	State(state): State<ApiState>,
+	StaffGate(staff): ManageGate,
+	Path(path): Path<IdPath>,
+	upload: ImageUpload
+) -> SupportResult<(StatusCode, Json<MacroImage>)> {
+	let db = &state.database;
+	if SupportMacros::find_by_id(path.id).one(db).await?.is_none() {
 		return Err(SupportError::NotFound);
 	}
+	guard_auto_rules(db, &staff, path.id).await?;
+	let image = upload.read().await?;
+	let added = store_image(db, &state.s3_bucket, path.id, image).await?;
+	Ok((StatusCode::CREATED, Json(added.into())))
+}
+
+async fn store_image(
+	db: &DatabaseConnection,
+	bucket: &Bucket,
+	macro_id: Uuid,
+	image: ReceivedImage
+) -> SupportResult<support_macro_images::Model> {
+	let id = Uuid::now_v7();
+	let key = format!("support/macro-images/{}/{}", macro_id.simple(), id.simple());
+	bucket
+		.put_object_with_content_type(&key, &image.bytes, image.content_type)
+		.await?;
+	let added = insert_image(db, macro_id, support_macro_images::ActiveModel {
+		id: Set(id),
+		macro_id: Set(macro_id),
+		file_name: Set(image.file_name),
+		content_type: Set(image.content_type.to_owned()),
+		size_bytes: Set(image.bytes.len() as i64),
+		s3_key: Set(key.clone()),
+		created_at: Set(Utc::now().fixed_offset())
+	})
+	.await;
+	if added.is_err() {
+		remove_objects(bucket, slice::from_ref(&key)).await;
+	}
+	added
+}
+
+async fn insert_image(
+	db: &DatabaseConnection,
+	macro_id: Uuid,
+	image: support_macro_images::ActiveModel
+) -> SupportResult<support_macro_images::Model> {
+	let txn = db.begin().await?;
+	let found = locked(&txn, macro_id).await?;
+	let added = SupportMacroImages::insert(image)
+		.exec_with_returning(&txn)
+		.await?;
+	let images = macro_images(&txn, [macro_id]).await?;
+	if images.len() > MAX_IMAGES {
+		return Err(SupportError::unprocessable(
+			"too_many_images",
+			format!("A macro can hold at most {MAX_IMAGES} images")
+		));
+	}
+	if !fits_a_reply(images.iter().map(|image| image.size_bytes)) {
+		return Err(SupportError::unprocessable(
+			"images_too_big",
+			"A macro's images can be at most 24 MB together"
+		));
+	}
+	touch(&txn, found).await?;
+	txn.commit().await?;
+	Ok(added)
+}
+
+pub(super) fn delete_image_doc(op: TransformOperation) -> TransformOperation {
+	op.id("deleteSupportMacroImage")
+		.summary("Remove an image from a macro")
+		.description(
+			"Messages that already carried it keep their copy. Requires \
+			 `MANAGE_SUPPORT`, and `MANAGE_SUPPORT_RULES` when an `auto_reply` rule \
+			 sends the macro."
+		)
+		.tag("support")
+}
+
+pub(super) async fn delete_image(
+	State(state): State<ApiState>,
+	StaffGate(staff): ManageGate,
+	Path(path): Path<ImagePath>
+) -> SupportResult<StatusCode> {
+	guard_auto_rules(&state.database, &staff, path.id).await?;
+	remove_image(&state.database, path.id, path.image_id).await?;
 	Ok(StatusCode::NO_CONTENT)
+}
+
+async fn image_of(
+	db: &impl ConnectionTrait,
+	macro_id: Uuid,
+	image_id: Uuid
+) -> SupportResult<support_macro_images::Model> {
+	SupportMacroImages::find_by_id(image_id)
+		.filter(support_macro_images::Column::MacroId.eq(macro_id))
+		.one(db)
+		.await?
+		.ok_or(SupportError::NotFound)
+}
+
+async fn remove_image(
+	db: &DatabaseConnection,
+	macro_id: Uuid,
+	image_id: Uuid
+) -> SupportResult<()> {
+	let txn = db.begin().await?;
+	let found = locked(&txn, macro_id).await?;
+	let image = image_of(&txn, macro_id, image_id).await?;
+	sweepers::queue_purges(&txn, slice::from_ref(&image.s3_key)).await?;
+	SupportMacroImages::delete_by_id(image.id)
+		.exec(&txn)
+		.await?;
+	touch(&txn, found).await?;
+	txn.commit().await?;
+	Ok(())
+}
+
+pub(super) fn image_doc(op: TransformOperation) -> TransformOperation {
+	op.id("getSupportMacroImage")
+		.summary("A macro's image")
+		.description(
+			"Serves the PNG, JPEG, GIF or WebP bytes. `410 gone` when the file is \
+			 missing from storage. Requires `VIEW_SUPPORT`."
+		)
+		.tag("support")
+}
+
+pub(super) async fn image(
+	State(state): State<ApiState>,
+	_staff: LibraryGate,
+	Path(path): Path<ImagePath>
+) -> SupportResult<Response> {
+	let image = image_of(&state.database, path.id, path.image_id).await?;
+	let gone = || SupportError::gone("gone", "This image is no longer available");
+	let bytes = match state.s3_bucket.get_object(&image.s3_key).await {
+		Ok(object) => object.to_vec(),
+		Err(S3Error::HttpFailWithBody(404, _)) => return Err(gone()),
+		Err(error) => return Err(error.into())
+	};
+	let content_type = image_type(&bytes).ok_or_else(gone)?;
+	Ok(file_response(
+		bytes,
+		content_type,
+		&image.file_name,
+		"inline"
+	))
 }
 
 pub(super) fn render_doc(op: TransformOperation) -> TransformOperation {
@@ -511,4 +771,107 @@ pub(super) async fn render(
 	Ok(Json(Rendered {
 		content: rendered_for(db, cipher, &found, &ticket).await?
 	}))
+}
+
+#[cfg(test)]
+pub(in crate::api::support) mod tests {
+	use sea_orm::{DbBackend, Statement};
+
+	use super::*;
+	use crate::api::support::{
+		fix_wait::tests::Scratch,
+		staff::images::{MAX_IMAGE_BYTES, tests::Storage}
+	};
+
+	pub(in crate::api::support) async fn add_macro(scratch: &Scratch) -> Uuid {
+		let id = Uuid::new_v4();
+		scratch
+			.run(format!(
+				"INSERT INTO support_macros (id, name, body) VALUES ('{id}', '{id}', \
+				 'Hi')"
+			))
+			.await;
+		id
+	}
+
+	pub(in crate::api::support) async fn add_png(
+		scratch: &Scratch,
+		storage: &Storage,
+		macro_id: Uuid,
+		size: usize
+	) -> SupportResult<support_macro_images::Model> {
+		let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+		bytes.resize(size, 0);
+		store_image(&scratch.db, &storage.bucket, macro_id, ReceivedImage {
+			file_name: "steps.png".to_owned(),
+			content_type: "image/png",
+			bytes: bytes.into()
+		})
+		.await
+	}
+
+	async fn queued(scratch: &Scratch, key: &str) -> bool {
+		scratch
+			.db
+			.query_one(Statement::from_sql_and_values(
+				DbBackend::Postgres,
+				"SELECT 1 FROM support_storage_purges WHERE s3_key = $1",
+				[key.into()]
+			))
+			.await
+			.expect("test step")
+			.is_some()
+	}
+
+	#[tokio::test]
+	async fn uploads_at_once_cant_push_a_macro_past_its_limits() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let storage = Storage::open().await;
+		let many = add_macro(&scratch).await;
+		for _ in 1..MAX_IMAGES {
+			add_png(&scratch, &storage, many, 10).await.expect("fits");
+		}
+		let heavy = add_macro(&scratch).await;
+		for _ in 0..2 {
+			add_png(&scratch, &storage, heavy, MAX_IMAGE_BYTES)
+				.await
+				.expect("fits");
+		}
+		for (id, size) in [(many, 10), (heavy, MAX_IMAGE_BYTES)] {
+			let (first, second) = tokio::join!(
+				add_png(&scratch, &storage, id, size),
+				add_png(&scratch, &storage, id, size)
+			);
+			assert!(first.is_ok() != second.is_ok(), "only one fits");
+		}
+		assert_eq!(
+			storage.keys().len(),
+			MAX_IMAGES + 3,
+			"a refused image leaves no file behind"
+		);
+	}
+
+	#[tokio::test]
+	async fn removed_images_leave_storage() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let storage = Storage::open().await;
+		let id = add_macro(&scratch).await;
+		let first = add_png(&scratch, &storage, id, 10).await.expect("fits");
+		let second = add_png(&scratch, &storage, id, 10).await.expect("fits");
+
+		let other = add_macro(&scratch).await;
+		assert!(remove_image(&scratch.db, other, first.id).await.is_err());
+		remove_image(&scratch.db, id, first.id)
+			.await
+			.expect("test step");
+		assert!(queued(&scratch, &first.s3_key).await);
+		assert!(!queued(&scratch, &second.s3_key).await);
+
+		remove_macro(&scratch.db, id).await.expect("test step");
+		assert!(queued(&scratch, &second.s3_key).await);
+	}
 }

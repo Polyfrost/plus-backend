@@ -35,7 +35,8 @@ use crate::api::{
 		agent::{
 			AgentCaller,
 			filing,
-			triage::{Triage, attachment_counts, quiet_window, triage, waiting}
+			triage::{Triage, attachment_counts, quiet_window, triage, waiting},
+			whisper
 		},
 		settings::AgentMode,
 		solve_check
@@ -203,6 +204,17 @@ impl AgentEvents {
 		}
 	}
 
+	/// Offers the agent a turn to answer a whisper on a ticket it doesn't own.
+	pub(in crate::api) fn answer_whisper(&self, ticket: &support_tickets::Model) {
+		if whisper::offered(ticket) {
+			self.publish(
+				whisper::EVENT,
+				ticket,
+				json!({ "ticket_id": ticket.id, "number": ticket.number })
+			);
+		}
+	}
+
 	pub(in crate::api) fn incident_updated(
 		&self,
 		ticket: &support_tickets::Model,
@@ -234,6 +246,8 @@ pub(super) fn doc(op: TransformOperation) -> TransformOperation {
 			 `ticket_created` for agent-owned tickets, `message` for contact messages \
 			 on agent-owned tickets and tickets with `solve_check` or \
 			 `info_gathering_since` set, `whisper` for whispers on agent-owned tickets, \
+			 `answer_whisper` for a staff whisper on a ticket the agent doesn't own \
+			 (start a turn with `whisper=true`, which only answers it in a note), \
 			 `solve_check` with the player's `choice` when a player presses Solved and \
 			 the check starts, on any ticket, `wake` with `reason` (`hand_back`, \
 			 `category_pick`, `snooze_end`, `release`, `resume`, `discarded`, \

@@ -70,6 +70,7 @@ use crate::{
 			SupportRuntime,
 			agent::findings,
 			alerts,
+			cards::{CARD, Card},
 			choices,
 			contacts,
 			copy::{self, LinkPageText},
@@ -475,7 +476,7 @@ async fn attach_in_txn(
 				copy::NOT_ME,
 				&not_me_url(runtime, &link)
 			)]),
-			extra: json!({})
+			extra: json!({ CARD: Card::system().to_value() })
 		})
 		.await?;
 	}
@@ -934,7 +935,7 @@ async fn detach_in_txn(
 				&contacts::display_name(user)
 			),
 			components: json!([]),
-			extra: json!({})
+			extra: json!({ CARD: Card::system().to_value() })
 		})
 		.await?;
 	}

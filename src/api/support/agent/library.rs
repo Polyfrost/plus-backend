@@ -18,6 +18,7 @@ use entities::{
 use schemars::JsonSchema;
 use sea_orm::{
 	ColumnTrait,
+	ConnectionTrait,
 	EntityTrait,
 	QueryFilter,
 	QueryOrder,
@@ -42,7 +43,7 @@ use crate::api::{
 		kb::{agent_score, article_url, articles_base, cutoff, is_fresh, words},
 		macros::{MacroActions, PLAYER_TAG, Placeholders, STALE_DAYS, render, setup_of},
 		rules::RuleMatch,
-		staff::views::open_json,
+		staff::{images::macro_images, views::open_json},
 		tickets
 	}
 };
@@ -254,6 +255,8 @@ pub(super) struct AgentMacro {
 	actions: MacroActions,
 	kb_url: Option<String>,
 	stale: bool,
+	/// How many images staff send with it. The agent's own reply goes without them.
+	images: usize,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	rendered: Option<String>
 }
@@ -264,7 +267,11 @@ pub(super) struct AgentMacros {
 	total: usize
 }
 
-fn macro_view(found: support_macros::Model, rendered: Option<String>) -> AgentMacro {
+fn macro_view(
+	found: support_macros::Model,
+	images: usize,
+	rendered: Option<String>
+) -> AgentMacro {
 	let stale_before = Utc::now() - TimeDelta::days(STALE_DAYS);
 	AgentMacro {
 		stale: found
@@ -276,8 +283,26 @@ fn macro_view(found: support_macros::Model, rendered: Option<String>) -> AgentMa
 		body: found.body,
 		category: found.category,
 		kb_url: found.kb_url,
+		images,
 		rendered
 	}
+}
+
+async fn macro_list(
+	db: &impl ConnectionTrait,
+	rows: Vec<support_macros::Model>
+) -> SupportResult<Vec<AgentMacro>> {
+	let mut images: HashMap<Uuid, usize> = HashMap::new();
+	for image in macro_images(db, rows.iter().map(|found| found.id)).await? {
+		*images.entry(image.macro_id).or_default() += 1;
+	}
+	Ok(rows
+		.into_iter()
+		.map(|found| {
+			let count = images.get(&found.id).copied().unwrap_or_default();
+			macro_view(found, count, None)
+		})
+		.collect())
 }
 
 pub(super) fn macros_doc(op: TransformOperation) -> TransformOperation {
@@ -289,7 +314,8 @@ pub(super) fn macros_doc(op: TransformOperation) -> TransformOperation {
 			 category. `body` still holds its `{{player}}`, `{{ticket}}` and `{{os}}` \
 			 blocks: read one macro with `ticket_id` to get it filled in for that \
 			 ticket. Reply with the macro's `id` as `macro_id` so a resolution it sets \
-			 is allowed. `stale` marks macros nobody reviewed in 90 days."
+			 is allowed. `stale` marks macros nobody reviewed in 90 days. `images` is \
+			 how many images staff send with it: an agent's reply goes without them."
 		)
 		.tag("support-agent")
 }
@@ -319,14 +345,11 @@ pub(super) async fn macros(
 				.or(support_macros::Column::Category.is_null())
 		);
 	}
-	let rows = select.all(&state.database).await?;
+	let mut rows = select.all(&state.database).await?;
 	let total = rows.len();
+	rows.truncate(LIST_LIMIT);
 	Ok(Json(AgentMacros {
-		items: rows
-			.into_iter()
-			.take(LIST_LIMIT)
-			.map(|found| macro_view(found, None))
-			.collect(),
+		items: macro_list(&state.database, rows).await?,
 		total
 	}))
 }
@@ -381,7 +404,8 @@ pub(super) async fn macro_one(
 		}
 		None => None
 	};
-	Ok(Json(macro_view(found, rendered)))
+	let images = macro_images(db, [found.id]).await?.len();
+	Ok(Json(macro_view(found, images, rendered)))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -627,4 +651,45 @@ pub(super) async fn notes(
 		});
 	}
 	Ok(Json(AgentReleaseNotes { items }))
+}
+
+#[cfg(test)]
+mod tests {
+	use entities::prelude::*;
+	use sea_orm::EntityTrait;
+
+	use super::macro_list;
+	use crate::api::support::{
+		fix_wait::tests::Scratch,
+		staff::{
+			images::tests::Storage,
+			macros::tests::{add_macro, add_png}
+		}
+	};
+
+	#[tokio::test]
+	async fn the_agent_learns_how_many_images_it_cant_send() {
+		let Some(scratch) = Scratch::open().await else {
+			return;
+		};
+		let storage = Storage::open().await;
+		let with = add_macro(&scratch).await;
+		let without = add_macro(&scratch).await;
+		for _ in 0..2 {
+			add_png(&scratch, &storage, with, 10).await.expect("fits");
+		}
+		let rows = SupportMacros::find()
+			.all(&scratch.db)
+			.await
+			.expect("test step");
+		let listed = macro_list(&scratch.db, rows).await.expect("test step");
+		let images = |id| {
+			listed
+				.iter()
+				.find(|found| found.id == id)
+				.map(|found| found.images)
+		};
+		assert_eq!(images(with), Some(2));
+		assert_eq!(images(without), Some(0));
+	}
 }
