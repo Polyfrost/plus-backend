@@ -975,7 +975,10 @@ pub(super) async fn category_needs_person(
 	if !guardrails::human_only_category(category, agent) {
 		return Ok(false);
 	}
-	Ok(category != Some(APPEAL) || !about_urchin(db, cipher, ticket).await?)
+	// A ticket held for a greeting has nothing to tell yet whether the Appeal is
+	// about Urchin, so it waits for the player's next message.
+	let held = ticket.greeting_hold_at.is_some();
+	Ok(category != Some(APPEAL) || (!held && !about_urchin(db, cipher, ticket).await?))
 }
 
 /// Whether everything the player wrote is about Urchin. A message that can't be
@@ -2354,6 +2357,12 @@ pub(in crate::api::support) mod tests {
 				.expect("test step");
 		assert!(greeting.is_some());
 		assert_eq!(ticket.status, SupportTicketStatus::Pending);
+		let mut ticket = ticket;
+		ticket.category = Some(APPEAL.to_owned());
+		let needs = category_needs_person(&db, &cipher, &agent, &ticket)
+			.await
+			.expect("test step");
+		assert!(!needs);
 	}
 
 	#[tokio::test]

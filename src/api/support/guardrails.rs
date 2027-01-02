@@ -142,6 +142,8 @@ const NOT_URCHIN: &[&str] = &[
 	"timed",
 	"warn",
 	"warned",
+	"warning",
+	"warnings",
 	"blacklist",
 	"blacklisted"
 ];
@@ -449,8 +451,8 @@ pub(super) fn wants_person(text: &str, agent: &SupportAgentSettings) -> bool {
 /// Urchin is a third-party tag service, so staff can't handle its appeals.
 pub(super) fn about_urchin(text: &str) -> bool {
 	let words = phrase_words(text);
-	words.iter().any(|word| word == "urchin")
-		&& !words.iter().any(|word| NOT_URCHIN.contains(&word.as_str()))
+	let bare = || words.iter().map(|word| word.trim_end_matches("'s"));
+	bare().any(|word| word == "urchin") && !bare().any(|word| NOT_URCHIN.contains(&word))
 }
 
 pub(super) fn mentions_appeal(text: &str, agent: &SupportAgentSettings) -> bool {
@@ -777,6 +779,9 @@ mod tests {
 			let reason = person_reason(text, &agent, about_urchin(text));
 			assert_eq!(reason, Some("human_only"), "{text}");
 		}
+		assert!(!about_urchin("urchin tagged me and i got a warning in your discord"));
+		assert!(!about_urchin("urchin tagged me and hypixel's staff won't help"));
+		assert!(about_urchin("why does urchin's tag show on me"));
 		assert!(!about_urchin(
 			"i got muted in your discord for talking about urchin, can you unmute me"
 		));
