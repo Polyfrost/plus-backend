@@ -912,7 +912,13 @@ pub(in crate::api) async fn in_issue_incident(
 	let Some(id) = ticket.incident_id else {
 		return Ok(false);
 	};
-	Ok(issue_incident(db, issue).await?.is_some_and(|incident| incident.id == id))
+	Ok(SupportIncidents::find_by_id(id).one(db).await?.is_some_and(|incident| {
+		incident.status == SupportIncidentStatus::Active
+			&& incident
+				.github_issue_url
+				.as_deref()
+				.is_some_and(|url| is_issue(url, issue))
+	}))
 }
 
 /// Whether the ticket's incident is still active. A reopened ticket keeps the
