@@ -57,7 +57,7 @@ use crate::api::{
 		count_comment,
 		events,
 		github::{FoundIssue, GitHubError},
-		incidents,
+		incidents::{self, Joined},
 		issue_sync::{
 			self,
 			EVENT_KIND,
@@ -84,6 +84,7 @@ use crate::api::{
 				prepare
 			}
 		},
+		tickets::Release,
 		tracker::approved_workarounds_by_number
 	}
 };
@@ -407,15 +408,16 @@ fn queued_on(draft: &support_messages::Model, issue_id: Uuid) -> bool {
 
 pub(super) async fn queued(
 	db: &impl ConnectionTrait,
+	release: Release<'_>,
 	ticket: support_tickets::Model,
 	action: &Value
-) -> Result<(support_tickets::Model, Vec<Uuid>), DbErr> {
+) -> SupportResult<(support_tickets::Model, Vec<Uuid>, Option<Joined>)> {
 	let Some(issue_id) = action
 		.get("issue_id")
 		.and_then(Value::as_str)
 		.and_then(|id| Uuid::parse_str(id).ok())
 	else {
-		return Ok((ticket, Vec::new()));
+		return Ok((ticket, Vec::new(), None));
 	};
 	let linked = SupportTicketIssues::find()
 		.filter(support_ticket_issues::Column::TicketId.eq(ticket.id))
@@ -423,12 +425,15 @@ pub(super) async fn queued(
 		.count(db)
 		.await?;
 	if linked == 0 {
-		return Ok((ticket, Vec::new()));
+		return Ok((ticket, Vec::new(), None));
 	}
-	match SupportIssues::find_by_id(issue_id).one(db).await? {
-		Some(issue) => effects(db, ticket, &issue, false).await,
-		None => Ok((ticket, Vec::new()))
-	}
+	let Some(issue) = SupportIssues::find_by_id(issue_id).one(db).await? else {
+		return Ok((ticket, Vec::new(), None));
+	};
+	let (ticket, fire) = effects(db, ticket, &issue, false).await?;
+	let joined = incidents::join_issue_incident(db, release, ticket.id, &issue).await?;
+	let ticket = joined.as_ref().map_or(ticket, |joined| joined.ticket.clone());
+	Ok((ticket, fire, joined))
 }
 
 async fn after_hold(
@@ -804,8 +809,10 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 linked to one issue within 24 hours raise an incident candidate. `key` \
 			 attaches the issue to that tracked issue (`support_agent_issues`), \
 			 creating it `open` when new, which a resolved or closed ticket refuses \
-			 (`409 resolved`). `409 issue_gone` when the issue is gone from GitHub, \
-			 `409 turn_stale`, `409 gathering_only`, `409 not_agent_owned`. In a filing \
+			 (`409 resolved`). A ticket linked to the GitHub issue of an active \
+			 incident joins that incident, not in a filing turn. `409 issue_gone` when \
+			 the issue is gone from GitHub, `409 turn_stale`, `409 gathering_only`, \
+			 `409 not_agent_owned`. In a filing \
 			 turn (`filing_only` on the ticket) staff keep the ticket and its status, \
 			 `key` is ignored, no reply is needed first, the player isn't messaged, and \
 			 `409 already_filed` when the ticket already has an issue."
@@ -942,6 +949,7 @@ pub(super) async fn link(
 	after_hold(&state, &before, &ticket, true).await;
 	issue_sync::fire_watches(&state, &fire).await;
 	if matches!(act, Act::Now)
+		&& !filing
 		&& let Err(error) = incidents::join_by_issue(&state, ticket.id, &issue).await
 	{
 		tracing::warn!(

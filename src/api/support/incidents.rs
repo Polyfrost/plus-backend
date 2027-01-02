@@ -895,7 +895,7 @@ pub(in crate::api) async fn join_by_issue(
 	Ok(())
 }
 
-async fn join_issue_incident(
+pub(in crate::api) async fn join_issue_incident(
 	db: &impl ConnectionTrait,
 	release: Release<'_>,
 	ticket_id: Uuid,

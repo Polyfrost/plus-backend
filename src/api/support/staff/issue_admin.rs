@@ -1582,8 +1582,9 @@ pub(super) fn link_doc(op: TransformOperation) -> TransformOperation {
 			 as completed with its fixed version set, the ticket gets a release watch. \
 			 The player gets its message however long ago they last wrote, also when an \
 			 earlier watch or the ticket's incident held the message back. Nobody gets \
-			 it twice. `409 issue_gone` when the issue is gone from GitHub. Requires \
-			 `MANAGE_SUPPORT`."
+			 it twice. A ticket linked to the GitHub issue of an active incident joins \
+			 that incident. `409 issue_gone` when the issue is gone from GitHub. \
+			 Requires `MANAGE_SUPPORT`."
 		)
 		.tag("support")
 }
