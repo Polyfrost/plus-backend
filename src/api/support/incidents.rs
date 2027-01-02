@@ -12,14 +12,17 @@ use entities::{
 		SupportChannel,
 		SupportChoiceOutcome,
 		SupportIncidentStatus,
+		SupportIssueState,
 		SupportTicketStatus
 	},
 	support_alerts,
 	support_contacts,
 	support_events,
 	support_incidents,
+	support_issues,
 	support_messages,
 	support_needs_you,
+	support_ticket_issues,
 	support_tickets,
 	user
 };
@@ -875,6 +878,94 @@ async fn join_by_summary(
 	Ok(())
 }
 
+/// Joins a ticket that is being linked to an issue to the active incident about
+/// that issue. The caller skips the link's own effects when it joins, so the player
+/// gets the incident's message alone.
+pub(in crate::api) async fn join_issue_incident(
+	db: &impl ConnectionTrait,
+	release: Release<'_>,
+	ticket: &support_tickets::Model,
+	issue: &support_issues::Model,
+	actor: Option<i32>
+) -> SupportResult<Option<Joined>> {
+	if ticket.incident_id.is_some()
+		|| ticket.status == SupportTicketStatus::Closed
+		|| detached_before(db, ticket.id).await?
+	{
+		return Ok(None);
+	}
+	let Some(incident) = issue_incident(db, issue).await? else {
+		return Ok(None);
+	};
+	let choices = choices_of(db, ticket.id).await?;
+	if choices.declined.contains(&incident.id) {
+		return Ok(None);
+	}
+	let note = choices.note(&incident, discord::routes_to_discord(db, ticket.id).await?);
+	join_releasing(db, release, ticket.clone(), &incident, actor, "issue", note).await
+}
+
+/// Whether the ticket is already in the active incident about `issue`.
+pub(in crate::api) async fn in_issue_incident(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model,
+	issue: &support_issues::Model
+) -> Result<bool, DbErr> {
+	let Some(id) = ticket.incident_id else {
+		return Ok(false);
+	};
+	Ok(SupportIncidents::find_by_id(id).one(db).await?.is_some_and(|incident| {
+		incident.status == SupportIncidentStatus::Active
+			&& incident
+				.github_issue_url
+				.as_deref()
+				.is_some_and(|url| is_issue(url, issue))
+	}))
+}
+
+/// Whether the ticket's active incident is about every unfixed bug the ticket is
+/// linked to, so the incident tells the player about them. A reopened ticket keeps
+/// the incident it was in after that incident resolves.
+pub(in crate::api) async fn covers_open_bugs(
+	db: &impl ConnectionTrait,
+	ticket: &support_tickets::Model
+) -> Result<bool, DbErr> {
+	let Some(id) = ticket.incident_id else {
+		return Ok(false);
+	};
+	let Some(url) = SupportIncidents::find_by_id(id)
+		.one(db)
+		.await?
+		.filter(|incident| incident.status == SupportIncidentStatus::Active)
+		.and_then(|incident| incident.github_issue_url)
+	else {
+		return Ok(false);
+	};
+	let open = SupportIssues::find()
+		.inner_join(SupportTicketIssues)
+		.filter(support_ticket_issues::Column::TicketId.eq(ticket.id))
+		.filter(
+			support_issues::Column::State
+				.is_in([SupportIssueState::Open, SupportIssueState::Draft])
+		)
+		.all(db)
+		.await?;
+	Ok(!open.is_empty() && open.iter().all(|issue| is_issue(&url, issue)))
+}
+
+/// The active incident whose GitHub issue is `issue`.
+pub(in crate::api) async fn issue_incident(
+	db: &impl ConnectionTrait,
+	issue: &support_issues::Model
+) -> Result<Option<support_incidents::Model>, DbErr> {
+	Ok(active_incidents(db).await?.into_iter().find(|incident| {
+		incident
+			.github_issue_url
+			.as_deref()
+			.is_some_and(|url| is_issue(url, issue))
+	}))
+}
+
 pub(in crate::api) async fn recheck(
 	state: &ApiState,
 	ticket_id: Uuid,
@@ -1120,16 +1211,21 @@ pub(in crate::api) async fn covers_issue(
 	let Some(issue) = SupportIssues::find_by_id(issue_id).one(db).await? else {
 		return Ok(false);
 	};
+	Ok(is_issue(&url, &issue))
+}
+
+/// Whether an incident's GitHub link points at this issue.
+fn is_issue(url: &str, issue: &support_issues::Model) -> bool {
 	if issue.url.as_deref().is_some_and(|own| own.trim() == url.trim()) {
-		return Ok(true);
+		return true;
 	}
-	Ok(issue_ref(&url).is_some_and(|(repo, number)| {
+	issue_ref(url).is_some_and(|(repo, number)| {
 		repo.eq_ignore_ascii_case(&issue.repo)
 			&& issue
 				.number
 				.and_then(|own| u64::try_from(own).ok())
 				.is_some_and(|own| own == number)
-	}))
+	})
 }
 
 async fn asked_to_fix(db: &impl ConnectionTrait, incident_id: Uuid) -> Result<bool, DbErr> {
@@ -1343,10 +1439,19 @@ mod tests {
 	use sea_orm::{ConnectionTrait, Database};
 	use uuid::Uuid;
 
-	use super::{first_words, issue_ref, joins, mine_id, not_mine_id, parse_button};
+	use super::{
+		first_words,
+		issue_ref,
+		join_issue_incident,
+		joins,
+		mine_id,
+		not_mine_id,
+		parse_button
+	};
 	use crate::{
 		api::support::{
 			messages::{self, NewMessage},
+			tickets::Release,
 			rules::{Facts, Matcher, Mods, RuleMatch},
 			settings::SupportAgentSettings
 		},
@@ -1426,6 +1531,80 @@ mod tests {
 				"{content}"
 			);
 		}
+	}
+
+	// Runs against a scratch database when SUPPORT_TEST_DATABASE_URL is set.
+	#[tokio::test]
+	async fn a_ticket_linked_to_an_incidents_issue_joins_it() {
+		use entities::prelude::{SupportIssues, SupportTickets};
+		use sea_orm::EntityTrait;
+
+		let Ok(url) = std::env::var("SUPPORT_TEST_DATABASE_URL") else {
+			return;
+		};
+		let db = Database::connect(url).await.expect("test step");
+		Migrator::up(&db, None).await.expect("test step");
+		let cipher = MessageCipher::from_config(
+			"a:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"a"
+		)
+		.expect("test step")
+		.expect("test step");
+		let release = Release {
+			cipher: &cipher,
+			daily_bytes: u64::MAX
+		};
+		let [project, issue, other_issue, incident, other_incident, ticket] =
+			[(); 6].map(|()| Uuid::new_v4());
+		db.execute_unprepared(&format!(
+			"INSERT INTO support_projects (id, slug, name) VALUES ('{project}', \
+			 '{project}', 'Test'); INSERT INTO support_issues (id, project_id, repo, \
+			 number, url, title, state) VALUES ('{issue}', '{project}', \
+			 'test/{issue}', 7, 'https://github.com/test/{issue}/issues/7', 'Crash', \
+			 'open'), ('{other_issue}', '{project}', 'test/{other_issue}', 8, \
+			 'https://github.com/test/{other_issue}/issues/8', 'Other', 'open'); \
+			 INSERT INTO support_incidents (id, title, public_message, \
+			 github_issue_url) VALUES ('{incident}', 'Crash', 'Crash', \
+			 'https://github.com/test/{issue}/issues/7'), ('{other_incident}', \
+			 'Unlinked', 'Unlinked', NULL); INSERT INTO support_contacts (id, discord_user_id) \
+			 VALUES ('{ticket}', '{ticket}'); INSERT INTO support_tickets (id, contact_id, source, \
+			 status) VALUES ('{ticket}', '{ticket}', 'panel', 'open')"
+		))
+		.await
+		.expect("test step");
+		let issues = SupportIssues::find_by_id(issue)
+			.one(&db)
+			.await
+			.expect("test step")
+			.into_iter()
+			.chain(
+				SupportIssues::find_by_id(other_issue)
+					.one(&db)
+					.await
+					.expect("test step")
+			)
+			.collect::<Vec<_>>();
+		let [issue, other_issue] = issues.as_slice() else {
+			panic!("both issues exist");
+		};
+		let ticket = SupportTickets::find_by_id(ticket)
+			.one(&db)
+			.await
+			.expect("test step")
+			.expect("test step");
+		let unrelated = join_issue_incident(&db, release, &ticket, other_issue, None)
+			.await
+			.expect("test step");
+		assert!(unrelated.is_none());
+		let joined = join_issue_incident(&db, release, &ticket, issue, None)
+			.await
+			.expect("test step")
+			.expect("the ticket joins");
+		assert_eq!(joined.ticket.incident_id, Some(incident));
+		let again = join_issue_incident(&db, release, &joined.ticket, issue, None)
+			.await
+			.expect("test step");
+		assert!(again.is_none());
 	}
 
 	#[test]

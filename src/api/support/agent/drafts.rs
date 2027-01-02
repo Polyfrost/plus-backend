@@ -80,7 +80,8 @@ use crate::{
 			staff::{
 				access::{ManageGate, StaffGate},
 				replies::{Reply, SentReply, after_reply, deliver_held}
-			}
+			},
+			tickets::Release
 		}
 	},
 	utils::encryption::MessageCipher
@@ -354,9 +355,12 @@ pub(super) async fn deliver(
 				releases::queued_watch(db, &ticket, action, draft.agent_run_id).await?
 			),
 			Some(issues::ACTION) => {
-				let (queued, added) = issues::queued(db, ticket, action).await?;
+				let release = Release::new(cipher, &settings.support);
+				let (queued, added, joined) =
+					issues::queued(db, release, ticket, action).await?;
 				ticket = queued;
 				fire.extend(added);
+				joins.extend(joined);
 			}
 			Some(releases::WATCH_REMOVE) => {
 				releases::queued_unwatch(db, &ticket, action, draft.agent_run_id).await?;
@@ -463,10 +467,12 @@ pub(super) async fn after_delivered(state: &ApiState, delivered: Delivered) {
 	if let Some(alert) = &alert {
 		alerts::announce(&state.support_runtime, alert);
 	}
-	if !lines.is_empty()
+	if (!lines.is_empty() || ticket.status != sent.ticket.status)
 		&& let Some(user) = &sent.user
 	{
-		announce_messages(state, user, &ticket, lines).await;
+		if !lines.is_empty() {
+			announce_messages(state, user, &ticket, lines).await;
+		}
 		announce_ticket(state, user, &ticket).await;
 	}
 	if let Some(outcome) = &handed {

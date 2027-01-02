@@ -36,6 +36,7 @@ use crate::api::{
 	support::{
 		SupportRuntime,
 		copy,
+		incidents,
 		staff::{
 			access::{APPEAL, SupportStaff},
 			events::StaffEvent
@@ -119,7 +120,9 @@ pub(super) async fn issue_candidate(
 		.into_tuple()
 		.all(db)
 		.await?;
-	if ticket_ids.len() < ISSUE_CANDIDATE_LINKS {
+	if ticket_ids.len() < ISSUE_CANDIDATE_LINKS
+		|| incidents::issue_incident(db, issue).await?.is_some()
+	{
 		return Ok(None);
 	}
 	let raised = SupportAlerts::find()

@@ -861,6 +861,14 @@ pub(super) async fn apply(
 			Some(SupportTicketStatus::OnHold) => !fields.snoozing(),
 			_ => false
 		};
+	if bug_stays_open && incidents::covers_open_bugs(db, &ticket).await? {
+		// The incident tells the player about the fix, so the hold is silent.
+		return Ok(Applied {
+			ticket: fix_wait::hold(db, ticket, None).await?,
+			lines,
+			alert: None
+		});
+	}
 	if bug_stays_open
 		&& tracked::unfinished(db, ticket.id).await?.not_done.is_empty()
 		&& let Some(filed) = fix_wait::awaited(db, ticket.id, None).await?
@@ -1153,6 +1161,7 @@ pub(super) async fn put(
 	}
 	let category_before = ticket.category.clone();
 	let projects_before = ticket.project_ids.clone();
+	let status_before = ticket.status;
 	let mut drafted = false;
 	let mut waiting = None;
 	let sorts = sorts(ticket.category.as_deref(), &fields, mode)?;
@@ -1208,12 +1217,14 @@ pub(super) async fn put(
 	if let Some(alert) = &applied.alert {
 		alerts::announce(runtime, alert);
 	}
-	if !applied.lines.is_empty()
+	if (!applied.lines.is_empty() || ticket.status != status_before)
 		&& let Some(contact) = contacts::by_id(&state.database, ticket.contact_id).await?
 		&& let Some(user_id) = contact.user_id
 		&& let Some(user) = User::find_by_id(user_id).one(&state.database).await?
 	{
-		announce_messages(&state, &user, &ticket, applied.lines).await;
+		if !applied.lines.is_empty() {
+			announce_messages(&state, &user, &ticket, applied.lines).await;
+		}
 		announce_ticket(&state, &user, &ticket).await;
 	}
 	if ticket.category != category_before || ticket.project_ids != projects_before {
@@ -1804,6 +1815,64 @@ mod tests {
 		let applied = resolve(bug_filed).await.expect("test step");
 		assert_eq!(applied.ticket.status, SupportTicketStatus::Resolved);
 		assert_eq!(applied.ticket.resolution, Some(bug_filed));
+	}
+
+	#[tokio::test]
+	async fn a_filed_bug_in_an_incident_waits_and_only_a_live_one_stays_silent() {
+		let Some(db) = scratch().await else {
+			return;
+		};
+		let settings = Settings::default();
+		let cipher = cipher();
+		for (status, about, notices) in
+			[("fixed", "this", 1), ("active", "this", 0), ("active", "other", 1)]
+		{
+			let mut ticket = new_ticket(&db, AGENT).await;
+			ticket.tags = vec![WORKAROUND.to_owned()];
+			let (issue, incident) = (Uuid::new_v4(), Uuid::new_v4());
+			let url = match about {
+				"this" => format!("https://github.com/test/{issue}/issues/1"),
+				_ => "https://github.com/test/other/issues/1".to_owned()
+			};
+			db.execute_unprepared(&format!(
+				"INSERT INTO support_issues (id, repo, number, title, state) VALUES \
+				 ('{issue}', 'test/{issue}', 1, 'Crash', 'open'); INSERT INTO \
+				 support_ticket_issues (ticket_id, issue_id) VALUES ('{0}', '{issue}'); \
+				 INSERT INTO support_incidents (id, title, status, public_message, \
+				 github_issue_url) VALUES ('{incident}', 'Crash', '{status}', 'Crash', \
+				 '{url}'); UPDATE support_tickets SET incident_id = '{incident}' WHERE \
+				 id = '{0}'",
+				ticket.id
+			))
+			.await
+			.expect("test step");
+			ticket.incident_id = Some(incident);
+			let done = json!({ "state": "done", "resolution": "bug_filed" });
+			let done = serde_json::from_value(done).expect("test step");
+			let agent = Some(&settings.support_agent);
+			let change = tracked::clean("crash", &done, agent).expect("test step");
+			let actor = Actor::Agent(Uuid::new_v4());
+			let mut ticket = tracked::write(&db, &cipher, ticket, vec![change], actor)
+				.await
+				.expect("test step")
+				.reconciled
+				.ticket;
+			if notices == 0 {
+				ticket.solve_check = Some(json!({ "choice": "fixed" }));
+			}
+			let fields = Fields {
+				status: Some(SupportTicketStatus::Resolved),
+				resolution: Some(SupportResolution::BugFiled),
+				..Fields::default()
+			};
+			let applied = apply(&db, &cipher, &settings, ticket, fields, None)
+				.await
+				.expect("test step");
+			let case = format!("{status} {about}");
+			assert_eq!(applied.ticket.status, SupportTicketStatus::OnHold, "{case}");
+			assert_eq!(applied.lines.len(), notices, "{case}");
+			assert_eq!(applied.ticket.solve_check, None, "{case}");
+		}
 	}
 
 	#[tokio::test]

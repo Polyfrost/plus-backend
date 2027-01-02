@@ -9,7 +9,15 @@ use uuid::Uuid;
 
 use crate::api::{
 	ApiState,
-	support::{SupportError, SupportResult, agent::AgentCaller, alerts, copy, tickets}
+	support::{
+		SupportError,
+		SupportResult,
+		agent::AgentCaller,
+		alerts,
+		copy,
+		rules::{Matcher, RuleMatch},
+		tickets
+	}
 };
 
 const MAX_CANDIDATE_TICKETS: usize = 50;
@@ -25,7 +33,9 @@ pub(super) struct AgentKbGap {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct AgentIncidentCandidate {
 	ticket_ids: Vec<Uuid>,
-	summary: String
+	summary: String,
+	#[serde(default)]
+	keywords: Vec<String>
 }
 
 fn checked<'a>(text: &'a str, field: &str, max: usize) -> SupportResult<&'a str> {
@@ -98,8 +108,10 @@ pub(super) fn incident_candidate_doc(op: TransformOperation) -> TransformOperati
 		.summary("Point out a possible incident")
 		.description(
 			"Alerts staff that the tickets in `ticket_ids` (1 to 50) look like one new \
-			 problem, with `summary` saying what they share. The agent can't create \
-			 incidents itself. `404` when a ticket doesn't exist, `422 too_long` for a \
+			 problem, with `summary` saying what they share. `keywords` are words or \
+			 phrases from the problem that prefill the incident's `match`; any one of \
+			 them matches. The agent can't create incidents itself. `400` for keywords a \
+			 match can't take, `404` when a ticket doesn't exist, `422 too_long` for a \
 			 summary over 4,000 characters."
 		)
 		.tag("support-agent")
@@ -116,6 +128,13 @@ pub(super) async fn incident_candidate(
 		"summary",
 		settings.support.limits.max_message_chars
 	)?;
+	if !body.keywords.is_empty() {
+		let rule = RuleMatch {
+			keywords: body.keywords.clone(),
+			..RuleMatch::default()
+		};
+		Matcher::compile(&rule, None).map_err(SupportError::invalid)?;
+	}
 	let mut ids = body.ticket_ids;
 	ids.sort_unstable();
 	ids.dedup();
@@ -142,6 +161,7 @@ pub(super) async fn incident_candidate(
 			"detail": copy::candidate_detail(&numbers),
 			"numbers": numbers,
 			"summary": summary,
+			"keywords": body.keywords,
 		})
 	)
 	.await?;

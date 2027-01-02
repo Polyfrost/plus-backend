@@ -386,7 +386,9 @@ pub(super) fn create_doc(op: TransformOperation) -> TransformOperation {
 		.description(
 			"`match` has the rule shape (`categories`, `keywords`, `log_signatures`, \
 			 `log_mods`); new tickets that match it join on their own, but never on a \
-			 category alone. An empty `match` means tickets only join by hand. \
+			 category alone. A ticket linked to the incident's `github_issue_url` joins \
+			 it too, in place of the link's own reply. Otherwise an empty `match` means \
+			 tickets only join by hand. \
 			 `public_message` defaults to the standard known-issue reply and goes to \
 			 every ticket that joins. `show_banner` defaults to true; `outage` forces \
 			 it on. `ticket_ids` joins those tickets at once (\"This is a known issue\" \

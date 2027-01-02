@@ -712,6 +712,19 @@ fn data_text(data: &Value, key: &str) -> Option<String> {
 	data.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+fn data_texts(data: &Value, key: &str) -> Vec<String> {
+	data.get(key)
+		.and_then(Value::as_array)
+		.map(|texts| {
+			texts
+				.iter()
+				.filter_map(Value::as_str)
+				.map(str::to_owned)
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
 pub(super) fn gaps_doc(op: TransformOperation) -> TransformOperation {
 	op.id("listSupportKbGaps")
 		.summary("Questions the knowledge sources didn't answer")
@@ -785,8 +798,9 @@ pub(super) fn candidates_doc(op: TransformOperation) -> TransformOperation {
 			 (5 tickets linked to one issue within 24 h, with `issue_id`, `issue_url` \
 			 and the issue's `title`). `project_id` is the issue's project, else the \
 			 one project every ticket shares. `match` suggests the category every \
-			 ticket shares, and `matching_open` counts the open tickets in no incident \
-			 that match it, or that link the issue. `suggested_title` and \
+			 ticket shares and the agent's keywords. `matching_open` counts the open \
+			 tickets in no incident that are in that category, or that link the issue; \
+			 it's null when there are keywords. `suggested_title` and \
 			 `suggested_message` prefill the incident form. Requires `VIEW_SUPPORT` or \
 			 `MANAGE_SUPPORT`."
 		)
@@ -862,6 +876,17 @@ fn shared_category(tickets: &[support_tickets::Model]) -> Option<String> {
 		.then_some(first)
 }
 
+fn suggested_match(
+	category: Option<String>,
+	keywords: Vec<String>
+) -> Option<RuleMatch> {
+	(category.is_some() || !keywords.is_empty()).then(|| RuleMatch {
+		categories: category.into_iter().collect(),
+		keywords,
+		..RuleMatch::default()
+	})
+}
+
 fn open_unclaimed() -> Select<SupportTickets> {
 	SupportTickets::find()
 		.filter(support_tickets::Column::Status.is_in(tickets::UNSOLVED))
@@ -896,6 +921,7 @@ async fn candidate(
 	let title = data_text(&row.data, "title")
 		.or_else(|| issue.as_ref().map(|issue| issue.title.clone()));
 	let category = shared_category(&found);
+	let keywords = data_texts(&row.data, "keywords");
 	let matching_open = match (&issue, &category) {
 		(Some(issue), _) => {
 			let linked: Vec<Uuid> = SupportTicketIssues::find()
@@ -912,13 +938,13 @@ async fn candidate(
 					.await?
 			)
 		}
-		(None, Some(category)) => Some(
+		(None, Some(category)) if keywords.is_empty() => Some(
 			open_unclaimed()
 				.filter(support_tickets::Column::Category.eq(category.as_str()))
 				.count(db)
 				.await?
 		),
-		(None, None) => None
+		(None, _) => None
 	};
 	Ok(IncidentCandidate {
 		id: row.id,
@@ -941,10 +967,7 @@ async fn candidate(
 			.or_else(|| issue.as_ref().and_then(|issue| issue.url.clone())),
 		issue_id,
 		suggested_message: copy::INCIDENT_PUBLIC.to_owned(),
-		r#match: category.map(|category| RuleMatch {
-			categories: vec![category],
-			..RuleMatch::default()
-		}),
+		r#match: suggested_match(category, keywords),
 		matching_open,
 		summary,
 		title,
@@ -977,4 +1000,42 @@ pub(super) async fn dismiss_candidate(
 		alerts::announce(&state.support_runtime, &resolved);
 	}
 	Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+	use serde_json::json;
+
+	use super::{data_texts, suggested_match};
+	use crate::api::support::rules::{Facts, Matcher, Mods};
+
+	#[test]
+	fn a_candidates_keywords_join_only_tickets_about_the_problem() {
+		let data = json!({ "keywords": ["cosmetics"] });
+		let rule = suggested_match(Some("bug".to_owned()), data_texts(&data, "keywords"))
+			.expect("test step");
+		let matcher = Matcher::compile(&rule, None).expect("test step");
+		let matches = |text: &str| {
+			matcher.matches(&Facts {
+				category: Some("bug"),
+				text,
+				first_message: true,
+				logs: &[],
+				mods: &Mods::default()
+			})
+		};
+		assert!(!matcher.category_only());
+		assert!(matches("my cosmetics are gone"));
+		assert!(!matches("how do I change my keybind"));
+	}
+
+	#[test]
+	fn a_candidate_stored_without_keywords_keeps_its_category() {
+		let data = json!({ "summary": "Cosmetics are gone" });
+		let rule = suggested_match(Some("bug".to_owned()), data_texts(&data, "keywords"))
+			.expect("test step");
+		assert_eq!(rule.categories, ["bug"]);
+		assert!(rule.keywords.is_empty());
+		assert!(suggested_match(None, Vec::new()).is_none());
+	}
 }
