@@ -1291,7 +1291,7 @@ async fn take_press(
 				&& ticket.assignment == Some(SupportAssignment::Agent)
 				&& ticket.status != SupportTicketStatus::Resolved
 			{
-				category_stop(&txn, &all.support_agent, &ticket, first).await?
+				category_stop(&txn, cipher, &all.support_agent, &ticket, first).await?
 			} else {
 				None
 			};
