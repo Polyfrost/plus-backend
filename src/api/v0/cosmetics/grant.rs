@@ -246,13 +246,14 @@ pub(in crate::api) async fn grant_in(
 	Ok(split_emotes(cosmetics.iter()))
 }
 
-async fn record_grant(
+/// Returns the id of the transaction the grants belong to.
+pub(in crate::api) async fn record_grant(
 	txn: &impl ConnectionTrait,
 	player_id: i32,
 	ids: &[i32],
 	provider: TransactionProvider,
 	metadata: Value,
-) -> Result<(), DbErr> {
+) -> Result<i32, DbErr> {
 	let transaction = transaction::ActiveModel {
 		player_id: Set(player_id),
 		provider: Set(provider.clone()),
@@ -287,7 +288,8 @@ async fn record_grant(
 		None,
 		None,
 	)
-	.await
+	.await?;
+	Ok(transaction.id)
 }
 
 fn check_size(players: &[Uuid], cosmetic_ids: &[i32]) -> Result<(), GrantError> {
@@ -310,7 +312,7 @@ async fn check_rank(
 }
 
 /// The cosmetics behind these ids, each grouped one bringing its whole group.
-async fn expand_groups(
+pub(in crate::api) async fn expand_groups(
 	db: &impl ConnectionTrait,
 	cosmetic_ids: &[i32],
 ) -> Result<Vec<cosmetic::Model>, GrantError> {

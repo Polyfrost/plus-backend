@@ -6,6 +6,7 @@ pub(in crate::api) mod crashes;
 mod escalation;
 pub(in crate::api) mod events;
 pub(in crate::api::support) mod exports;
+mod gifts;
 mod handover;
 mod images;
 mod incidents;
@@ -112,6 +113,19 @@ pub(super) fn router() -> ApiRouter<ApiState> {
 		.api_route(
 			"/admin/support/agent/incident-candidates/{id}",
 			delete_with(reviews::dismiss_candidate, reviews::dismiss_candidate_doc)
+		)
+		.api_route(
+			"/admin/support/tickets/{id}/gifts",
+			get_with(gifts::options, gifts::options_doc)
+				.post_with(gifts::create, gifts::create_doc)
+		)
+		.api_route(
+			"/admin/support/gifts",
+			get_with(gifts::list, gifts::list_doc)
+		)
+		.api_route(
+			"/admin/support/gifts/{id}/revoke",
+			post_with(gifts::revoke, gifts::revoke_doc)
 		)
 		.api_route(
 			"/admin/support/tickets/{id}/handover-request",

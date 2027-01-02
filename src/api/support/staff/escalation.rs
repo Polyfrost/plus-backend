@@ -125,7 +125,7 @@ pub(super) fn checked_note(
 	Ok(Some(note))
 }
 
-async fn locked(
+pub(super) async fn locked(
 	db: &impl ConnectionTrait,
 	id: Uuid
 ) -> SupportResult<support_tickets::Model> {

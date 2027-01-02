@@ -39,7 +39,11 @@ const EXCLUDED: &[&str] = &[
 	"supportAgentEvents",
 	"supportStaffEvents",
 	"startGithubLink",
-	"finishGithubLink"
+	"finishGithubLink",
+	"getSupportTicketGiftOptions",
+	"giveSupportTicketGifts",
+	"listSupportGifts",
+	"revokeSupportGift"
 ];
 
 const CONFIRM: &[(&str, &str)] = &[
