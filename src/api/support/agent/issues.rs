@@ -403,15 +403,6 @@ async fn effects(
 	}
 }
 
-fn has_effect(issue: &support_issues::Model) -> bool {
-	issue.gone_at.is_none()
-		&& match issue.state {
-			SupportIssueState::Draft => true,
-			SupportIssueState::ClosedCompleted => issue.fixed_in_version.is_some(),
-			_ => false
-		}
-}
-
 fn queued_on(draft: &support_messages::Model, issue_id: Uuid) -> bool {
 	draft
 		.draft_actions
@@ -919,11 +910,8 @@ pub(super) async fn link(
 	let mut joined = None;
 	if !linked {
 		let mut fire = Vec::new();
-		let queues = matches!(act, Act::Draft(_))
-			&& (has_effect(&issue)
-				|| incidents::issue_incident(&txn, &issue).await?.is_some());
 		let (ticket, drafted) = match &act {
-			Act::Draft(draft) if queues => {
+			Act::Draft(draft) => {
 				if !queued_on(draft, issue.id) {
 					drafts::queue(
 						&txn,
@@ -934,7 +922,6 @@ pub(super) async fn link(
 				}
 				(ticket, true)
 			}
-			Act::Draft(_) => (ticket, false),
 			Act::Now => {
 				let (ticket, added, now_joined) =
 					effects(&txn, release, ticket, &issue, filing).await?;
