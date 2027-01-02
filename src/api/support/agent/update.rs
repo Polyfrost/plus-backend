@@ -864,7 +864,7 @@ pub(super) async fn apply(
 	if bug_stays_open && incidents::in_active_incident(db, &ticket).await? {
 		// The incident tells the player about the fix, so the hold is silent.
 		return Ok(Applied {
-			ticket: move_status(db, ticket, SupportTicketStatus::OnHold).await?,
+			ticket: fix_wait::hold(db, ticket, None).await?,
 			lines,
 			alert: None
 		});
@@ -1161,6 +1161,7 @@ pub(super) async fn put(
 	}
 	let category_before = ticket.category.clone();
 	let projects_before = ticket.project_ids.clone();
+	let status_before = ticket.status;
 	let mut drafted = false;
 	let mut waiting = None;
 	let sorts = sorts(ticket.category.as_deref(), &fields, mode)?;
@@ -1216,12 +1217,14 @@ pub(super) async fn put(
 	if let Some(alert) = &applied.alert {
 		alerts::announce(runtime, alert);
 	}
-	if !applied.lines.is_empty()
+	if (!applied.lines.is_empty() || ticket.status != status_before)
 		&& let Some(contact) = contacts::by_id(&state.database, ticket.contact_id).await?
 		&& let Some(user_id) = contact.user_id
 		&& let Some(user) = User::find_by_id(user_id).one(&state.database).await?
 	{
-		announce_messages(&state, &user, &ticket, applied.lines).await;
+		if !applied.lines.is_empty() {
+			announce_messages(&state, &user, &ticket, applied.lines).await;
+		}
 		announce_ticket(&state, &user, &ticket).await;
 	}
 	if ticket.category != category_before || ticket.project_ids != projects_before {
@@ -1842,11 +1845,14 @@ mod tests {
 			let agent = Some(&settings.support_agent);
 			let change = tracked::clean("crash", &done, agent).expect("test step");
 			let actor = Actor::Agent(Uuid::new_v4());
-			let ticket = tracked::write(&db, &cipher, ticket, vec![change], actor)
+			let mut ticket = tracked::write(&db, &cipher, ticket, vec![change], actor)
 				.await
 				.expect("test step")
 				.reconciled
 				.ticket;
+			if status == "active" {
+				ticket.solve_check = Some(json!({ "choice": "fixed" }));
+			}
 			let fields = Fields {
 				status: Some(SupportTicketStatus::Resolved),
 				resolution: Some(SupportResolution::BugFiled),
@@ -1857,6 +1863,7 @@ mod tests {
 				.expect("test step");
 			assert_eq!(applied.ticket.status, SupportTicketStatus::OnHold, "{status}");
 			assert_eq!(applied.lines.len(), notices, "{status}");
+			assert_eq!(applied.ticket.solve_check, None, "{status}");
 		}
 	}
 
